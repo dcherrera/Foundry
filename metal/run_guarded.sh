@@ -106,10 +106,21 @@ fi
 
 # ---------------------------------------------------------------- run
 echo "guard: starting: $*"
-"$@" &
+# The command gets its own process group (job control on just for the launch), so a kill
+# reaches everything it starts: a guarded wrapper script must not leave its children
+# running unguarded, re-parented to launchd. RSS is summed over the group for the same
+# reason. stdin stays /dev/null, as it was for a background job without job control
+# (a background group reading the terminal would stop on SIGTTIN).
+set -m
+"$@" < /dev/null &
 child=$!
+set +m
 
-cleanup() { kill -TERM "$child" 2>/dev/null; }
+group_rss_mb() {
+    ps -A -o pgid= -o rss= | awk -v g="$child" '$1 == g { s += $2 } END { printf "%d", s / 1024 }'
+}
+
+cleanup() { kill -TERM -- "-$child" 2>/dev/null; }
 trap cleanup INT TERM
 
 killed=""
@@ -123,7 +134,7 @@ while kill -0 "$child" 2>/dev/null; do
     free_mb=$(reclaimable_mb)
     swap_mb=$(swap_used_mb)
     swap_mb=${swap_mb:-0}
-    rss_mb=$(ps -o rss= -p "$child" 2>/dev/null | awk '{ printf "%d", $1 / 1024 }')
+    rss_mb=$(group_rss_mb)
     rss_mb=${rss_mb:-0}
     [ "$rss_mb" -gt "$peak_rss_mb" ] && peak_rss_mb=$rss_mb
 
@@ -142,7 +153,7 @@ while kill -0 "$child" 2>/dev/null; do
         wall-clock*) ;;
         *) echo "guard: the machine was heading for the 2026-08-08 panic; the test died instead." >&2 ;;
         esac
-        kill -KILL "$child" 2>/dev/null
+        kill -KILL -- "-$child" 2>/dev/null
         wait "$child" 2>/dev/null
         echo "guard: peak child RSS ${peak_rss_mb} MiB over ${elapsed}s" >&2
         exit 137
