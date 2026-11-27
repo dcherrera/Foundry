@@ -86,6 +86,9 @@ int ingot_match_role_of(const char *name, ingot_dtype dtype, int ndim, const uin
     if (!name || dtype != INGOT_DTYPE_BF16 || (ndim != 2 && ndim != 3) || !shape[0] || !shape[1] ||
         (ndim == 3 && !shape[2]))
         return 0;
+    if (ndim == 3 && (shape[2] < INGOT_MATCH_3D_MIN_UNIT_LEN ||
+                      shape[0] * shape[1] < INGOT_MATCH_3D_MIN_UNITS))
+        return 0;
     size_t at, num, key;
     long layer;
     if (!find_anchor(name, &at, &num, &key, &layer))

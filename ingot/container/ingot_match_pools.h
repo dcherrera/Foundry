@@ -59,6 +59,12 @@ enum {
     INGOT_MATCH_RANK_OTHER_COLS = 11,
 };
 
+/* A 3-D [E, R, C] tensor is a match target or source only when its unit length C and its unit
+ * count E * R reach these bounds: shorter units (conv1d weights [N, 1, 4]) cannot pay for a
+ * directory entry, and such tensors are left exactly as the previous release leaves them. */
+#define INGOT_MATCH_3D_MIN_UNIT_LEN 64
+#define INGOT_MATCH_3D_MIN_UNITS 256
+
 /** What a tensor is to the match policy. */
 typedef struct {
     int is_role;

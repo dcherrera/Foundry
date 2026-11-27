@@ -11,6 +11,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <unistd.h>
 
 #include "lib/test.h"
 #include "ingot/container/ingot_base.h"
@@ -91,17 +92,25 @@ static void test_classifier(void) {
                                          shape, &r));
     /* a 3-D [E, R, C] tensor is the matrix [E * R, C]: an other role with row units, whatever
      * its key says */
-    uint64_t s3[3] = {8, 64, 32};
+    uint64_t s3[3] = {8, 64, 64};
     ASSERT_INT_EQ(1, ingot_match_role_of("model.layers.3.mlp.experts.gate_up_proj", INGOT_DTYPE_BF16,
                                          3, s3, &r));
     ASSERT_INT_EQ(INGOT_MATCH_RANK_OTHER_ROWS, r.rank);
     ASSERT_INT_EQ(1, r.axis == INGOT_PREDICT_ROWS);
     ASSERT_INT_EQ(8 * 64, (int)r.units);
-    ASSERT_INT_EQ(32, (int)r.unit_len);
+    ASSERT_INT_EQ(64, (int)r.unit_len);
     ASSERT_INT_EQ(1, ingot_match_role_of("model.layers.3.mlp.down_proj.weight", INGOT_DTYPE_BF16, 3,
                                          s3, &r));
     ASSERT_INT_EQ(INGOT_MATCH_RANK_OTHER_ROWS, r.rank);
     ASSERT_INT_EQ(1, r.axis == INGOT_PREDICT_ROWS);
+    /* the size gate: unit length below 64, or fewer than 256 units, is not a role */
+    uint64_t sc[3] = {8, 64, 63}, sn[3] = {4, 63, 64}, se[3] = {4, 64, 64};
+    ASSERT_INT_EQ(0, ingot_match_role_of("model.layers.3.mlp.experts.gate_up_proj", INGOT_DTYPE_BF16,
+                                         3, sc, &r));
+    ASSERT_INT_EQ(0, ingot_match_role_of("model.layers.3.mlp.experts.gate_up_proj", INGOT_DTYPE_BF16,
+                                         3, sn, &r));
+    ASSERT_INT_EQ(1, ingot_match_role_of("model.layers.3.mlp.experts.gate_up_proj", INGOT_DTYPE_BF16,
+                                         3, se, &r));
     uint64_t s0[3] = {8, 64, 0};
     ASSERT_INT_EQ(0, ingot_match_role_of("model.layers.3.mlp.experts.gate_up_proj", INGOT_DTYPE_BF16,
                                          3, s0, &r));
@@ -538,6 +547,88 @@ static void test_3d_corrupt_shape_or_axis_refused(void) {
     ASSERT_TRUE(rc != 0 || decode(DIR "/t3.as4.ingot", DIR "/t3.as4.rebuilt") != 0);
 }
 
+/* Unmatched 3-D tensors (conv1d weights [1024, 1, 4]) next to 2-D roles: no match entry uses a
+ * 3-D tensor, so the file is the earlier release's file, byte for byte. The hash is that of the
+ * earlier release's output for this source (threads 3, default options). */
+#define GOLDEN_UNMATCHED_3D_HASH 11040586783534366327ull
+static int write_unmatched_3d(const char *path) {
+    test_rng = 4242;
+    fs_writer *w = fs_writer_new();
+    uint16_t *keep[8];
+    size_t kept = 0;
+    int64_t conv[3] = {1024, 1, 4}, a_log[1] = {48}, gate[2] = {256, 128}, norm[1] = {128};
+    static const struct {
+        const char *name;
+        int kind; /* 0 conv, 1 A_log (F32), 2 gate_proj, 3 norm */
+    } T[] = {{"model.layers.0.linear_attn.conv1d.weight", 0},
+             {"model.layers.0.linear_attn.A_log", 1},
+             {"model.layers.0.mlp.gate_proj.weight", 2},
+             {"model.layers.0.input_layernorm.weight", 3},
+             {"model.layers.1.linear_attn.conv1d.weight", 0},
+             {"model.layers.1.mlp.gate_proj.weight", 2}};
+    for (size_t i = 0; i < sizeof(T) / sizeof(T[0]); i++) {
+        size_t n = T[i].kind == 0 ? 1024 * 4 : T[i].kind == 1 ? 96 : T[i].kind == 2 ? 256 * 128 : 128;
+        uint16_t *d = malloc(n * sizeof(*d));
+        for (size_t k = 0; k < n; k++)
+            d[k] = (uint16_t)test_next();
+        keep[kept++] = d;
+        if (T[i].kind == 1)
+            fs_writer_add_tensor(w, T[i].name, FS_DTYPE_F32, a_log, 1, d);
+        else
+            fs_writer_add_tensor(w, T[i].name, FS_DTYPE_BF16,
+                                 T[i].kind == 0 ? conv : T[i].kind == 2 ? gate : norm,
+                                 T[i].kind == 0 ? 3 : T[i].kind == 2 ? 2 : 1, d);
+    }
+    int rc = fs_writer_save(w, path) ? 0 : -1;
+    fs_writer_free(w);
+    for (size_t i = 0; i < kept; i++)
+        free(keep[i]);
+    return rc;
+}
+
+static void test_unmatched_3d_is_earlier_release_file(void) {
+    ingot_encode_stats st;
+    ASSERT_INT_EQ(0, write_unmatched_3d(DIR "/u3d.safetensors"));
+    ASSERT_INT_EQ(0, encode(DIR "/u3d.safetensors", DIR "/u3d.ingot", 0, 0, &st));
+    ASSERT_INT_EQ(4, version_of(DIR "/u3d.ingot"));
+    uint64_t got = file_hash(DIR "/u3d.ingot");
+    if (got != GOLDEN_UNMATCHED_3D_HASH)
+        printf("    hash %llu\n", (unsigned long long)got);
+    ASSERT_TRUE(got == GOLDEN_UNMATCHED_3D_HASH);
+    ASSERT_INT_EQ(149344, (int)st.output_bytes);
+    ASSERT_INT_EQ(0, decode(DIR "/u3d.ingot", DIR "/u3d.rebuilt"));
+    ASSERT_TRUE(test_files_equal(DIR "/u3d.safetensors", DIR "/u3d.rebuilt"));
+    ASSERT_TRUE(v4ref_decodes(DIR "/u3d.ingot", DIR "/u3d.safetensors"));
+}
+
+/* The same source piped in (not seekable) is the earlier release's piped file, byte for byte (a
+ * pipe keeps an open tail, so it is not the file-input encode). Hash recorded from that release. */
+#define GOLDEN_PIPED_3D_HASH 11278810786728090180ull
+static void test_piped_encode_equals_file_encode(void) {
+    ASSERT_INT_EQ(0, write_unmatched_3d(DIR "/u3d.safetensors"));
+    ASSERT_INT_EQ(0, encode(DIR "/u3d.safetensors", DIR "/u3d.ingot", 0, 0, NULL));
+    FILE *p = popen("cat '" DIR "/u3d.safetensors'", "r");
+    ASSERT_TRUE(p != NULL);
+    ingot_input *in = NULL;
+    ASSERT_INT_EQ(0, ingot_input_open_fd(fileno(p), 0, &in));
+    ingot_encode_options opt = {.threads = 3, .self_check = 1};
+    ASSERT_INT_EQ(0, ingot_encode_input(in, DIR "/u3d.piped.ingot", &opt, NULL));
+    ingot_input_close(in);
+    pclose(p);
+    uint64_t got = file_hash(DIR "/u3d.piped.ingot");
+    if (got != GOLDEN_PIPED_3D_HASH)
+        printf("    piped hash %llu\n", (unsigned long long)got);
+    ASSERT_TRUE(got == GOLDEN_PIPED_3D_HASH);
+    ASSERT_INT_EQ(149408, (int)test_file_size(DIR "/u3d.piped.ingot"));
+}
+
+/* A tiny 3-D tensor next to a role tensor never makes a version 5 file. */
+static void test_tiny_3d_next_to_role_is_not_v5(void) {
+    ASSERT_INT_EQ(0, write_unmatched_3d(DIR "/u3d.safetensors"));
+    ASSERT_INT_EQ(0, encode(DIR "/u3d.safetensors", DIR "/u3d.ingot", 0, 0, NULL));
+    ASSERT_TRUE(version_of(DIR "/u3d.ingot") < 5);
+}
+
 int main(void) {
     mkdir(DIR, 0755);
     RUN_TEST(classifier);
@@ -549,6 +640,9 @@ int main(void) {
     RUN_TEST(3d_planted_null_and_round_trip);
     RUN_TEST(3d_external_refs);
     RUN_TEST(3d_corrupt_shape_or_axis_refused);
+    RUN_TEST(unmatched_3d_is_earlier_release_file);
+    RUN_TEST(piped_encode_equals_file_encode);
+    RUN_TEST(tiny_3d_next_to_role_is_not_v5);
     TEST_REPORT();
     return __ft_failed > 0 ? 1 : 0;
 }
