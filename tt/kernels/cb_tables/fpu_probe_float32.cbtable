@@ -1,0 +1,18 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 David (Corey) Herrera
+# fpu_probe_float32.cbtable
+#   The FPU precision probe (fpu_probe_compute.c): Float32 in and out with fp32 Dst at HiFi4,
+#   the GDN family's arithmetic settings (gdn_float32.cbtable), so what the probe measures is
+#   what the gdn / gdnc kernels get.
+#
+#     cb  0  Float32  4096 B   A
+#     cb  1  Float32  4096 B   B
+#     cb 16  Float32  4096 B   5 outputs a pair (see fpu_probe_compute.c)
+
+math_fidelity  4
+approx         0
+dst_accum_mode 1
+
+cb  0  Float32 32 32 16 4
+cb  1  Float32 32 32 16 4
+cb 16  Float32 32 32 16 4
