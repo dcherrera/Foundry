@@ -12,7 +12,8 @@
  *
  * Usage:  test_fpu_probe_card <fpu_probe program directory> [raw.bin]
  *         raw.bin receives, per pair, A, B and the 5 output tiles as fp32 words (7 x 4096 B a pair).
- *         FT_TT_TENSIX_INDEX picks the core (default 0). The core is parked at every exit.
+ *         FT_TT_TENSIX_INDEX picks the core (default 0). At every exit after the load the core is
+ *         parked and its firmware booted again, so it is left firmware idle.
  *
  * Build:  make -f Makefile.fpu_probe PHASE1B=1 card
  */
@@ -203,7 +204,11 @@ static int run_probe(ft_tt_hardware_session *session, uint16_t x, uint16_t y, co
     for (tile = 0; tile < OUT_TILES && rc == FT_TT_OK; tile++)
         rc = session->noc.read(session->noc.user, x, y, DESTINATION_ADDRESS + tile * FLOAT32_TILE_BYTES,
                                g_out[tile], FLOAT32_TILE_BYTES);
+    /* Leave the core as Pantheon expects it: parked, then the firmware booted again, so it reads
+     * "firmware idle" rather than "held in reset" (which only a rung-1 recovery clears). */
     (void)ft_tt_core_park(&session->noc, x, y);
+    if (ft_tt_core_boot_firmware(&session->noc, x, y, &firmware, placements) != FT_TT_OK && rc == FT_TT_OK)
+        rc = FT_TT_EIO;
     ft_tt_program_directory_release(&program);
     ft_tt_firmware_set_release(&firmware);
     return rc;
@@ -286,7 +291,6 @@ int main(int argc, char **argv)
         report_rules();
     if (rc == FT_TT_OK && argc == 3)
         ft_tt_test_check_fmt("the raw tiles were written", write_raw(argv[2]) == 0, "%s", argv[2]);
-    (void)ft_tt_core_park(&session.noc, x, y);
     ft_tt_hardware_session_close(&session);
     return ft_tt_test_finish();
 }
