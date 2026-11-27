@@ -10,7 +10,8 @@
  * (the SFPU round bias works on fp32 Dst through the pack); every output has exactly one candidate
  * rule that matches all 3,072 elements. The rule table is the finding.
  *
- * Usage:  test_fpu_probe_card <fpu_probe program directory>
+ * Usage:  test_fpu_probe_card <fpu_probe program directory> [raw.bin]
+ *         raw.bin receives, per pair, A, B and the 5 output tiles as fp32 words (7 x 4096 B a pair).
  *         FT_TT_TENSIX_INDEX picks the core (default 0). The core is parked at every exit.
  *
  * Build:  make -f Makefile.fpu_probe PHASE1B=1 card
@@ -241,14 +242,31 @@ static void report_rules(void)
     }
 }
 
+/** Per pair: A, B, then the 5 outputs, fp32 words. */
+static int write_raw(const char *path)
+{
+    FILE *out = fopen(path, "wb");
+    unsigned pair, ok = 1;
+
+    if (out == NULL)
+        return -1;
+    for (pair = 0; pair < PAIRS && ok; pair++) {
+        ft_tt_fpu_probe_inputs(pair, g_in0, g_in1);
+        ok = fwrite(g_in0, sizeof(g_in0), 1, out) == 1 && fwrite(g_in1, sizeof(g_in1), 1, out) == 1 &&
+             fwrite(g_out[pair * FT_TT_FPU_PROBE_OUTPUTS], sizeof(g_out[0]), FT_TT_FPU_PROBE_OUTPUTS,
+                    out) == FT_TT_FPU_PROBE_OUTPUTS;
+    }
+    return (fclose(out) == 0 && ok) ? 0 : -1;
+}
+
 int main(int argc, char **argv)
 {
     ft_tt_hardware_session session;
     uint16_t x = 0, y = 0;
     int rc;
 
-    if (argc != 2) {
-        fprintf(stderr, "usage: %s <fpu_probe program directory>\n", argv[0]);
+    if (argc != 2 && argc != 3) {
+        fprintf(stderr, "usage: %s <fpu_probe program directory> [raw.bin]\n", argv[0]);
         return 2;
     }
     rc = ft_tt_hardware_session_open(&session);
@@ -266,6 +284,8 @@ int main(int argc, char **argv)
     ft_tt_test_check_fmt("the probe ran and every output tile was read", rc == FT_TT_OK, "rc=%d", rc);
     if (rc == FT_TT_OK)
         report_rules();
+    if (rc == FT_TT_OK && argc == 3)
+        ft_tt_test_check_fmt("the raw tiles were written", write_raw(argv[2]) == 0, "%s", argv[2]);
     (void)ft_tt_core_park(&session.noc, x, y);
     ft_tt_hardware_session_close(&session);
     return ft_tt_test_finish();
