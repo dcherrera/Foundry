@@ -39,10 +39,18 @@ typedef struct {
     int aligned_only; /* not in the sketch search: exact aligned candidates only */
 } pool_member;
 
+/* An other-role entry (see ingot_match_pools.h), for the per-layer coding order. */
+typedef struct {
+    const char *name;
+    const ingot_match_role *role;
+    size_t entry;
+} other_role;
+
 /* Per entry: role, pool (targets only), caches. */
 typedef struct {
     int is_target;
     ingot_match_role role;
+    size_t other_at;      /* index in the writer's others (other roles) */
     size_t layout_index;
     pool_member *pool;
     uint32_t pool_count;
@@ -75,10 +83,12 @@ struct ingot_match_writer {
     ref_info *refs;
     uint32_t ref_count;
     uint32_t ref_capacity;
+    other_role *others;   /* every other-role entry in coding order, grouped by layer */
+    size_t other_count;
 };
 
 static int find_ref(ingot_match_writer *w, const char *name, const ingot_match_role *t,
-                    size_t *id) {
+                    int same_shape, size_t *id) {
     for (uint32_t r = 0; r < w->ref_count; r++)
         if (!strcmp(w->refs[r].e.name, name)) {
             *id = r;
@@ -89,7 +99,8 @@ static int find_ref(ingot_match_writer *w, const char *name, const ingot_match_r
     if (!w->opt->refs || ingot_base_set_find(w->opt->refs, name, &bt) ||
         ingot_base_set_shape(w->opt->refs, &bt, &ri.e.ndim, ri.e.shape) ||
         !ingot_match_role_of(name, bt.dtype, ri.e.ndim, ri.e.shape, &ri.role) ||
-        ri.role.unit_len != t->unit_len || bt.size != ri.e.shape[0] * ri.e.shape[1] * 2)
+        ri.role.unit_len != t->unit_len || (same_shape && ri.role.units != t->units) ||
+        bt.size != ri.e.shape[0] * ri.e.shape[1] * 2)
         return 0;
     if (w->ref_count == w->ref_capacity) {
         uint32_t cap = w->ref_capacity ? 2 * w->ref_capacity : 32;
@@ -112,20 +123,21 @@ static int find_ref(ingot_match_writer *w, const char *name, const ingot_match_r
 
 /* Pool member k's name: an entry of this file (same unit length), else a ref, else none. */
 static int add_member(ingot_match_writer *w, entry_info *ti, const char *name,
-                      int aligned_only) {
+                      int same_shape, int aligned_only) {
     size_t at = 0, id = 0;
     if (!name[0])
         return 0;
     if (ingot_layout_find(w->layout, name, &at) == 0) {
         size_t e = w->tensor_entry[at];
         entry_info *m = &w->info[e];
-        if (!m->role.is_role || m->role.unit_len != ti->role.unit_len)
+        if (!m->role.is_role || m->role.unit_len != ti->role.unit_len ||
+            (same_shape && m->role.units != ti->role.units))
             return 0;
         ti->pool[ti->pool_count++] = (pool_member){MEMBER_ENTRY, e, aligned_only};
         ti->deps[ti->dep_count++] = e;
         return 0;
     }
-    int rc = find_ref(w, name, &ti->role, &id);
+    int rc = find_ref(w, name, &ti->role, same_shape, &id);
     if (rc == 1) {
         ti->pool[ti->pool_count++] = (pool_member){MEMBER_REF, id, aligned_only};
         w->refs[id].pending++;
@@ -134,25 +146,65 @@ static int add_member(ingot_match_writer *w, entry_info *ti, const char *name,
     return rc;
 }
 
+/* Layer order of the other roles: by layer (name up to the number, then the number), then
+ * coding order inside the layer. */
+static int other_cmp(const void *pa, const void *pb) {
+    const other_role *a = pa, *b = pb;
+    if (a->role->num_off != b->role->num_off)
+        return a->role->num_off < b->role->num_off ? -1 : 1;
+    int c = memcmp(a->name, b->name, a->role->num_off);
+    if (c)
+        return c;
+    if (a->role->layer != b->role->layer)
+        return a->role->layer < b->role->layer ? -1 : 1;
+    return ingot_match_role_before(a->name, a->role, b->name, b->role)   ? -1
+           : ingot_match_role_before(b->name, b->role, a->name, a->role) ? 1
+                                                                          : 0;
+}
+
+static int same_layer(const other_role *a, const other_role *b) {
+    return a->role->num_off == b->role->num_off && a->role->layer == b->role->layer &&
+           !memcmp(a->name, b->name, a->role->num_off);
+}
+
+/* Other target: the earlier other roles of its layer, nearest first. */
+static void add_layer_others(ingot_match_writer *w, entry_info *ti) {
+    const other_role *self = &w->others[ti->other_at];
+    for (size_t j = ti->other_at; j-- > 0 && ti->pool_count < INGOT_MATCH_MAX_SOURCES - 1;) {
+        const other_role *o = &w->others[j];
+        if (!same_layer(o, self))
+            break;
+        if (o->role->unit_len != self->role->unit_len ||
+            (!w->opt->match_expert_pool && o->role->expert != self->role->expert))
+            continue;
+        ti->pool[ti->pool_count++] = (pool_member){MEMBER_ENTRY, o->entry, 0};
+        ti->deps[ti->dep_count++] = o->entry;
+    }
+}
+
 static int build_pool(ingot_match_writer *w, size_t e) {
     entry_info *ti = &w->info[e];
     const ingot_layout_tensor *lt = ingot_layout_tensor_at(w->layout, ti->layout_index);
     const int *offs = w->opt->pool_layers ? w->opt->pool_layers : DEFAULT_POOL_LAYERS;
     size_t noff = w->opt->pool_layers ? (size_t)w->opt->pool_layer_count : 2;
+    int other = ti->role.rank >= INGOT_MATCH_RANK_OTHER_ROWS;
     char name[MAX_NAME];
     size_t total = ingot_match_pool_names(lt->name, &ti->role, offs, noff, 0, name, sizeof(name));
-    ti->pool = calloc(total + 1, sizeof(*ti->pool));
-    ti->deps = calloc(total + 1, sizeof(*ti->deps));
+    size_t room = total + (other ? w->other_count : 0) + 1;
+    ti->pool = calloc(room, sizeof(*ti->pool));
+    ti->deps = calloc(room, sizeof(*ti->deps));
     if (!ti->pool || !ti->deps)
         return -INGOT_ENOMEM;
     int rc = 0;
     for (size_t k = 0; !rc && k < total && ti->pool_count < INGOT_MATCH_MAX_SOURCES - 1; k++) {
         ingot_match_pool_names(lt->name, &ti->role, offs, noff, k, name, sizeof(name));
-        size_t group = k / INGOT_MATCH_ROLE_SUFFIXES;
+        size_t group = ingot_match_pool_group(&ti->role, k);
         int far = group < noff && w->opt->match_search_layers > 0 &&
                   offs[group] > w->opt->match_search_layers;
-        rc = add_member(w, ti, name, far);
+        rc = add_member(w, ti, name, other && group < noff, far);
     }
+    if (!rc && other)
+        add_layer_others(w, ti);
     if (ti->role.axis == INGOT_PREDICT_ROWS && !w->opt->match_no_self)
         ti->pool[ti->pool_count++] = (pool_member){MEMBER_SELF, e, 0};
     if (!rc && !ti->pool_count) /* no partner to match against (fused names, first layer) */
@@ -166,7 +218,8 @@ int ingot_match_writer_create(const ingot_encode_options *opt, const ingot_layou
     ingot_match_writer *w = calloc(1, sizeof(*w));
     if (!w)
         return -INGOT_ENOMEM;
-    *w = (ingot_match_writer){opt, layout, tensor_entry, entry_count, NULL, NULL, 0, 0};
+    *w = (ingot_match_writer){.opt = opt, .layout = layout, .tensor_entry = tensor_entry,
+                              .entry_count = entry_count};
     w->info = calloc(entry_count ? entry_count : 1, sizeof(*w->info));
     int rc = w->info ? 0 : -INGOT_ENOMEM;
     size_t tensors = ingot_layout_count(layout);
@@ -175,6 +228,23 @@ int ingot_match_writer_create(const ingot_encode_options *opt, const ingot_layou
         entry_info *ti = &w->info[tensor_entry[t]];
         ti->layout_index = t;
         ti->is_target = ingot_match_role_of(lt->name, lt->dtype, lt->ndim, lt->shape, &ti->role);
+        if (ti->is_target && ti->role.rank >= INGOT_MATCH_RANK_OTHER_ROWS)
+            w->other_count++;
+    }
+    if (!rc && w->other_count) {
+        w->others = calloc(w->other_count, sizeof(*w->others));
+        rc = w->others ? 0 : -INGOT_ENOMEM;
+    }
+    for (size_t t = 0, n = 0; !rc && t < tensors; t++) {
+        entry_info *ti = &w->info[tensor_entry[t]];
+        if (ti->is_target && ti->role.rank >= INGOT_MATCH_RANK_OTHER_ROWS)
+            w->others[n++] = (other_role){ingot_layout_tensor_at(layout, t)->name, &ti->role,
+                                          tensor_entry[t]};
+    }
+    if (!rc && w->other_count) {
+        qsort(w->others, w->other_count, sizeof(*w->others), other_cmp);
+        for (size_t n = 0; n < w->other_count; n++)
+            w->info[w->others[n].entry].other_at = n;
     }
     for (size_t t = 0; !rc && t < tensors; t++)
         if (w->info[tensor_entry[t]].is_target)
@@ -521,6 +591,7 @@ void ingot_match_writer_free(ingot_match_writer *w) {
         ref_drop(&w->refs[r]);
     }
     free(w->refs);
+    free(w->others);
     free(w->info);
     free(w);
 }

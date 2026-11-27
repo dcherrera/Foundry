@@ -76,6 +76,9 @@ typedef struct {
                                     0: all */
     int match_no_self;           /* no self sources: every match tensor decodes its blocks in
                                     parallel (a self source makes them decode in order) */
+    int match_expert_pool;       /* other roles with an expert index also pool the earlier
+                                    experts' tensors of the same layer (default: only their own
+                                    expert's) */
     ingot_entry_fn entry_done;   /* optional */
     void *entry_ctx;
     ingot_progress_fn progress;  /* optional */

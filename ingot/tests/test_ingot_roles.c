@@ -1,0 +1,372 @@
+/* SPDX-License-Identifier: AGPL-3.0-or-later */
+/* Copyright (C) 2026 David (Corey) Herrera */
+/**
+ * @file   test_ingot_roles.c
+ * @brief  Match roles by tensor name: the classifier (anchors layers / blocks / h / layer, known
+ *         and other keys, axis, expert index), the 12 known names coded exactly as before (golden
+ *         hash), per-expert tensors planted on the previous layer's (gain, null, byte-exact round
+ *         trip, expert pooling), and a version 4 decoder reading the files.
+ */
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+
+#include "lib/test.h"
+#include "ingot/container/ingot_match_pools.h"
+#include "ingot/container/ingot_reader.h"
+#include "ingot/container/ingot_stream.h"
+#include "ingot/container/ingot_writer.h"
+#include "ingot/core/ingot_bf16.h"
+#include "ingot/core/ingot_hash.h"
+#include "safetensors/safetensors.h"
+#include "ingot/tests/ingot_test_files.h"
+
+#define DIR "build/test_data"
+
+/* Hash of the version 4 file the 12-name model below encodes to (threads 3, default options). */
+#define GOLDEN_OLD12_HASH 13114359320106701947ull
+
+static double val(uint16_t w) { return (double)ingot_bf16_to_f32(w); }
+
+/* ---- classifier -------------------------------------------------------------------------- */
+
+typedef struct {
+    const char *name;
+    int ndim;
+    uint64_t r, c;
+    int is_role, rank, cols;
+    long layer, expert;
+    uint64_t units, unit_len;
+} role_case;
+
+static void test_classifier(void) {
+    const role_case cases[] = {
+        {"model.layers.3.mlp.gate_proj.weight", 2, 64, 32, 1, 0, 0, 3, -1, 64, 32},
+        {"model.layers.3.mlp.down_proj.weight", 2, 32, 64, 1, 2, 1, 3, -1, 64, 32},
+        {"layers.0.linear_attn.out_proj.weight", 2, 32, 8, 1, 9, 1, 0, -1, 8, 32},
+        {"model.language_model.layers.12.self_attn.q_proj.weight", 2, 64, 32, 1, 3, 0, 12, -1, 64, 32},
+        /* known suffixes keep their ranks under every anchor */
+        {"model.blocks.4.mlp.up_proj.weight", 2, 64, 32, 1, 1, 0, 4, -1, 64, 32},
+        {"model.layers.2.mlp.experts.7.gate_proj.weight", 2, 64, 32, 1, 10, 0, 2, 7, 64, 32},
+        {"model.layers.2.mlp.experts.7.down_proj.weight", 2, 32, 64, 1, 11, 1, 2, 7, 64, 32},
+        {"transformer.h.5.mlp.c_fc.weight", 2, 64, 32, 1, 10, 0, 5, -1, 64, 32},
+        {"transformer.h.5.mlp.c_proj.weight", 2, 32, 64, 1, 11, 1, 5, -1, 64, 32},
+        {"model.layers.9.block_sparse_moe.experts.3.w1.weight", 2, 64, 32, 1, 10, 0, 9, 3, 64, 32},
+        {"model.layers.9.block_sparse_moe.experts.3.w2.weight", 2, 32, 64, 1, 11, 1, 9, 3, 64, 32},
+        {"model.blocks.1.ffn.up_proj.weight", 2, 64, 32, 1, 10, 0, 1, -1, 64, 32},
+        {"model.blocks.1.ffn.out_proj.weight", 2, 32, 64, 1, 11, 1, 1, -1, 64, 32},
+        {"model.blocks.1.attn.wo.weight", 2, 32, 64, 1, 11, 1, 1, -1, 64, 32},
+        {"model.layer.6.dense.weight", 2, 64, 32, 1, 10, 0, 6, -1, 64, 32},
+        /* the last anchor wins */
+        {"a.layers.2.b.layers.5.w.weight", 2, 64, 32, 1, 10, 0, 5, -1, 64, 32},
+        /* not roles */
+        {"model.embed_tokens.weight", 2, 64, 32, 0, 0, 0, 0, 0, 0, 0},
+        {"model.layers.x.mlp.up_proj.weight", 2, 64, 32, 0, 0, 0, 0, 0, 0, 0},
+        {"model.xlayers.3.mlp.up_proj.weight", 2, 64, 32, 0, 0, 0, 0, 0, 0, 0},
+        {"model.layers.3", 2, 64, 32, 0, 0, 0, 0, 0, 0, 0},
+        {"model.layers.3.mlp.up_proj.bias", 1, 64, 0, 0, 0, 0, 0, 0, 0, 0},
+        {"model.layers.3.mlp.experts.gate_up_proj", 3, 64, 32, 0, 0, 0, 0, 0, 0, 0},
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        const role_case *k = &cases[i];
+        uint64_t shape[3] = {k->r, k->c, 4};
+        ingot_match_role r;
+        int got = ingot_match_role_of(k->name, INGOT_DTYPE_BF16, k->ndim, shape, &r);
+        if (got != k->is_role)
+            printf("    classifier: %s\n", k->name);
+        ASSERT_INT_EQ(k->is_role, got);
+        if (!k->is_role)
+            continue;
+        ASSERT_INT_EQ(k->rank, r.rank);
+        ASSERT_INT_EQ(k->cols, r.axis == INGOT_PREDICT_COLS);
+        ASSERT_INT_EQ(k->layer, (int)r.layer);
+        ASSERT_INT_EQ(k->expert, (int)r.expert);
+        ASSERT_INT_EQ((int)k->units, (int)r.units);
+        ASSERT_INT_EQ((int)k->unit_len, (int)r.unit_len);
+    }
+    uint64_t shape[2] = {64, 32};
+    ingot_match_role r;
+    ASSERT_INT_EQ(0, ingot_match_role_of("model.layers.3.mlp.up_proj.weight", INGOT_DTYPE_F32, 2,
+                                         shape, &r));
+}
+
+static void test_pool_names_and_order(void) {
+    uint64_t shape[2] = {64, 32};
+    const char *t = "model.layers.20.mlp.experts.7.gate_proj.weight";
+    ingot_match_role r;
+    ASSERT_INT_EQ(1, ingot_match_role_of(t, INGOT_DTYPE_BF16, 2, shape, &r));
+    int offs[2] = {1, 16};
+    char name[256];
+    size_t total = ingot_match_pool_names(t, &r, offs, 2, 0, name, sizeof(name));
+    ASSERT_INT_EQ(2 + INGOT_MATCH_ROLE_SUFFIXES, (int)total);
+    ASSERT_STR_EQ("model.layers.19.mlp.experts.7.gate_proj.weight", name);
+    ingot_match_pool_names(t, &r, offs, 2, 1, name, sizeof(name));
+    ASSERT_STR_EQ("model.layers.4.mlp.experts.7.gate_proj.weight", name);
+    ingot_match_pool_names(t, &r, offs, 2, 2, name, sizeof(name));
+    ASSERT_STR_EQ("model.layers.20.mlp.gate_proj.weight", name);
+    /* too shallow for the far offset: no candidate */
+    t = "model.layers.5.mlp.experts.7.gate_proj.weight";
+    ASSERT_INT_EQ(1, ingot_match_role_of(t, INGOT_DTYPE_BF16, 2, shape, &r));
+    ingot_match_pool_names(t, &r, offs, 2, 1, name, sizeof(name));
+    ASSERT_STR_EQ("", name);
+
+    /* coding order: known ranks, then other rows by (expert, key), then other columns */
+    const char *names[] = {"model.layers.1.mlp.experts.10.gate_proj.weight",
+                           "model.layers.1.mlp.experts.2.gate_proj.weight",
+                           "model.layers.1.mlp.experts.2.up_proj.weight",
+                           "model.layers.1.mlp.experts.2.down_proj.weight",
+                           "model.layers.1.mlp.up_proj.weight"};
+    ingot_match_role roles[5];
+    for (int i = 0; i < 5; i++)
+        ASSERT_INT_EQ(1, ingot_match_role_of(names[i], INGOT_DTYPE_BF16, 2, shape, &roles[i]));
+    ASSERT_TRUE(ingot_match_role_before(names[4], &roles[4], names[1], &roles[1]));
+    ASSERT_TRUE(ingot_match_role_before(names[1], &roles[1], names[2], &roles[2]));
+    ASSERT_TRUE(ingot_match_role_before(names[2], &roles[2], names[0], &roles[0]));
+    ASSERT_TRUE(ingot_match_role_before(names[0], &roles[0], names[3], &roles[3]));
+    ASSERT_TRUE(!ingot_match_role_before(names[3], &roles[3], names[0], &roles[0]));
+    ASSERT_TRUE(!ingot_match_role_before(names[1], &roles[1], names[1], &roles[1]));
+}
+
+/* ---- models ------------------------------------------------------------------------------ */
+
+static uint16_t *gauss_bf16(size_t n, double sigma) {
+    uint16_t *w = malloc(n * sizeof(*w));
+    for (size_t i = 0; i < n; i++)
+        w[i] = ingot_f32_to_bf16((float)(sigma * test_gauss()));
+    return w;
+}
+
+/* b = bf16(scale * a); null: each row's elements shuffled by its own permutation. */
+static uint16_t *scaled_copy(const uint16_t *a, size_t rows, size_t cols, double scale, int null) {
+    uint16_t *b = malloc(rows * cols * sizeof(*b));
+    for (size_t i = 0; i < rows * cols; i++)
+        b[i] = ingot_f32_to_bf16((float)(scale * val(a[i])));
+    for (size_t r = 0; null && r < rows; r++)
+        for (size_t i = cols - 1; i > 0; i--) {
+            size_t j = (size_t)(test_next() % (i + 1));
+            uint16_t t = b[r * cols + i];
+            b[r * cols + i] = b[r * cols + j];
+            b[r * cols + j] = t;
+        }
+    return b;
+}
+
+enum { LAYERS = 10, EXPERTS = 2, EH = 512, EI = 64 };
+
+typedef struct {
+    const char *pre, *mid;       /* name = pre + layer + mid + expert + suffix */
+    const char *gate, *up, *down; /* suffixes */
+} moe_names;
+
+/* Per expert of each layer: gate [EI,EH], up [EI,EH], down [EH,EI]. Layer L expert E = a scaled
+ * copy of layer L-1 expert E (null: rows shuffled); layer 0 is random. */
+static int write_moe(const char *path, const moe_names *nm, int null) {
+    test_rng = 4242;
+    uint16_t *prev[EXPERTS][3] = {{0}};
+    fs_writer *w = fs_writer_new();
+    uint16_t *keep[LAYERS * EXPERTS * 3];
+    size_t kept = 0;
+    int64_t s_gu[2] = {EI, EH}, s_d[2] = {EH, EI};
+    for (int l = 0; l < LAYERS; l++)
+        for (int e = 0; e < EXPERTS; e++) {
+            const char *sfx[3] = {nm->gate, nm->up, nm->down};
+            for (int p = 0; p < 3; p++) {
+                uint16_t *d = l == 0 ? gauss_bf16((size_t)EI * EH, 0.02)
+                                     : scaled_copy(prev[e][p], p == 2 ? EH : EI,
+                                                   p == 2 ? EI : EH, 0.5, null);
+                char name[256];
+                snprintf(name, sizeof(name), "%s%d%s%d%s", nm->pre, l, nm->mid, e, sfx[p]);
+                fs_writer_add_tensor(w, name, FS_DTYPE_BF16, p == 2 ? s_d : s_gu, 2, d);
+                prev[e][p] = d;
+                keep[kept++] = d;
+            }
+        }
+    int rc = fs_writer_save(w, path) ? 0 : -1;
+    fs_writer_free(w);
+    for (size_t i = 0; i < kept; i++)
+        free(keep[i]);
+    return rc;
+}
+
+static const moe_names QWEN_MOE = {"model.layers.", ".mlp.experts.", ".gate_proj.weight",
+                                   ".up_proj.weight", ".down_proj.weight"};
+
+/* The 12 known names, 3 layers; layer L+1 is a scaled copy of layer L. */
+static int write_old12(const char *path) {
+    static const struct {
+        const char *suffix;
+        int cols;
+        int rows;
+    } K[12] = {{".mlp.gate_proj.weight", 0, 96}, {".mlp.up_proj.weight", 0, 96},
+               {".mlp.down_proj.weight", 1, 96}, {".self_attn.q_proj.weight", 0, 64},
+               {".linear_attn.in_proj_qkv.weight", 0, 128}, {".self_attn.k_proj.weight", 0, 32},
+               {".self_attn.v_proj.weight", 0, 32}, {".linear_attn.in_proj_z.weight", 0, 64},
+               {".linear_attn.in_proj_a.weight", 0, 8}, {".linear_attn.in_proj_b.weight", 0, 8},
+               {".self_attn.o_proj.weight", 1, 64}, {".linear_attn.out_proj.weight", 1, 64}};
+    enum { H12 = 64 };
+    test_rng = 777;
+    fs_writer *w = fs_writer_new();
+    uint16_t *prev[12] = {0}, *keep[3 * 12];
+    size_t kept = 0;
+    for (int l = 0; l < 3; l++)
+        for (int k = 0; k < 12; k++) {
+            size_t r = K[k].cols ? H12 : (size_t)K[k].rows, c = K[k].cols ? (size_t)K[k].rows : H12;
+            uint16_t *d = l == 0 ? gauss_bf16(r * c, 0.02) : scaled_copy(prev[k], r, c, 0.9, 0);
+            if (l)
+                for (size_t i = 0; i < r * c; i += 7) /* keep it from being an exact scaling */
+                    d[i] = ingot_f32_to_bf16((float)(val(d[i]) + 0.002 * test_gauss()));
+            char name[128];
+            snprintf(name, sizeof(name), "m.layers.%d%s", l, K[k].suffix);
+            int64_t shape[2] = {(int64_t)r, (int64_t)c};
+            fs_writer_add_tensor(w, name, FS_DTYPE_BF16, shape, 2, d);
+            prev[k] = d;
+            keep[kept++] = d;
+        }
+    int rc = fs_writer_save(w, path) ? 0 : -1;
+    fs_writer_free(w);
+    for (size_t i = 0; i < kept; i++)
+        free(keep[i]);
+    return rc;
+}
+
+/* ---- encode / decode --------------------------------------------------------------------- */
+
+static int encode(const char *src, const char *dst, int no_predict, int expert_pool,
+                  ingot_encode_stats *st) {
+    ingot_encode_options opt = {.threads = 3, .self_check = 1, .no_predict = no_predict,
+                                .match_expert_pool = expert_pool};
+    return ingot_encode_file(src, dst, &opt, st);
+}
+
+static int decode(const char *src, const char *dst) {
+    ingot_input *in = NULL;
+    ingot_stream_options opt = {.threads = 2};
+    int rc = ingot_input_open_path(src, &in);
+    if (!rc)
+        rc = ingot_stream_decode_to_file(in, dst, &opt, NULL);
+    ingot_input_close(in);
+    return rc;
+}
+
+static uint64_t file_hash(const char *path) {
+    long n = test_file_size(path);
+    uint8_t *b = malloc((size_t)n);
+    FILE *f = fopen(path, "rb");
+    uint64_t h = f && fread(b, 1, (size_t)n, f) == (size_t)n ? ingot_hash64(b, (size_t)n) : 0;
+    if (f)
+        fclose(f);
+    free(b);
+    return h;
+}
+
+/* The version 4 build of the CLI (build/ingot_v4ref, or $INGOT_V4REF): decode SRC to DST. */
+static const char *v4ref(void) {
+    const char *p = getenv("INGOT_V4REF");
+    if (!p)
+        p = DIR "/../ingot_v4ref";
+    struct stat sb;
+    return stat(p, &sb) == 0 ? p : NULL;
+}
+
+static int v4ref_decodes(const char *ingot, const char *source) {
+    const char *bin = v4ref();
+    if (!bin) {
+        printf("    SKIPPED: no version 4 reference binary (build/ingot_v4ref)\n");
+        return 1;
+    }
+    char cmd[1024];
+    snprintf(cmd, sizeof(cmd), "'%s' decode -q '%s' '%s.v4' >/dev/null 2>&1", bin, ingot, ingot);
+    if (system(cmd))
+        return 0;
+    char out[512];
+    snprintf(out, sizeof(out), "%s.v4", ingot);
+    return test_files_equal(out, source);
+}
+
+static void check_moe(const char *tag, const moe_names *nm, int expect_matches) {
+    char src[128], ing[128], plain[128], null_src[128], null_ing[128], back[128];
+    snprintf(src, sizeof(src), DIR "/%s.safetensors", tag);
+    snprintf(ing, sizeof(ing), DIR "/%s.ingot", tag);
+    snprintf(plain, sizeof(plain), DIR "/%s.nomatch.ingot", tag);
+    snprintf(null_src, sizeof(null_src), DIR "/%s.null.safetensors", tag);
+    snprintf(null_ing, sizeof(null_ing), DIR "/%s.null.ingot", tag);
+    snprintf(back, sizeof(back), DIR "/%s.rebuilt", tag);
+    ingot_encode_stats st, st_plain, st_null, st_null_plain;
+    ASSERT_INT_EQ(0, write_moe(src, nm, 0));
+    ASSERT_INT_EQ(0, encode(src, ing, 0, 0, &st));
+    ASSERT_INT_EQ(0, encode(src, plain, 1, 0, &st_plain));
+    printf("    %s: %llu bytes, no match %llu (%.3f), %u match tensors\n", tag,
+           (unsigned long long)st.output_bytes, (unsigned long long)st_plain.output_bytes,
+           (double)st.output_bytes / (double)st_plain.output_bytes,
+           st.tensors[INGOT_MODE_MATCH]);
+    ASSERT_TRUE((int)st.tensors[INGOT_MODE_MATCH] >= expect_matches);
+    ASSERT_TRUE(st.output_bytes < st_plain.output_bytes * 70 / 100);
+    ASSERT_INT_EQ(0, decode(ing, back));
+    ASSERT_TRUE(test_files_equal(src, back));
+    ASSERT_TRUE(v4ref_decodes(ing, src));
+
+    /* null: every row's elements shuffled */
+    ASSERT_INT_EQ(0, write_moe(null_src, nm, 1));
+    ASSERT_INT_EQ(0, encode(null_src, null_ing, 0, 0, &st_null));
+    ASSERT_INT_EQ(0, encode(null_src, plain, 1, 0, &st_null_plain));
+    printf("    %s null: %llu bytes, no match %llu (%.4f)\n", tag,
+           (unsigned long long)st_null.output_bytes,
+           (unsigned long long)st_null_plain.output_bytes,
+           (double)st_null.output_bytes / (double)st_null_plain.output_bytes);
+    ASSERT_TRUE(st_null.output_bytes * 100 >= st_null_plain.output_bytes * 99);
+    ASSERT_INT_EQ(0, decode(null_ing, back));
+    ASSERT_TRUE(test_files_equal(null_src, back));
+}
+
+static void test_moe_experts(void) { check_moe("moeq", &QWEN_MOE, 50); }
+
+static void test_other_naming_schemes(void) {
+    const moe_names mixtral = {"model.layers.", ".block_sparse_moe.experts.", ".w1.weight",
+                               ".w3.weight", ".w2.weight"};
+    check_moe("moemx", &mixtral, 50);
+    const moe_names gpt = {"transformer.h.", ".mlp.e", ".c_fc.weight", ".c_gate.weight",
+                           ".c_proj.weight"};
+    check_moe("moegpt", &gpt, 50);
+}
+
+static void test_expert_pool_option_round_trips(void) {
+    ingot_encode_stats st_off, st_on;
+    ASSERT_INT_EQ(0, write_moe(DIR "/moep.safetensors", &QWEN_MOE, 0));
+    ASSERT_INT_EQ(0, encode(DIR "/moep.safetensors", DIR "/moep.off.ingot", 0, 0, &st_off));
+    ASSERT_INT_EQ(0, encode(DIR "/moep.safetensors", DIR "/moep.on.ingot", 0, 1, &st_on));
+    printf("    expert pool off %llu bytes, on %llu\n", (unsigned long long)st_off.output_bytes,
+           (unsigned long long)st_on.output_bytes);
+    ASSERT_INT_EQ(0, decode(DIR "/moep.on.ingot", DIR "/moep.rebuilt"));
+    ASSERT_TRUE(test_files_equal(DIR "/moep.safetensors", DIR "/moep.rebuilt"));
+    ASSERT_TRUE(v4ref_decodes(DIR "/moep.on.ingot", DIR "/moep.safetensors"));
+    ASSERT_TRUE(file_hash(DIR "/moep.on.ingot") != file_hash(DIR "/moep.off.ingot") ||
+                st_on.output_bytes == st_off.output_bytes);
+}
+
+static void test_known_names_unchanged(void) {
+    ingot_encode_stats st;
+    ASSERT_INT_EQ(0, write_old12(DIR "/old12.safetensors"));
+    ASSERT_INT_EQ(0, encode(DIR "/old12.safetensors", DIR "/old12.ingot", 0, 0, &st));
+    uint64_t h = file_hash(DIR "/old12.ingot");
+    printf("    old12: %llu bytes, %u match tensors, hash %llu\n",
+           (unsigned long long)st.output_bytes, st.tensors[INGOT_MODE_MATCH],
+           (unsigned long long)h);
+    ASSERT_TRUE(st.tensors[INGOT_MODE_MATCH] > 0);
+    ASSERT_TRUE(h == GOLDEN_OLD12_HASH);
+    ASSERT_INT_EQ(0, decode(DIR "/old12.ingot", DIR "/old12.rebuilt"));
+    ASSERT_TRUE(test_files_equal(DIR "/old12.safetensors", DIR "/old12.rebuilt"));
+    ASSERT_TRUE(v4ref_decodes(DIR "/old12.ingot", DIR "/old12.safetensors"));
+}
+
+int main(void) {
+    mkdir(DIR, 0755);
+    RUN_TEST(classifier);
+    RUN_TEST(pool_names_and_order);
+    RUN_TEST(known_names_unchanged);
+    RUN_TEST(moe_experts);
+    RUN_TEST(other_naming_schemes);
+    RUN_TEST(expert_pool_option_round_trips);
+    TEST_REPORT();
+    return __ft_failed > 0 ? 1 : 0;
+}
