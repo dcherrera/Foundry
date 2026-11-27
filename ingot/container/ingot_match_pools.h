@@ -9,7 +9,7 @@
  * @issues None
  * @todo   None
  *
- * A layer role is a 2-D BF16 tensor named P + A + "." + L + KEY, with A one of layers / blocks /
+ * A layer role is a 2-D BF16 tensor (or a 3-D [E, R, C] one, see below) named P + A + "." + L + KEY, with A one of layers / blocks /
  * h / layer (the last such "A.<digits>." in the name; A starts the name or follows a '.'), L
  * the layer number and KEY the rest of the name (it starts with '.').
  *
@@ -22,6 +22,9 @@
  * units when KEY ends in ".down_proj.weight", ".o_proj.weight", ".out_proj.weight",
  * ".w2.weight", ".c_proj.weight" or ".wo.weight", else row units. The unit length is the
  * residual width H.
+ *
+ * A 3-D tensor [E, R, C] is always an other role with row units: the matrix [E * R, C] (the same
+ * bytes), E * R units of length C.
  *
  * An expert index is the number in a KEY segment "experts.<digits>.".
  *

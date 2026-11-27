@@ -110,7 +110,7 @@ static int parse_options(int argc, char **argv, cli_options *o) {
                 return -1;
         } else if (!strcmp(a, "--max-version") && has_value) {
             o->max_version = atoi(argv[++i]);
-            if (o->max_version != 3 && o->max_version != 4)
+            if (o->max_version != 3 && o->max_version != 4 && o->max_version != 5)
                 return -1;
         } else if (!strcmp(a, "--search-layers") && has_value) {
             o->search_layers = atol(argv[++i]);
@@ -453,7 +453,7 @@ static void usage(void) {
             "                            a full round-trip check that needs no disk)\n"
             "       --policy auto|plain|delta   encode mode policy (default auto)\n"
             "       --no-predict         encode: no cross-tensor prediction (a version 2 file)\n"
-            "       --max-version 3|4    encode: newest format (default 4: match mode)\n"
+            "       --max-version 3|4|5  encode: newest format (default 5: match mode with 3-D tensors)\n"
             "       --refs PATH          earlier files of the model (match sources outside this\n"
             "                            file; encode and decode; repeat)\n"
             "       --pool-layers LIST   encode: match pool layer offsets (default 1,16)\n"

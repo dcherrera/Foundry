@@ -83,7 +83,8 @@ static long expert_of(const char *key) {
 
 int ingot_match_role_of(const char *name, ingot_dtype dtype, int ndim, const uint64_t *shape,
                         ingot_match_role *out) {
-    if (!name || dtype != INGOT_DTYPE_BF16 || ndim != 2 || !shape[0] || !shape[1])
+    if (!name || dtype != INGOT_DTYPE_BF16 || (ndim != 2 && ndim != 3) || !shape[0] || !shape[1] ||
+        (ndim == 3 && !shape[2]))
         return 0;
     size_t at, num, key;
     long layer;
@@ -91,7 +92,7 @@ int ingot_match_role_of(const char *name, ingot_dtype dtype, int ndim, const uin
         return 0;
     int rank = -1;
     ingot_predict_axis axis = INGOT_PREDICT_ROWS;
-    for (size_t k = 0; k < INGOT_MATCH_ROLE_SUFFIXES; k++)
+    for (size_t k = 0; ndim == 2 && k < INGOT_MATCH_ROLE_SUFFIXES; k++)
         if (!strcmp(name + key, ROLES[k].suffix)) {
             rank = ROLES[k].rank;
             axis = ROLES[k].axis;
@@ -99,7 +100,7 @@ int ingot_match_role_of(const char *name, ingot_dtype dtype, int ndim, const uin
         }
     long expert = -1;
     if (rank < 0) {
-        for (size_t k = 0; k < sizeof(WRITER_KEYS) / sizeof(WRITER_KEYS[0]); k++)
+        for (size_t k = 0; ndim == 2 && k < sizeof(WRITER_KEYS) / sizeof(WRITER_KEYS[0]); k++)
             if (ends_with(name + key, WRITER_KEYS[k]))
                 axis = INGOT_PREDICT_COLS;
         rank = axis == INGOT_PREDICT_ROWS ? INGOT_MATCH_RANK_OTHER_ROWS
@@ -107,10 +108,12 @@ int ingot_match_role_of(const char *name, ingot_dtype dtype, int ndim, const uin
         expert = expert_of(name + key);
     }
     int rows = axis == INGOT_PREDICT_ROWS;
+    uint64_t row_units = ndim == 3 ? shape[0] * shape[1] : shape[0];
+    uint64_t row_len = ndim == 3 ? shape[2] : shape[1];
     *out = (ingot_match_role){.is_role = 1, .prefix_len = at, .num_off = num, .key_off = key,
                               .layer = layer, .expert = expert, .rank = rank, .axis = axis,
-                              .units = rows ? shape[0] : shape[1],
-                              .unit_len = rows ? shape[1] : shape[0]};
+                              .units = rows ? row_units : shape[1],
+                              .unit_len = rows ? row_len : shape[0]};
     return 1;
 }
 

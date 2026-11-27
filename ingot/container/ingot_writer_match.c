@@ -39,6 +39,11 @@ typedef struct {
     int aligned_only; /* not in the sketch search: exact aligned candidates only */
 } pool_member;
 
+/* 3-D roles need format version 5; with max_version 4 only 2-D tensors are roles. */
+static int role_allowed(const ingot_encode_options *opt, int ndim) {
+    return ndim != 3 || opt->max_version == 0 || opt->max_version >= 5;
+}
+
 /* An other-role entry (see ingot_match_pools.h), for the per-layer coding order. */
 typedef struct {
     const char *name;
@@ -98,9 +103,10 @@ static int find_ref(ingot_match_writer *w, const char *name, const ingot_match_r
     ref_info ri = {0};
     if (!w->opt->refs || ingot_base_set_find(w->opt->refs, name, &bt) ||
         ingot_base_set_shape(w->opt->refs, &bt, &ri.e.ndim, ri.e.shape) ||
+        !role_allowed(w->opt, ri.e.ndim) ||
         !ingot_match_role_of(name, bt.dtype, ri.e.ndim, ri.e.shape, &ri.role) ||
         ri.role.unit_len != t->unit_len || (same_shape && ri.role.units != t->units) ||
-        bt.size != ri.e.shape[0] * ri.e.shape[1] * 2)
+        bt.size != ri.role.units * ri.role.unit_len * 2)
         return 0;
     if (w->ref_count == w->ref_capacity) {
         uint32_t cap = w->ref_capacity ? 2 * w->ref_capacity : 32;
@@ -227,7 +233,8 @@ int ingot_match_writer_create(const ingot_encode_options *opt, const ingot_layou
         const ingot_layout_tensor *lt = ingot_layout_tensor_at(layout, t);
         entry_info *ti = &w->info[tensor_entry[t]];
         ti->layout_index = t;
-        ti->is_target = ingot_match_role_of(lt->name, lt->dtype, lt->ndim, lt->shape, &ti->role);
+        ti->is_target = role_allowed(opt, lt->ndim) &&
+                        ingot_match_role_of(lt->name, lt->dtype, lt->ndim, lt->shape, &ti->role);
         if (ti->is_target && ti->role.rank >= INGOT_MATCH_RANK_OTHER_ROWS)
             w->other_count++;
     }
@@ -532,6 +539,31 @@ int ingot_match_writer_note_used(ingot_match_writer *w, size_t i, const uint32_t
 
 /* ---- Tail ---- */
 
+int ingot_match_writer_uses_3d(const ingot_match_writer *w, const ingot_entry *entries,
+                               const uint32_t *position) {
+    if (!w)
+        return 0;
+    uint32_t *at = calloc(w->entry_count ? w->entry_count : 1, sizeof(*at));
+    if (!at)
+        return -INGOT_ENOMEM;
+    for (size_t j = 0; j < w->entry_count; j++)
+        at[position[j]] = (uint32_t)j;
+    int found = 0;
+    for (size_t i = 0; !found && i < w->entry_count; i++) {
+        const entry_info *ti = &w->info[i];
+        found = ti->used_count && entries[i].ndim == 3;
+        for (uint32_t s = 0; !found && s < ti->used_count; s++) {
+            uint32_t ref = ti->used[s];
+            if (ref == INGOT_MATCH_SELF_REF)
+                continue;
+            found = ref < w->entry_count ? entries[at[ref]].ndim == 3
+                                         : w->refs[ref - w->entry_count].e.ndim == 3;
+        }
+    }
+    free(at);
+    return found;
+}
+
 size_t ingot_match_writer_tail_reserve(const ingot_match_writer *w) {
     size_t n = 8, targets = 0;
     for (uint32_t r = 0; r < w->ref_count; r++)
@@ -556,7 +588,6 @@ int ingot_match_writer_tail_write(const ingot_match_writer *w, const uint32_t *p
     int rc = refs && entry && count && src ? 0 : -INGOT_ENOMEM;
     for (uint32_t r = 0; !rc && r < w->ref_count; r++) {
         refs[r] = w->refs[r].e;
-        refs[r].ndim = 2;
     }
     size_t l = 0;
     for (size_t i = 0; !rc && i < w->entry_count; i++) {

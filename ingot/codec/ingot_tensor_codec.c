@@ -59,15 +59,23 @@ static int open_predict(const ingot_entry *e, const uint8_t *prefix, uint64_t av
     return rc;
 }
 
-/* A match payload: 2-D BF16, naming the same sources as its directory list (by hash). */
+/* A match payload: 2-D BF16, or 3-D [E, R, C] as the matrix [E * R, C] (row units only); naming
+ * the same sources as its directory list (by hash). */
 static int open_match(const ingot_entry *e, const uint8_t *prefix, uint64_t avail,
                       ingot_match_decoder **out, uint64_t *prefix_bytes) {
-    if (e->ndim != 2 || e->dtype != INGOT_DTYPE_BF16)
+    if ((e->ndim != 2 && e->ndim != 3) || e->dtype != INGOT_DTYPE_BF16)
         return -INGOT_EFORMAT;
-    int rc = ingot_match_decoder_open(e->shape[0], e->shape[1], prefix, avail, out, prefix_bytes);
+    uint64_t rows, cols;
+    ingot_entry_rows_cols(e, &rows, &cols);
+    int rc = ingot_match_decoder_open(rows, cols, prefix, avail, out, prefix_bytes);
     if (rc)
         return rc;
     const ingot_match_params *p = ingot_match_decoder_params(*out);
+    if (e->ndim == 3 && p->axis != INGOT_PREDICT_ROWS) {
+        ingot_match_decoder_close(*out);
+        *out = NULL;
+        return -INGOT_EFORMAT;
+    }
     uint32_t refs[INGOT_MATCH_MAX_SOURCES];
     for (uint32_t s = 0; s < p->source_count; s++)
         refs[s] = p->source[s].ref;
@@ -169,10 +177,14 @@ int ingot_tensor_decoder_bind(ingot_tensor_decoder *d, uint32_t j, const ingot_e
         const ingot_match_params *p = ingot_match_decoder_params(d->match);
         if (j < p->source_count && p->source[j].self)
             return 0; /* blocks read the tensor being decoded */
-        if (!pe || !data || pe->dtype != INGOT_DTYPE_BF16 || pe->ndim != 2 ||
-            pe->shape[0] * pe->shape[1] * 2 != pe->source_size)
+        uint64_t rows = 0, cols = 0;
+        if (pe)
+            ingot_entry_rows_cols(pe, &rows, &cols);
+        if (!pe || !data || pe->dtype != INGOT_DTYPE_BF16 || (pe->ndim != 2 && pe->ndim != 3) ||
+            rows * cols * 2 != pe->source_size ||
+            (pe->ndim == 3 && j < p->source_count && p->source[j].axis != INGOT_PREDICT_ROWS))
             return -INGOT_EFORMAT;
-        return ingot_match_decoder_bind(d->match, j, pe->shape[0], pe->shape[1],
+        return ingot_match_decoder_bind(d->match, j, rows, cols,
                                         (const uint16_t *)(const void *)data);
     }
     if (!d->predict || !pe || !data || pe->dtype != INGOT_DTYPE_BF16 || pe->ndim != 2 ||

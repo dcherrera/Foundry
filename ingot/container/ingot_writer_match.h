@@ -73,6 +73,16 @@ int ingot_match_writer_prepare(ingot_match_writer *w, size_t i, const uint8_t *d
                                const uint32_t *position, ingot_writer_match *out);
 
 /**
+ * Does any written match entry, or a source one names, have a 3-D shape (the file then needs
+ * format version 5)? position[j]: directory position of entry j.
+ * @return 1, 0 or -INGOT_ENOMEM
+ *
+ * Thread-safe: no   Reentrant: yes   Signal-safe: no
+ */
+int ingot_match_writer_uses_3d(const ingot_match_writer *w, const ingot_entry *entries,
+                               const uint32_t *position);
+
+/**
  * Free a prepared candidate's arrays.
  *
  * Thread-safe: no   Reentrant: yes   Signal-safe: no

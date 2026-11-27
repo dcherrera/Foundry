@@ -1,4 +1,4 @@
-# .ingot format, version 4
+# .ingot format, version 5
 
 Exact (lossless) storage of a safetensors or GGUF file. Decoding gives back every tensor
 bit-identical and the whole source file byte-identical (same SHA-256). All integers are
@@ -16,14 +16,15 @@ its place in the output, and a partner until its last dependent is decoded (abou
 tensors), and still writes the source in order. Version 4 adds match entries (mode 7),
 whose sources may also be tensors of earlier files of the same model (external refs, read from
 the files already rebuilt); the directory tail lists every source, so the decoder knows what to
-hold before it reaches the payloads.
+hold before it reaches the payloads. Version 5 lets a match entry, and a source it names, be a
+3-D tensor (see Mode 7); nothing else changes.
 
 ## File
 
 | Offset | Type | Field |
 |---|---|---|
 | 0 | u8[4] | magic `INGT` |
-| 4 | u32 | format version: 4 if the file has match targets (a directory tail), else 3 if it has a mode 6 entry or payloads out of source order, else 2 (same header; readers refuse versions they do not know) |
+| 4 | u32 | format version: 5 if a match entry or one of its sources is a 3-D tensor, else 4 if the file has match targets (a directory tail), else 3 if it has a mode 6 entry or payloads out of source order, else 2 (same header; readers refuse versions they do not know) |
 | 8 | u32 | entry count |
 | 12 | u32 | source kind: 1 safetensors, 2 GGUF |
 | 16 | u64 | source header offset (= 144) |
@@ -47,7 +48,7 @@ before the tensor data, alignment padding included), padded to 8; then the direc
 |---|---|
 | u16, u8[n] | name length, name (empty = filler bytes between or after tensors) |
 | u8 | dtype: 0 other, 1 BF16, 2 F16, 3 F32, 4 F64, 5 I8, 6 U8, 7 I16, 8 U16, 9 I32, 10 U32, 11 I64, 12 U64, 13 BOOL; 64 + ggml type for other GGUF types (72 = Q8_0, 75..78 = Q3_K..Q6_K) |
-| u8 | mode: 0 raw, 1 plain, 2 delta, 3 quant, 4 quant delta, 5 block delta, 6 predict (version 3 and later), 7 match (version 4); a mode newer than the file version is refused as unsupported |
+| u8 | mode: 0 raw, 1 plain, 2 delta, 3 quant, 4 quant delta, 5 block delta, 6 predict (version 3 and later), 7 match (version 4; 3-D tensors: version 5); a mode newer than the file version is refused as unsupported |
 | u8 | ndim (≤ 8), u8 zero |
 | u64[ndim] | shape, row-major (the last dimension is contiguous; GGUF dims are listed reversed) |
 | u64 ×6 | source offset, source size, payload offset, payload size, hash, base hash |
@@ -220,7 +221,7 @@ partner that is not a 2-D BF16 [rows, H] tensor covering every mapped row.
 The encoder fits a, b per unit by least squares and picks C, E, S and width (smallest exact
 coded size, tables included); none of that is part of the format.
 
-## Mode 7: match (BF16, version 4)
+## Mode 7: match (BF16, version 4; 3-D tensors, version 5)
 
 A target tensor D coded given up to 8 partner units per unit, each chosen from any earlier
 tensor: another entry of this file, D's own earlier rows, or a tensor of an earlier file of the
@@ -232,6 +233,15 @@ the contexts and weight coding are mode 6's.
 or columns of a [H, n_s] tensor (axis 1). Its ref is a directory index earlier in payload order,
 `entry_count + r` for external ref r (directory tail), or `0xFFFFFFFF` for D itself (self: axis
 0 only, D's axis 0, n = U; unit u uses rows i < u only).
+
+**3-D tensors (version 5).** A BF16 tensor of shape [E, R, C] (a directory entry or an external
+ref, ndim 3, no zero dimension) is the matrix [E · R, C] over the same bytes: unit j (axis 0
+only) is row j mod R of slab j div R, so U (or n_s) = E · R and H = C. A 3-D tensor is addressed
+exactly as a 2-D one of that shape: a source record names it by its ref, `axis` 0, `n` = E · R,
+and the unit length H = C must match the target's. A 3-D target and a 2-D source (or the
+reverse) of equal unit length H mix freely; a source's index is its flat unit index. A decoder
+refuses a 3-D tensor whose prefix or source record has axis 1, and a 3-D match entry in a file
+older than version 5 (version 4 readers refuse version 5 by its version number).
 
 **Side stream** (one block in the prefix, its own static tables; units in order 0 .. U − 1):
 - scale s_u + 128 (context 0, alphabet 256; unit RMS ≈ 2^(s_u/4));
@@ -262,7 +272,7 @@ directory tail's list for the entry.
 
 The encoder's search (which partners, K, E, C, classes) is not part of the format.
 
-## Directory tail (version 4)
+## Directory tail (versions 4 and 5)
 
 After the directory entries, inside `directory size`:
 `u32 R`, R external refs `{u16 name length, name, u8 dtype, u8 ndim, u16 0, u64 shape[ndim],
@@ -279,7 +289,7 @@ Version 1 files (safetensors only, plain / delta / raw) put the directory at the
 64-byte header (no source kind, digests or base fields) and payloads without the frame.
 Readers still decode them by random access; they cannot be streamed.
 
-## Not in version 4
+## Not in version 5
 
 F16/F32 entropy coding, chained deltas (a delta base must be a model file or a plain/raw/quant
 .ingot entry), a row × column scale context for BF16 (measured: −0.003 to −0.025 bits/weight for

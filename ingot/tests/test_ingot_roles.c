@@ -13,6 +13,7 @@
 #include <sys/stat.h>
 
 #include "lib/test.h"
+#include "ingot/container/ingot_base.h"
 #include "ingot/container/ingot_match_pools.h"
 #include "ingot/container/ingot_reader.h"
 #include "ingot/container/ingot_stream.h"
@@ -66,7 +67,6 @@ static void test_classifier(void) {
         {"model.xlayers.3.mlp.up_proj.weight", 2, 64, 32, 0, 0, 0, 0, 0, 0, 0},
         {"model.layers.3", 2, 64, 32, 0, 0, 0, 0, 0, 0, 0},
         {"model.layers.3.mlp.up_proj.bias", 1, 64, 0, 0, 0, 0, 0, 0, 0, 0},
-        {"model.layers.3.mlp.experts.gate_up_proj", 3, 64, 32, 0, 0, 0, 0, 0, 0, 0},
     };
     for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
         const role_case *k = &cases[i];
@@ -89,6 +89,24 @@ static void test_classifier(void) {
     ingot_match_role r;
     ASSERT_INT_EQ(0, ingot_match_role_of("model.layers.3.mlp.up_proj.weight", INGOT_DTYPE_F32, 2,
                                          shape, &r));
+    /* a 3-D [E, R, C] tensor is the matrix [E * R, C]: an other role with row units, whatever
+     * its key says */
+    uint64_t s3[3] = {8, 64, 32};
+    ASSERT_INT_EQ(1, ingot_match_role_of("model.layers.3.mlp.experts.gate_up_proj", INGOT_DTYPE_BF16,
+                                         3, s3, &r));
+    ASSERT_INT_EQ(INGOT_MATCH_RANK_OTHER_ROWS, r.rank);
+    ASSERT_INT_EQ(1, r.axis == INGOT_PREDICT_ROWS);
+    ASSERT_INT_EQ(8 * 64, (int)r.units);
+    ASSERT_INT_EQ(32, (int)r.unit_len);
+    ASSERT_INT_EQ(1, ingot_match_role_of("model.layers.3.mlp.down_proj.weight", INGOT_DTYPE_BF16, 3,
+                                         s3, &r));
+    ASSERT_INT_EQ(INGOT_MATCH_RANK_OTHER_ROWS, r.rank);
+    ASSERT_INT_EQ(1, r.axis == INGOT_PREDICT_ROWS);
+    uint64_t s0[3] = {8, 64, 0};
+    ASSERT_INT_EQ(0, ingot_match_role_of("model.layers.3.mlp.experts.gate_up_proj", INGOT_DTYPE_BF16,
+                                         3, s0, &r));
+    ASSERT_INT_EQ(0, ingot_match_role_of("model.layers.3.mlp.experts.gate_up_proj", INGOT_DTYPE_BF16,
+                                         4, s3, &r));
 }
 
 static void test_pool_names_and_order(void) {
@@ -284,6 +302,8 @@ static int v4ref_decodes(const char *ingot, const char *source) {
     return test_files_equal(out, source);
 }
 
+static uint32_t version_of(const char *path);
+
 static void check_moe(const char *tag, const moe_names *nm, int expect_matches) {
     char src[128], ing[128], plain[128], null_src[128], null_ing[128], back[128];
     snprintf(src, sizeof(src), DIR "/%s.safetensors", tag);
@@ -302,6 +322,7 @@ static void check_moe(const char *tag, const moe_names *nm, int expect_matches) 
            st.tensors[INGOT_MODE_MATCH]);
     ASSERT_TRUE((int)st.tensors[INGOT_MODE_MATCH] >= expect_matches);
     ASSERT_TRUE(st.output_bytes < st_plain.output_bytes * 70 / 100);
+    ASSERT_INT_EQ(4, (int)version_of(ing)); /* 2-D match only: still version 4 */
     ASSERT_INT_EQ(0, decode(ing, back));
     ASSERT_TRUE(test_files_equal(src, back));
     ASSERT_TRUE(v4ref_decodes(ing, src));
@@ -359,6 +380,164 @@ static void test_known_names_unchanged(void) {
     ASSERT_TRUE(v4ref_decodes(DIR "/old12.ingot", DIR "/old12.safetensors"));
 }
 
+/* ---- 3-D tensors (version 5) --------------------------------------------------------------- */
+
+enum { T_LAYERS = 12, T_E = 4, T_R = 64, T_C = 256 };
+
+/* Layers first..last: gate_up [E, R, C] and down [E, C, R]. Layer L = a scaled copy of layer L-1
+ * (generated from layer 0, so a shard holding later layers still holds the same chain; null: rows
+ * shuffled). */
+static int write_3d(const char *path, int first, int last, int null) {
+    test_rng = 31337;
+    size_t n = (size_t)T_E * T_R * T_C;
+    uint16_t *gu = gauss_bf16(n, 0.02), *dn = gauss_bf16(n, 0.02);
+    fs_writer *w = fs_writer_new();
+    uint16_t *keep[2 * T_LAYERS];
+    size_t kept = 0;
+    int64_t s_gu[3] = {T_E, T_R, T_C}, s_dn[3] = {T_E, T_C, T_R};
+    for (int l = 0; l <= last; l++) {
+        if (l) {
+            uint16_t *g2 = scaled_copy(gu, (size_t)T_E * T_R, T_C, 0.5, null);
+            uint16_t *d2 = scaled_copy(dn, (size_t)T_E * T_C, T_R, 0.5, null);
+            gu = g2;
+            dn = d2;
+        }
+        keep[kept++] = gu;
+        keep[kept++] = dn;
+        char name[128];
+        if (l >= first) {
+            snprintf(name, sizeof(name), "model.layers.%d.mlp.experts.gate_up_proj", l);
+            fs_writer_add_tensor(w, name, FS_DTYPE_BF16, s_gu, 3, gu);
+            snprintf(name, sizeof(name), "model.layers.%d.mlp.experts.down_proj", l);
+            fs_writer_add_tensor(w, name, FS_DTYPE_BF16, s_dn, 3, dn);
+        }
+    }
+    int rc = fs_writer_save(w, path) ? 0 : -1;
+    fs_writer_free(w);
+    for (size_t i = 0; i < kept; i++)
+        free(keep[i]);
+    return rc;
+}
+
+static uint32_t version_of(const char *path) {
+    uint32_t v = 0;
+    return ingot_reader_probe(path, &v) == 1 ? v : 0;
+}
+
+/* The version 4 build must refuse a version 5 file with an error, writing nothing. */
+static int v4ref_refuses(const char *ingot) {
+    const char *bin = v4ref();
+    if (!bin) {
+        printf("    SKIPPED: no version 4 reference binary (build/ingot_v4ref)\n");
+        return 1;
+    }
+    char out[512], cmd[1024];
+    snprintf(out, sizeof(out), "%s.refused", ingot);
+    remove(out);
+    snprintf(cmd, sizeof(cmd), "'%s' decode -q '%s' '%s' 2>&1 | grep -q 'unsupported .ingot format'",
+             bin, ingot, out);
+    struct stat sb;
+    return system(cmd) == 0 && stat(out, &sb) != 0;
+}
+
+static void test_3d_planted_null_and_round_trip(void) {
+    ingot_encode_stats st, st_plain, st_v4, st_null, st_null_plain;
+    ASSERT_INT_EQ(0, write_3d(DIR "/t3.safetensors", 0, T_LAYERS - 1, 0));
+    ASSERT_INT_EQ(0, encode(DIR "/t3.safetensors", DIR "/t3.ingot", 0, 0, &st));
+    ASSERT_INT_EQ(0, encode(DIR "/t3.safetensors", DIR "/t3.nomatch.ingot", 1, 0, &st_plain));
+    printf("    3-D: %llu bytes, no match %llu (%.3f), %u match tensors\n",
+           (unsigned long long)st.output_bytes, (unsigned long long)st_plain.output_bytes,
+           (double)st.output_bytes / (double)st_plain.output_bytes,
+           st.tensors[INGOT_MODE_MATCH]);
+    ASSERT_TRUE((int)st.tensors[INGOT_MODE_MATCH] >= 2 * (T_LAYERS - 1) - 2);
+    ASSERT_TRUE(st.output_bytes < st_plain.output_bytes * 70 / 100);
+    ASSERT_INT_EQ(5, (int)version_of(DIR "/t3.ingot"));
+    ASSERT_INT_EQ(0, decode(DIR "/t3.ingot", DIR "/t3.rebuilt"));
+    ASSERT_TRUE(test_files_equal(DIR "/t3.safetensors", DIR "/t3.rebuilt"));
+    ASSERT_TRUE(v4ref_refuses(DIR "/t3.ingot"));
+
+    /* random access decodes every entry to the source bytes */
+    ingot_reader *r = NULL;
+    ASSERT_INT_EQ(0, ingot_reader_open(DIR "/t3.ingot", &r));
+    FILE *f = fopen(DIR "/t3.safetensors", "rb");
+    ASSERT_TRUE(f != NULL);
+    for (size_t i = 0; f && i < ingot_reader_count(r); i++) {
+        const ingot_entry *e = ingot_reader_entry(r, i);
+        uint8_t *a = malloc((size_t)e->source_size + 1), *b = malloc((size_t)e->source_size + 1);
+        ASSERT_INT_EQ(0, ingot_reader_decode(r, i, NULL, 2, a));
+        ASSERT_INT_EQ(0, fseek(f, (long)e->source_offset, SEEK_SET));
+        ASSERT_TRUE(fread(b, 1, (size_t)e->source_size, f) == e->source_size);
+        ASSERT_INT_EQ(0, memcmp(a, b, (size_t)e->source_size));
+        free(a);
+        free(b);
+    }
+    if (f)
+        fclose(f);
+    ingot_reader_close(r);
+
+    /* max version 4: 3-D tensors are not match targets, the file stays version 4 (or older) */
+    ingot_encode_options o4 = {.threads = 3, .self_check = 1, .max_version = 4};
+    ASSERT_INT_EQ(0, ingot_encode_file(DIR "/t3.safetensors", DIR "/t3.v4.ingot", &o4, &st_v4));
+    ASSERT_INT_EQ(0, (int)st_v4.tensors[INGOT_MODE_MATCH]);
+    ASSERT_TRUE((int)version_of(DIR "/t3.v4.ingot") <= 4);
+    ASSERT_INT_EQ(0, decode(DIR "/t3.v4.ingot", DIR "/t3.v4.rebuilt"));
+    ASSERT_TRUE(test_files_equal(DIR "/t3.safetensors", DIR "/t3.v4.rebuilt"));
+    ASSERT_TRUE(v4ref_decodes(DIR "/t3.v4.ingot", DIR "/t3.safetensors"));
+
+    /* null: rows shuffled. No gain, and no match entry: written as version 4 */
+    ASSERT_INT_EQ(0, write_3d(DIR "/t3n.safetensors", 0, T_LAYERS - 1, 1));
+    ASSERT_INT_EQ(0, encode(DIR "/t3n.safetensors", DIR "/t3n.ingot", 0, 0, &st_null));
+    ASSERT_INT_EQ(0, encode(DIR "/t3n.safetensors", DIR "/t3n.nomatch.ingot", 1, 0,
+                            &st_null_plain));
+    printf("    3-D null: %llu bytes, no match %llu (%.4f)\n",
+           (unsigned long long)st_null.output_bytes,
+           (unsigned long long)st_null_plain.output_bytes,
+           (double)st_null.output_bytes / (double)st_null_plain.output_bytes);
+    ASSERT_TRUE(st_null.output_bytes * 100 >= st_null_plain.output_bytes * 99);
+    ASSERT_INT_EQ(0, (int)st_null.tensors[INGOT_MODE_MATCH]);
+    ASSERT_INT_EQ(4, (int)version_of(DIR "/t3n.ingot"));
+    ASSERT_INT_EQ(0, decode(DIR "/t3n.ingot", DIR "/t3n.rebuilt"));
+    ASSERT_TRUE(test_files_equal(DIR "/t3n.safetensors", DIR "/t3n.rebuilt"));
+    ASSERT_TRUE(v4ref_decodes(DIR "/t3n.ingot", DIR "/t3n.safetensors"));
+}
+
+static void test_3d_external_refs(void) {
+    ingot_encode_stats st;
+    ASSERT_INT_EQ(0, write_3d(DIR "/s3a.safetensors", 0, 5, 0));
+    ASSERT_INT_EQ(0, write_3d(DIR "/s3b.safetensors", 6, 11, 0));
+    ASSERT_INT_EQ(0, encode(DIR "/s3a.safetensors", DIR "/s3a.ingot", 0, 0, &st));
+    const char *ref = DIR "/s3a.safetensors";
+    ingot_base_set *refs = NULL;
+    ASSERT_INT_EQ(0, ingot_base_set_open(&ref, 1, 2, &refs));
+    ingot_encode_options opt = {.threads = 3, .self_check = 1, .refs = refs};
+    ASSERT_INT_EQ(0, ingot_encode_file(DIR "/s3b.safetensors", DIR "/s3b.ingot", &opt, &st));
+    ingot_base_set_close(refs);
+    ASSERT_TRUE((int)st.tensors[INGOT_MODE_MATCH] >= 2);
+    ASSERT_INT_EQ(5, (int)version_of(DIR "/s3b.ingot"));
+    ASSERT_INT_EQ(0, decode(DIR "/s3a.ingot", DIR "/s3a.rebuilt"));
+    ASSERT_TRUE(test_files_equal(DIR "/s3a.safetensors", DIR "/s3a.rebuilt"));
+    ASSERT_INT_EQ(0, ingot_base_set_open(&ref, 1, 2, &refs));
+    ingot_input *in = NULL;
+    ingot_stream_options so = {.threads = 2, .refs = refs};
+    ASSERT_INT_EQ(0, ingot_input_open_path(DIR "/s3b.ingot", &in));
+    ASSERT_INT_EQ(0, ingot_stream_decode_to_file(in, DIR "/s3b.rebuilt", &so, NULL));
+    ingot_input_close(in);
+    ingot_base_set_close(refs);
+    ASSERT_TRUE(test_files_equal(DIR "/s3b.safetensors", DIR "/s3b.rebuilt"));
+    ASSERT_INT_EQ(-INGOT_EBASE, decode(DIR "/s3b.ingot", DIR "/s3b.nope"));
+}
+
+static void test_3d_corrupt_shape_or_axis_refused(void) {
+    /* version 5 relabelled over a version 4 file with 3-D match entries is fine, but a version 4
+     * label on a 3-D match file must not decode: its entries are not valid there */
+    ASSERT_INT_EQ(0, test_copy_flipped(DIR "/t3.ingot", DIR "/t3.as4.ingot", 4, 0x01, -1)); /* 5 -> 4 */
+    ingot_reader *r = NULL;
+    int rc = ingot_reader_open(DIR "/t3.as4.ingot", &r);
+    if (!rc)
+        ingot_reader_close(r);
+    ASSERT_TRUE(rc != 0 || decode(DIR "/t3.as4.ingot", DIR "/t3.as4.rebuilt") != 0);
+}
+
 int main(void) {
     mkdir(DIR, 0755);
     RUN_TEST(classifier);
@@ -367,6 +546,9 @@ int main(void) {
     RUN_TEST(moe_experts);
     RUN_TEST(other_naming_schemes);
     RUN_TEST(expert_pool_option_round_trips);
+    RUN_TEST(3d_planted_null_and_round_trip);
+    RUN_TEST(3d_external_refs);
+    RUN_TEST(3d_corrupt_shape_or_axis_refused);
     TEST_REPORT();
     return __ft_failed > 0 ? 1 : 0;
 }
