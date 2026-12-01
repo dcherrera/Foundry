@@ -14,12 +14,15 @@
  *   heads. RED: the program built with the red rebuild must DIFFER, both ways.
  * PRICE (one core): rebuild tiles/us L1 -> L1 on BRISC, NCRISC, the TRISCs.
  * PRICE (1 core, then each BX_COUNTS member count at once, core i from bank i % 8): control vs super
- *   with no rebuild, the reader rebuilding inline, the writer (NCRISC) rebuilding, and split.
+ *   with no rebuild, the reader rebuilding inline, the writer (NCRISC) rebuilding, and split. Every
+ *   arm streams the decode reader's block: BX_BLOCK columns (default 9) of depth tiles, two blocks in
+ *   flight (resident_matmul_reader.c's pipelined N-major read).
  *   P2 passes at a member count when a rebuild arm's aggregate tiles/us >= control's.
  *
  * Environment: FT_TT_TENSIX_INDEX (default 75), BX_CORES ("75,76,..."; the multi-core arms use its
  * first N for each N in BX_COUNTS, default "16,48"), FT_TT_FIRMWARE_DIR, FT_TT_PROGRAM_DIR (holds
- * itt_probe, itt_probe_red), BX_DEPTH (default 4), BX_STAGES (default "gate,l1,stream,multi").
+ * itt_probe, itt_probe_red), BX_DEPTH (default 4), BX_BLOCK (default 9), BX_STAGES (default
+ * "gate,l1,stream,multi").
  * Built by Makefile.ingotttprobe; run by run_ingottt_probe.sh.
  *
  * @status New 2026-12-01 (IngotTT P2).
@@ -49,14 +52,14 @@
 #define STATUS_MAGIC 0x54544950u
 #define DRAM_BASE 0x00200000u
 #define KT 160u              /* Qwen3.8's K = 5120: 160 tiles a column strip */
-#define NT 12u
-#define STREAM_TILES (KT * NT) /* 1920 tiles, 2.1 MB of Bfp8_b a core */
+#define NT 18u               /* two groups of the decode reader's 9-column block */
+#define STREAM_TILES (KT * NT) /* 2880 tiles, 3.1 MB of Bfp8_b a core */
 #define RING 4u
 #define ESCAPE_FIRST 5u        /* escape tiles: ESCAPE_FIRST, + ESCAPE_STRIDE, ... */
 #define ESCAPE_STRIDE 97u
 #define L1_SLOTS 16u          /* exponent heads per processor for the L1 arms */
 #define MAX_CORES 64u
-#define MOVER_ARGS 19u
+#define MOVER_ARGS 20u
 
 enum { MODE_L1 = 0, MODE_CONTROL = 1, MODE_SUPER = 2, MODE_VERIFY = 3, MODE_CONSUMER = 4, MODE_IDLE = 5 };
 
@@ -71,7 +74,7 @@ typedef struct probe_context {
     ft_tt_hardware_session session;
     ft_tt_firmware_set firmware;
     probe_core cores[MAX_CORES];
-    uint32_t core_count, depth;
+    uint32_t core_count, depth, nb;
     ft_tt_noc_coord dram[8];
     double ticks_per_us;
     unsigned char *tiles;   /* plain Bfp8_b, N-major */
@@ -176,14 +179,14 @@ static uint64_t strip_start(const probe_context *c, uint32_t column)
     return v;
 }
 
-static int probe_plan_place(probe_plan *plan, uint32_t depth)
+static int probe_plan_place(probe_plan *plan, uint32_t depth, uint32_t nb)
 {
     ft_tt_op_cb_request requests[5];
     int rc;
 
     plan->slot_bytes = (uint32_t)((ft_tt_ingottt_strip_bytes(KT, KT) + 63u) & ~63u);
-    requests[0] = (ft_tt_op_cb_request){0, plan->slot_bytes, 2u};
-    requests[1] = (ft_tt_op_cb_request){1, TILE_BYTES, RING * depth};
+    requests[0] = (ft_tt_op_cb_request){0, plan->slot_bytes, 2u * nb};
+    requests[1] = (ft_tt_op_cb_request){1, TILE_BYTES, RING * depth * nb};
     requests[2] = (ft_tt_op_cb_request){2, 64u, ((NT + 1u) * 8u + 63u) / 64u};
     requests[3] = (ft_tt_op_cb_request){3, 64u, 5u * L1_SLOTS};
     requests[4] = (ft_tt_op_cb_request){4, 64u, 6u}; /* 5 status blocks + the counters */
@@ -224,6 +227,7 @@ static void mover_args(const probe_context *c, const probe_core *core, const pro
     a[16] = plan->slot_bytes;
     a[17] = plan->index;
     a[18] = (uint32_t)c->view.header.datum_offset;
+    a[19] = mode == MODE_L1 ? 1u : c->nb;
 }
 
 /** Stage one core's arms (no GO): program, poisoned status, the strip index and strip 0 in L1. */
@@ -285,7 +289,7 @@ static int launch_cores(probe_context *c, const probe_core *cores, uint32_t coun
 {
     probe_plan plan;
     uint32_t started = 0;
-    int rc = probe_plan_place(&plan, c->depth);
+    int rc = probe_plan_place(&plan, c->depth, c->nb);
 
     for (uint32_t i = 0; i < count && rc == FT_TT_OK; i++)
         rc = stage_core(c, &cores[i], program, &plan, arm);
@@ -506,18 +510,19 @@ static void stream_arms(probe_context *c, uint32_t count)
 
     if (load_program("itt_probe", &program) != FT_TT_OK)
         return;
-    control = stream_arm(c, &program.program, count, "control (depth x 1088 B)", MODE_CONTROL, MODE_IDLE, 0u);
+    control = stream_arm(c, &program.program, count, "control (nb x depth x 1088 B)", MODE_CONTROL, MODE_IDLE, 0u);
     none = stream_arm(c, &program.program, count, "super, no rebuild", MODE_SUPER, MODE_IDLE, 0u);
     reader = stream_arm(c, &program.program, count, "super, reader rebuilds", MODE_SUPER, MODE_IDLE, 1u);
     writer = stream_arm(c, &program.program, count, "super, writer rebuilds", MODE_SUPER, MODE_CONSUMER, 2u);
     split = stream_arm(c, &program.program, count, "super, split reader/writer", MODE_SUPER, MODE_CONSUMER, 3u);
     best = reader > writer ? reader : writer;
     best = split > best ? split : best;
-    ft_tt_test_step("P2 %u members: control %.1f | super %.1f (%.3fx) | reader %.3fx writer %.3fx split %.3fx", count,
-                    control, none, control > 0 ? none / control : 0.0, control > 0 ? reader / control : 0.0,
+    ft_tt_test_step("P2 %u members (depth %u, block %u): control %.1f | super %.1f (%.3fx) | reader %.3fx writer %.3fx "
+                    "split %.3fx", count, c->depth, c->nb, control, none, control > 0 ? none / control : 0.0, control > 0 ? reader / control : 0.0,
                     control > 0 ? writer / control : 0.0, control > 0 ? split / control : 0.0);
     ft_tt_test_check_fmt("P2: best rebuild arm keeps up with today's read", control > 0.0 && best >= control,
-                         "%u members: best %.1f vs control %.1f tiles/us (%.3fx)", count, best, control,
+                         "%u members, depth %u, block %u: best %.1f vs control %.1f tiles/us (%.3fx)", count, c->depth,
+                         c->nb, best, control,
                          control > 0 ? best / control : 0.0);
     ft_tt_program_directory_release(&program);
 }
@@ -590,11 +595,13 @@ int main(void)
 
     memset(&c, 0, sizeof(c));
     c.depth = getenv("BX_DEPTH") ? (uint32_t)atoi(getenv("BX_DEPTH")) : 4u;
+    c.nb = getenv("BX_BLOCK") ? (uint32_t)atoi(getenv("BX_BLOCK")) : 9u;
     if (!stages || !*stages)
         stages = "gate,l1,stream,multi";
     n_counts = parse_list(getenv("BX_COUNTS") ? getenv("BX_COUNTS") : "16,48", counts, 8u);
-    if (c.depth == 0u || KT % c.depth || L1_SLOTS % c.depth) {
-        ft_tt_test_check_fmt("depth divides Kt and the L1 slots", 0, "depth %u", c.depth);
+    if (c.depth == 0u || KT % c.depth || L1_SLOTS % c.depth || c.nb == 0u || c.nb > 16u || NT % c.nb) {
+        ft_tt_test_check_fmt("depth divides Kt and the L1 slots, block divides Nt", 0, "depth %u block %u", c.depth,
+                             c.nb);
         return ft_tt_test_finish();
     }
     if (build_data(&c) != FT_TT_OK)

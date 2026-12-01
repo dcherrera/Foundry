@@ -24,33 +24,48 @@
 #define INGOTTT_OFFSET_BYTES 16u
 
 /** Rebuild from `offsets` (4 words) and a nonzero `base` into `out` (16 words). `red` (a
- *  compile-time 0 or 1) drops the top offset bit of one lane: the build the byte gate must reject. */
-static inline __attribute__((always_inline)) void ingottt_rebuild_exponents(const volatile uint32_t *offsets,
-                                                                            uint32_t base, volatile uint32_t *out,
-                                                                            uint32_t red)
+ *  compile-time 0 or 1) drops the top offset bit of one lane: the build the byte gate must reject.
+ *  Plain (not volatile) accesses, so the compiler can hoist the four loads ahead of the stores;
+ *  the caller ends its rebuild loop with ingottt_rebuild_fence() before anything (a NoC command,
+ *  a counter) publishes the result. */
+static inline __attribute__((always_inline)) void ingottt_rebuild_exponents(const uint32_t *offsets, uint32_t base,
+                                                                            uint32_t *out, uint32_t red)
 {
     const uint32_t mask = red ? 0x01030303u : 0x03030303u;
+    const uint32_t r0 = offsets[0], r1 = offsets[1], r2 = offsets[2], r3 = offsets[3];
     uint32_t base4 = base | base << 8; /* shifts, not a multiply: images link -nostdlib */
 
     base4 |= base4 << 16;
-#pragma GCC unroll 4
-    for (uint32_t q = 0; q < 4u; q++) {
-        const uint32_t r = offsets[q];
-
-        out[4u * q + 0u] = (r & mask) + base4;
-        out[4u * q + 1u] = ((r >> 2) & mask) + base4;
-        out[4u * q + 2u] = ((r >> 4) & mask) + base4;
-        out[4u * q + 3u] = ((r >> 6) & mask) + base4;
-    }
+    out[0] = (r0 & mask) + base4;
+    out[1] = ((r0 >> 2) & mask) + base4;
+    out[2] = ((r0 >> 4) & mask) + base4;
+    out[3] = ((r0 >> 6) & mask) + base4;
+    out[4] = (r1 & mask) + base4;
+    out[5] = ((r1 >> 2) & mask) + base4;
+    out[6] = ((r1 >> 4) & mask) + base4;
+    out[7] = ((r1 >> 6) & mask) + base4;
+    out[8] = (r2 & mask) + base4;
+    out[9] = ((r2 >> 2) & mask) + base4;
+    out[10] = ((r2 >> 4) & mask) + base4;
+    out[11] = ((r2 >> 6) & mask) + base4;
+    out[12] = (r3 & mask) + base4;
+    out[13] = ((r3 >> 2) & mask) + base4;
+    out[14] = ((r3 >> 4) & mask) + base4;
+    out[15] = ((r3 >> 6) & mask) + base4;
 }
 
 /** 64 B word copy (an escape). */
-static inline __attribute__((always_inline)) void ingottt_copy_exponents(const volatile uint32_t *raw,
-                                                                         volatile uint32_t *out)
+static inline __attribute__((always_inline)) void ingottt_copy_exponents(const uint32_t *raw, uint32_t *out)
 {
 #pragma GCC unroll 16
     for (uint32_t w = 0; w < 16u; w++)
         out[w] = raw[w];
+}
+
+/** Compiler fence: every rebuilt word is stored before what follows (a NoC command, a counter). */
+static inline __attribute__((always_inline)) void ingottt_rebuild_fence(void)
+{
+    __asm__ volatile("" ::: "memory");
 }
 
 #endif

@@ -35,7 +35,7 @@ void kernel_main(void)
     const uint32_t slots = ft_tensix_runtime_arg(4);
     volatile uint32_t *status = (volatile uint32_t *)(unsigned long)ft_tensix_runtime_arg(5);
     const uint32_t records = (kt + 3u) / 4u * 64u;
-    const volatile uint8_t *bases = (const volatile uint8_t *)(unsigned long)(strip + records);
+    const uint8_t *bases = (const uint8_t *)(unsigned long)(strip + records);
     const uint32_t escapes = strip + records + ((kt + 63u) & ~63u);
     uint32_t slot = 0;
 
@@ -49,19 +49,19 @@ void kernel_main(void)
         uint32_t ordinal = 0;
 
         for (uint32_t t = 0; t < kt; t++) {
-            volatile uint32_t *out = (volatile uint32_t *)(unsigned long)(pages + slot * INGOTTT_EXPONENT_BYTES);
+            uint32_t *out = (uint32_t *)(unsigned long)(pages + slot * INGOTTT_EXPONENT_BYTES);
             const uint32_t base = bases[t];
 
             if (base != 0u)
-                ingottt_rebuild_exponents((const volatile uint32_t *)(unsigned long)(strip + t * INGOTTT_OFFSET_BYTES),
-                                          base, out, PROBE_RED);
+                ingottt_rebuild_exponents((const uint32_t *)(unsigned long)(strip + t * INGOTTT_OFFSET_BYTES), base,
+                                          out, PROBE_RED);
             else
-                ingottt_copy_exponents((const volatile uint32_t *)(unsigned long)(escapes +
-                                                                               ordinal++ * INGOTTT_EXPONENT_BYTES),
+                ingottt_copy_exponents((const uint32_t *)(unsigned long)(escapes + ordinal++ * INGOTTT_EXPONENT_BYTES),
                                        out);
             slot = slot + 1u == slots ? 0u : slot + 1u;
         }
     }
+    ingottt_rebuild_fence();
     status[2] = ft_bh_wall_clock_low();
     status[3] = repeats * kt;
     status[0] = PROBE_STATUS_MAGIC;

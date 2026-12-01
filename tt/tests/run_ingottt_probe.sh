@@ -57,7 +57,7 @@ take_card
 FT_TT_DRIVER=udrv "$T" probe "$PROBE_CORES" --write --driver udrv > "$OUT/cores_before.txt" 2>&1
 say "cores before: $(grep -a '^probe:' "$OUT/cores_before.txt" | tail -1)"
 FT_TT_DRIVER=udrv FT_TT_FIRMWARE_DIR=$PROG/itt_probe FT_TT_PROGRAM_DIR=$PROG FT_TT_TENSIX_INDEX=$CORE_INDEX \
-  BX_CORES=$BX_CORES BX_STAGES=$STAGES BX_DEPTH=${BX_DEPTH:-4} BX_COUNTS=${BX_COUNTS:-16,48} timeout 1800 \
+  BX_CORES=$BX_CORES BX_STAGES=$STAGES BX_DEPTH=${BX_DEPTH:-4} BX_BLOCK=${BX_BLOCK:-9} BX_COUNTS=${BX_COUNTS:-16,48} timeout 1800 \
   ./build-ingotttprobe/test_ingottt_probe > "$OUT/probe.txt" 2>&1
 say "probe rc=$?"
 grep -a "PASS\|FAIL\|PRICE\|clock:\|verify\|passed\|failed" "$OUT/probe.txt" | cut -c1-300 | sed 's/^/   /' >> "$RES"
