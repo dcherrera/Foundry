@@ -159,7 +159,9 @@ ifdef USE_TT
                    tt/convert/ft_gguf_dequant.c \
                    tt/convert/ft_gguf_map.c \
                    tt/convert/ft_tt_precision_ledger.c \
-                   tt/convert/ft_tt_weight_convert.c
+                   tt/convert/ft_tt_weight_convert.c \
+                   tt/convert/ft_tt_ingottt.c \
+                   tt/convert/ft_tt_ingottt_file.c
   TT_HDR = $(wildcard tt/*.h) $(wildcard tt/convert/*.h)
 else
   LDFLAGS_TT =

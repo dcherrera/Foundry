@@ -145,7 +145,10 @@ typedef enum {
     FT_TT_FORMAT_BF16 = 1,   /**< 2 B/value, face-ordered tiles */
     FT_TT_FORMAT_BFP8_B = 2, /**< 1088 B/tile */
     FT_TT_FORMAT_BFP4_B = 3, /**< 576 B/tile */
-    FT_TT_FORMAT_BFP6_B = 4  /**< 832 B/tile; a DRAM format, expanded to Bfp8_b on the card */
+    FT_TT_FORMAT_BFP6_B = 4, /**< 832 B/tile; a DRAM format, expanded to Bfp8_b on the card */
+    /** An IngotTT-coded Bfp8_b matmul weight (convert/ft_tt_ingottt.h): a FILE format only,
+     *  expanded to Bfp8_b where it is read. Never a converter output. */
+    FT_TT_FORMAT_INGOTTT_E2 = 5
 } ft_tt_tensor_format;
 
 /** Which rung of the precision ladder to convert at. */

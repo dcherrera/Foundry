@@ -192,6 +192,13 @@ int main(int argc, char **argv)
                (flags & FT_TT_ARTIFACT_FLAG_ROPE_SPLIT_HALF) ? "split-half" : "interleaved(source)",
                (flags & FT_TT_ARTIFACT_FLAG_ROPE_PAIRS_REVERSED) ? ", pair index REVERSED" : "",
                (flags & ~FT_TT_ARTIFACT_FLAGS_KNOWN) ? "  UNKNOWN BITS SET" : "");
+        if (flags & FT_TT_ARTIFACT_FLAG_INGOTTT) {
+            fprintf(stderr, "%s: an IngotTT artifact (coded Bfp8_b weights); list its source with "
+                            "`ft_tt_ingottt expand` or check it with `ft_tt_ingottt verify`\n",
+                    argv[1]);
+            fclose(file);
+            return 1;
+        }
         if (flags & ~FT_TT_ARTIFACT_FLAGS_KNOWN) {
             fprintf(stderr, "%s: header flags 0x%08x carry bits this build does not know; the "
                             "payload may not mean what this tool would print\n",

@@ -119,7 +119,17 @@ ROUTE_SOURCES := $(CONVERT)/ft_bfp.c \
                  route_agreement_bfp4.c
 ROUTE_TARGET  := $(BUILD)/route_agreement_bfp4
 
-.PHONY: all check red clean bfp-reference bench format-map splice
+# IngotTT: the codec, the whole-artifact round trip and the loader's expanding upload
+# (ft_tt_fttw.c, with the device layer's two log symbols stubbed in the test).
+INGOTTT_SOURCES := $(CONVERT)/ft_tt_ingottt.c \
+                   $(CONVERT)/ft_tt_ingottt_file.c \
+                   $(CONVERT)/ft_float_convert.c \
+                   $(TT)/ft_tt_fttw.c \
+                   $(TT)/ft_tt_tilize.c \
+                   test_ingottt.c
+INGOTTT_TARGET  := $(BUILD)/test_ingottt
+
+.PHONY: all check red clean bfp-reference bench format-map splice ingottt
 
 # ns a value of the block-float unpack (the CPU oracle's per-weight cost). Not part of check.
 bench: | $(BUILD)
@@ -127,7 +137,7 @@ bench: | $(BUILD)
 	./$(BUILD)/bench_bfp_unpack
 
 all: $(BFP_TARGET) $(BFP6_TARGET) $(SPLIT_TARGET) $(CONVERT_TARGET) $(MOE_TARGET) $(CACHE_TARGET) \
-     $(FORMAT_MAP_TARGET) $(SPLICE_TARGET) $(ROUTE_TARGET)
+     $(FORMAT_MAP_TARGET) $(SPLICE_TARGET) $(ROUTE_TARGET) $(INGOTTT_TARGET)
 
 $(BUILD):
 	mkdir -p $(BUILD)
@@ -161,13 +171,16 @@ $(SPLICE_TARGET): $(SPLICE_SOURCES) synthetic_hybrid_checkpoint.h | $(BUILD)
 $(ROUTE_TARGET): $(ROUTE_SOURCES) synthetic_hybrid_checkpoint.h | $(BUILD)
 	$(CC) $(CFLAGS) $(ROUTE_SOURCES) -o $@ $(LDLIBS)
 
+$(INGOTTT_TARGET): $(INGOTTT_SOURCES) | $(BUILD)
+	$(CC) $(CFLAGS) $(INGOTTT_SOURCES) -o $@ $(LDLIBS)
+
 # Only the format-map pieces: a small build for a small disk.
 format-map: $(FORMAT_MAP_TARGET) $(ROUTE_TARGET)
 	./$(FORMAT_MAP_TARGET)
 	./$(ROUTE_TARGET)
 
 check: $(BFP_TARGET) $(BFP6_TARGET) $(SPLIT_TARGET) $(CONVERT_TARGET) $(MOE_TARGET) $(CACHE_TARGET) \
-       $(FORMAT_MAP_TARGET) $(SPLICE_TARGET) $(ROUTE_TARGET)
+       $(FORMAT_MAP_TARGET) $(SPLICE_TARGET) $(ROUTE_TARGET) $(INGOTTT_TARGET)
 	./$(BFP_TARGET)
 	./$(BFP6_TARGET)
 	./$(SPLIT_TARGET)
@@ -177,10 +190,11 @@ check: $(BFP_TARGET) $(BFP6_TARGET) $(SPLIT_TARGET) $(CONVERT_TARGET) $(MOE_TARG
 	./$(FORMAT_MAP_TARGET)
 	./$(SPLICE_TARGET)
 	./$(ROUTE_TARGET)
+	./$(INGOTTT_TARGET)
 
 # Full rebuild, then run. Use this for every red/green pass.
 red: clean $(BFP_TARGET) $(CONVERT_TARGET) $(MOE_TARGET) $(CACHE_TARGET) $(FORMAT_MAP_TARGET) $(SPLICE_TARGET) \
-     $(ROUTE_TARGET)
+     $(ROUTE_TARGET) $(INGOTTT_TARGET)
 	-./$(BFP_TARGET)
 	-./$(CONVERT_TARGET)
 	-./$(MOE_TARGET)
@@ -188,6 +202,11 @@ red: clean $(BFP_TARGET) $(CONVERT_TARGET) $(MOE_TARGET) $(CACHE_TARGET) $(FORMA
 	-./$(FORMAT_MAP_TARGET)
 	-./$(SPLICE_TARGET)
 	-./$(ROUTE_TARGET)
+	-./$(INGOTTT_TARGET)
+
+# Only the IngotTT pieces.
+ingottt: $(INGOTTT_TARGET)
+	./$(INGOTTT_TARGET)
 
 # Only the splice pieces.
 splice: $(SPLICE_TARGET)
