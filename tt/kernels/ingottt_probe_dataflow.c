@@ -11,9 +11,9 @@
  *                     a two-slot strip ring (prefetched a strip ahead), then ONE depth x 1024 B
  *                     datum read a block to page + depth*64 (the super page:
  *                     [depth x 64 B exponents][depth x 1024 B datums]). Rebuild of the exponent head:
- *                     0 none, 1 the reader, right after issuing the block's datum read (disjoint
- *                     bytes, so it overlaps the DRAM wait), 2 NCRISC (mode 4) through two L1
- *                     counters, 3 split: the reader rebuilds tiles k < depth/2, NCRISC the rest
+ *                     0 none, 1 the reader, after issuing the NEXT block's datum read (two reads in
+ *                     flight, disjoint bytes, so it overlaps the DRAM wait), 2 NCRISC (mode 4) through
+ *                     two L1 counters, 3 split: the reader rebuilds tiles k < depth/2, NCRISC the rest
  *     3  verify       mode 2 with rebuild 1, every page written back to DRAM as plain tiles
  *     4  consumer     NCRISC side of rebuild 2 / 3: wait `landed`, rebuild, publish `freed`
  *     5  idle
@@ -122,34 +122,47 @@ static void issue_strip(const probe_args *a, uint32_t s)
                        strip_offset(a, column + 1u) - start);
 }
 
-/** Global block g -> its strip index s, row kt0, ring slot and page address. */
-static void block_place(const probe_args *a, uint32_t g, uint32_t *s, uint32_t *kt0, uint32_t *pages)
-{
-    const uint32_t per_strip = a->kt / a->depth;
+/** Where block g sits: strip s (its column s % nt), row kt0 and ring slot. Advanced a block at a time, so the
+ *  hot loop has no divisions (the reader would not pay them either). */
+typedef struct block_at {
+    uint32_t s, column, kt0, slot;
+} block_at;
 
-    *s = g / per_strip;
-    *kt0 = (g % per_strip) * a->depth;
-    *pages = a->pages + (g % a->ring) * a->depth * INGOTTT_TILE_BYTES;
+static void block_next(const probe_args *a, block_at *at)
+{
+    at->kt0 += a->depth;
+    if (at->kt0 == a->kt) {
+        at->kt0 = 0u;
+        at->s++;
+        at->column = at->column + 1u == a->nt ? 0u : at->column + 1u;
+    }
+    at->slot = at->slot + 1u == a->ring ? 0u : at->slot + 1u;
 }
 
-static void issue_datums(const probe_args *a, uint32_t g, uint32_t trid)
+static uint32_t block_pages(const probe_args *a, const block_at *at)
 {
-    uint32_t s, kt0, pages;
+    return a->pages + at->slot * a->depth * INGOTTT_TILE_BYTES;
+}
 
-    block_place(a, g, &s, &kt0, &pages);
+static uint32_t strip_slot(const probe_args *a, uint32_t s)
+{
+    return a->strip_ring + (s & 1u) * a->slot_bytes;
+}
+
+static void issue_datums(const probe_args *a, const block_at *at, uint32_t trid)
+{
     ft_tensix_noc_read_set_trid(trid);
-    ft_tensix_noc_read(a->payload + a->datum_offset + ((uint64_t)(s % a->nt) * a->kt + kt0) * INGOTTT_DATUM_BYTES,
-                       pages + a->depth * INGOTTT_EXPONENT_BYTES, a->depth * INGOTTT_DATUM_BYTES);
+    ft_tensix_noc_read(a->payload + a->datum_offset + ((uint64_t)at->column * a->kt + at->kt0) * INGOTTT_DATUM_BYTES,
+                       block_pages(a, at) + a->depth * INGOTTT_EXPONENT_BYTES, a->depth * INGOTTT_DATUM_BYTES);
 }
 
-/** The super page of block g back to DRAM as plain tiles (verify only). */
-static void write_back(const probe_args *a, uint32_t g)
+/** The super page of a block back to DRAM as plain tiles (verify only). */
+static void write_back(const probe_args *a, const block_at *at)
 {
-    uint32_t s, kt0, pages;
+    const uint32_t pages = block_pages(a, at);
 
-    block_place(a, g, &s, &kt0, &pages);
     for (uint32_t k = 0; k < a->depth; k++) {
-        const uint64_t tile = (uint64_t)(s % a->nt) * a->kt + kt0 + k;
+        const uint64_t tile = (uint64_t)at->column * a->kt + at->kt0 + k;
 
         ft_tensix_noc_write(pages + k * INGOTTT_EXPONENT_BYTES, a->out + tile * INGOTTT_TILE_BYTES,
                             INGOTTT_EXPONENT_BYTES);
@@ -165,52 +178,57 @@ static uint32_t reader_tiles(const probe_args *a)
     return a->rebuild == 1u ? a->depth : a->rebuild == 3u ? a->depth / 2u : 0u;
 }
 
-/** Mode 2 (and 3). Returns tiles streamed; errors go to status[4]. */
+/**
+ * Mode 2 (and 3). Returns tiles streamed; errors go to status[4].
+ * Per block g: issue block g+1's datum read first (two reads in flight, as in the control), publish g to the
+ * consumer, rebuild the reader's share of g while both reads land, then wait for g's datums.
+ */
 static uint32_t run_super(const probe_args *a, uint32_t write)
 {
     const uint32_t per_strip = a->kt / a->depth, strips = a->nt * a->repeats, total = strips * per_strip;
-    const uint32_t mine = reader_tiles(a);
+    const uint32_t mine = reader_tiles(a), consumer = a->rebuild >= 2u;
     escape_cursor cursor = {UINT32_MAX, 0u, 0u};
+    block_at at = {0u, 0u, 0u, 0u};
     uint32_t escapes = 0;
 
     issue_strip(a, 0u);
     ft_tensix_noc_read_barrier_trid(STRIP_TRID);
     if (strips > 1u)
         issue_strip(a, 1u);
-    issue_datums(a, 0u, 1u);
+    issue_datums(a, &at, 1u);
     for (uint32_t g = 0; g < total; g++) {
-        uint32_t s, kt0, pages;
+        block_at next = at;
 
-        block_place(a, g, &s, &kt0, &pages);
-        if (mine)
-            escapes += rebuild_tiles(a, &cursor, s, a->strip_ring + (s & 1u) * a->slot_bytes, kt0, 0u, mine, pages);
-        else if (a->rebuild >= 2u)
-            a->counters[0] = g + 1u; /* the consumer may rebuild block g (its strip has landed) */
+        block_next(a, &next);
         if (g + 1u < total) {
-            const uint32_t next_strip = (g + 1u) / per_strip;
-
-            if (next_strip != s) { /* the next block opens a strip: it must have landed */
-                ft_tensix_noc_read_barrier_trid(STRIP_TRID);
-                if (a->rebuild >= 2u && wait_at_least(&a->counters[1], g + 1u)) {
-                    a->status[4] = 1u; /* the consumer still reads the slot being refilled */
-                    break;
-                }
-                if (next_strip + 1u < strips)
-                    issue_strip(a, next_strip + 1u);
-            }
-            if (a->rebuild >= 2u && g + 1u >= a->ring && wait_at_least(&a->counters[1], g + 2u - a->ring)) {
+            /* the consumer must be done with the block that last used next's slot */
+            if (consumer && g + 1u >= a->ring && wait_at_least(&a->counters[1], g + 2u - a->ring)) {
                 a->status[4] = 1u;
                 break;
             }
-            issue_datums(a, g + 1u, 1u + ((g + 1u) & 1u));
+            issue_datums(a, &next, 1u + ((g + 1u) & 1u));
+        }
+        if (consumer)
+            a->counters[0] = g + 1u; /* the consumer may rebuild block g (its strip has landed) */
+        if (mine)
+            escapes += rebuild_tiles(a, &cursor, at.s, strip_slot(a, at.s), at.kt0, 0u, mine, block_pages(a, &at));
+        if (g + 1u < total && next.s != at.s) { /* the next block opens a strip: it must have landed */
+            ft_tensix_noc_read_barrier_trid(STRIP_TRID);
+            if (consumer && wait_at_least(&a->counters[1], g + 1u)) {
+                a->status[4] = 1u; /* the consumer still reads the slot being refilled */
+                break;
+            }
+            if (next.s + 1u < strips)
+                issue_strip(a, next.s + 1u);
         }
         ft_tensix_noc_read_barrier_trid(1u + (g & 1u));
         if (write)
-            write_back(a, g);
+            write_back(a, &at);
+        at = next;
     }
     ft_tensix_noc_read_barrier();
     ft_tensix_noc_read_set_trid(0u);
-    if (a->rebuild >= 2u && a->status[4] == 0u && wait_at_least(&a->counters[1], total))
+    if (consumer && a->status[4] == 0u && wait_at_least(&a->counters[1], total))
         a->status[4] = 1u;
     a->status[5] = escapes;
     return a->status[4] ? 0u : total * a->depth;
@@ -222,18 +240,17 @@ static uint32_t run_consumer(const probe_args *a)
     const uint32_t per_strip = a->kt / a->depth, total = a->nt * a->repeats * per_strip;
     const uint32_t first = a->rebuild == 3u ? a->depth / 2u : 0u;
     escape_cursor cursor = {UINT32_MAX, 0u, 0u};
+    block_at at = {0u, 0u, 0u, 0u};
     uint32_t escapes = 0;
 
     for (uint32_t g = 0; g < total; g++) {
-        uint32_t s, kt0, pages;
-
         if (wait_at_least(&a->counters[0], g + 1u)) {
             a->status[4] = 1u;
             return 0u;
         }
-        block_place(a, g, &s, &kt0, &pages);
-        escapes += rebuild_tiles(a, &cursor, s, a->strip_ring + (s & 1u) * a->slot_bytes, kt0, first, a->depth, pages);
+        escapes += rebuild_tiles(a, &cursor, at.s, strip_slot(a, at.s), at.kt0, first, a->depth, block_pages(a, &at));
         a->counters[1] = g + 1u;
+        block_next(a, &at);
     }
     a->status[5] = escapes;
     return total * (a->depth - first);

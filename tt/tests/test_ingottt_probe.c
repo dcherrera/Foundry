@@ -52,6 +52,8 @@
 #define NT 12u
 #define STREAM_TILES (KT * NT) /* 1920 tiles, 2.1 MB of Bfp8_b a core */
 #define RING 4u
+#define ESCAPE_FIRST 5u        /* escape tiles: ESCAPE_FIRST, + ESCAPE_STRIDE, ... */
+#define ESCAPE_STRIDE 97u
 #define L1_SLOTS 16u          /* exponent heads per processor for the L1 arms */
 #define MAX_CORES 64u
 #define MOVER_ARGS 19u
@@ -327,6 +329,10 @@ static int build_data(probe_context *c)
     if (values && c->tiles && memory) {
         for (size_t i = 0; i < (size_t)STREAM_TILES * TILE_VALUES; i++)
             values[i] = random_weight();
+        /* ~1% of tiles get one 16-value row scaled by 2^6 (exponent span > 3), so the card streams escapes too */
+        for (size_t t = ESCAPE_FIRST; t < STREAM_TILES; t += ESCAPE_STRIDE)
+            for (size_t j = 0; j < 16u; j++)
+                values[t * TILE_VALUES + j] *= 64.0f;
         ft_bfp_pack_tiles(FT_BFP_BFP8_B, values, STREAM_TILES, c->tiles);
         rc = ft_tt_ingottt_encode_tensor(c->tiles, KT, NT, memory, &stats) == FT_TT_INGOTTT_OK ? FT_TT_OK
                                                                                               : FT_TT_EINVAL;
@@ -337,7 +343,8 @@ static int build_data(probe_context *c)
     c->payload_bytes = bytes;
     if (rc == FT_TT_OK && ft_tt_ingottt_view_open(c->payload, bytes, KT, NT, &c->view) != FT_TT_INGOTTT_OK)
         rc = FT_TT_EINVAL;
-    ft_tt_test_check_fmt("synthetic Bfp8_b tensor encodes to IngotTT E2", rc == FT_TT_OK,
+    ft_tt_test_check_fmt("synthetic Bfp8_b tensor encodes to IngotTT E2, with escapes",
+                         rc == FT_TT_OK && c->view.header.escapes > 0u,
                          "%u x %u tiles, %llu escapes (%.2f%%), %zu -> %zu B", KT, NT,
                          (unsigned long long)c->view.header.escapes,
                          100.0 * (double)c->view.header.escapes / STREAM_TILES, (size_t)STREAM_TILES * TILE_BYTES,
@@ -384,7 +391,8 @@ static uint32_t verify_once(probe_context *c, const char *program_name)
         if (rc == FT_TT_OK)
             rc = noc_read(c, core->bank.x, core->bank.y, DRAM_BASE + core->region + verify_offset(c), back,
                           (size_t)STREAM_TILES * TILE_BYTES);
-        if (rc == FT_TT_OK && rate.error[0] == 0u) {
+        /* every escape of the tensor must have gone through the card's escape path */
+        if (rc == FT_TT_OK && rate.error[0] == 0u && rate.escapes[0] == c->view.header.escapes) {
             differ = 0;
             for (uint32_t t = 0; t < STREAM_TILES; t++)
                 differ += memcmp(back + (size_t)t * TILE_BYTES, c->tiles + (size_t)t * TILE_BYTES, TILE_BYTES) != 0;
