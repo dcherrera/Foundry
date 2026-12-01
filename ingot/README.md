@@ -26,6 +26,9 @@ original tiles as it uploads them. It lives with the FTTW code it extends:
 `tt/convert/tools/ft_tt_ingottt` (`encode`, `expand`, `verify --source`), tests
 `make -C tt/convert/tests ingottt`.
 
+`ingotts/` holds the IngotTS decoder for training-data shards: our own Zstandard decoder, written
+from RFC 8878 ([`ingotts/README.md`](ingotts/README.md)).
+
 ## Build and test
 
 ```
