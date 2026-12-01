@@ -1,0 +1,94 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 David (Corey) Herrera
+# Foundry Blackhole backend — the prefill grid's pipelined A-multicast (rtriad_grid_amc), off
+# hardware: kernels/resident_matmul_amc.h run on simulated cores (test_grid_amc.c).
+#
+#   make -f Makefile.gridamc run     the protocol (test_grid_amc.c)
+#   make -f Makefile.gridamc plan    the host plan: groups, args, reset (test_grid_amc_plan.c)
+#
+# NO CARD. RED arms, each must FAIL (built in their own directory):
+#   make -f Makefile.gridamc RED=skip_payload run   the leader never sends A (receivers stale)
+#   make -f Makefile.gridamc mutants                every kernel-header mutant below must FAIL
+
+CC      ?= cc
+SRC_DIR := ..
+RED     ?=
+MUTANT  ?=
+BUILD   := ../build/test-gridamc$(if $(RED),-red-$(RED),)$(if $(MUTANT),-mutant-$(MUTANT),)
+KERNELS := $(if $(MUTANT),$(BUILD)/mutant,$(SRC_DIR))
+
+CFLAGS  := -std=c11 -O1 -g \
+           -Wall -Wextra -Werror -pedantic \
+           -Wshadow -Wconversion -Wformat=2 \
+           -fstack-protector-strong -pthread \
+           -I$(KERNELS) -I$(KERNELS)/kernels -I$(SRC_DIR) -I$(SRC_DIR)/kernels
+ifeq ($(RED),skip_payload)
+CFLAGS  += -DGRID_AMC_TEST_RED_SKIP_PAYLOAD
+endif
+
+DEPFLAGS := -MMD -MP
+
+OBJECTS := $(BUILD)/test_grid_amc.o $(BUILD)/ft_tt_test_report.o
+TARGET  := $(BUILD)/test_grid_amc
+
+# Each mutant is one sed over kernels/resident_matmul_amc.h; each must make the suite FAIL.
+#   announce_early   a receiver announces block b+1 before its compute freed the chunk
+#   no_flush         the leader announces without the payload-left barrier
+#   no_ready_wait    the leader sends without waiting for the receivers' chunks
+#   no_ring_check    a drifted ring is not refused
+#   no_tag           receivers do not check the descriptor tag
+MUTANTS := announce_early no_flush no_ready_wait no_ring_check no_tag
+
+# The plan reaches ft_tt_device.c only for the logger and error codes; the reset writes go to a
+# recorder, so nothing opens a device.
+PLAN_BUILD   := ../build/test-gridamc-plan
+PLAN_CFLAGS  := -std=c99 -O1 -g -Wall -Wextra -Werror -pedantic -Wshadow -Wconversion \
+                -Wstrict-prototypes -Wformat=2 -fstack-protector-strong -I$(SRC_DIR)
+PLAN_SOURCES := $(SRC_DIR)/ft_tt_op_matmul_grid_amc.c \
+                $(SRC_DIR)/ft_tt_op_matmul_resident_multicast.c \
+                $(SRC_DIR)/ft_tt_group_broadcast_partition.c $(SRC_DIR)/ft_tt_multicast.c \
+                $(SRC_DIR)/ft_tt_kmd.c $(SRC_DIR)/ft_tt_device.c $(SRC_DIR)/ft_tt_arch.c \
+                $(SRC_DIR)/ft_tt_arch_blackhole.c $(SRC_DIR)/ft_tt_coord.c ft_tt_test_report.c
+
+.PHONY: all clean run mutants plan
+
+all: $(TARGET)
+
+$(BUILD):
+	mkdir -p $(BUILD)
+
+$(BUILD)/mutant/kernels/resident_matmul_amc.h: $(SRC_DIR)/kernels/resident_matmul_amc.h | $(BUILD)
+	mkdir -p $(BUILD)/mutant/kernels
+	bash ./mutate_grid_amc.sh $(MUTANT) $< $@
+
+$(BUILD)/test_grid_amc.o: test_grid_amc.c $(if $(MUTANT),$(BUILD)/mutant/kernels/resident_matmul_amc.h) | $(BUILD)
+	$(CC) $(CFLAGS) $(DEPFLAGS) -c $< -o $@
+
+$(BUILD)/%.o: %.c | $(BUILD)
+	$(CC) $(CFLAGS) $(DEPFLAGS) -c $< -o $@
+
+$(TARGET): $(OBJECTS)
+	$(CC) $(CFLAGS) $^ -o $@
+
+run: $(TARGET)
+	$(TARGET)
+
+$(PLAN_BUILD)/test_grid_amc_plan: test_grid_amc_plan.c $(PLAN_SOURCES)
+	mkdir -p $(PLAN_BUILD)
+	$(CC) $(PLAN_CFLAGS) -o $@ $< $(PLAN_SOURCES)
+
+plan: $(PLAN_BUILD)/test_grid_amc_plan
+	$(PLAN_BUILD)/test_grid_amc_plan
+
+mutants:
+	@red=0; for m in $(MUTANTS); do \
+	    rm -rf ../build/test-gridamc-mutant-$$m; \
+	    if $(MAKE) -s -f Makefile.gridamc MUTANT=$$m run > ../build/gridamc-mutant-$$m.log 2>&1; then \
+	        echo "mutant $$m: PASSED (vacuous)"; red=1; \
+	    else echo "mutant $$m: FAILED as required ($$(grep -c FAIL ../build/gridamc-mutant-$$m.log) FAIL lines)"; fi; \
+	done; exit $$red
+
+clean:
+	rm -rf ../build/test-gridamc*
+
+-include $(OBJECTS:.o=.d)
