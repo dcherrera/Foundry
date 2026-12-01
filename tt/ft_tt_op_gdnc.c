@@ -180,6 +180,25 @@ int ft_tt_op_gdnc_shape_is_supported(const ft_tt_op_gdnc_request *request)
      * would truncate to 0 — silently making every descriptor a whole-stream one. */
     if (request->first_col > 0xFFFFu || request->col_count > 0xFFFFu)
         return 0;
+    /* THE SPAN, mirroring ftgc_shape_is_supported(): bands and the last band's rows each fit a
+     * byte of kGdncFirstRow, and the descriptor owns whole bands from row 0. */
+    if (request->span_bands != 0u) {
+        if (request->first_row != 0u || request->span_bands > FT_TT_OP_GDNC_SPAN_MAX_BANDS ||
+            request->span_last_rows == 0u ||
+            request->span_last_rows > FT_TT_OP_GDNC_MAX_CHUNK_ROWS)
+            return 0;
+        if (request->phase == FT_TT_OP_GDNC_PHASE_CONV &&
+            (request->chunk_rows != FT_TT_OP_GDNC_MAX_CHUNK_ROWS || request->conv_taps < 2u ||
+             request->span_last_rows < request->conv_taps - 1u))
+            return 0;
+        /* DELTA: C face-aligned, and every sub-chunk's gates looked up by TABLE. */
+        if (request->phase == FT_TT_OP_GDNC_PHASE_DELTA &&
+            ((request->chunk_rows % FT_TT_OP_GDNC_SUB_CHUNK_ALIGN) != 0u ||
+             (request->delta_flags & FT_TT_OP_GDNC_DELTA_FLAG_TABLE) == 0u))
+            return 0;
+    } else if (request->span_last_rows != 0u) {
+        return 0;
+    }
 
     if (request->phase == FT_TT_OP_GDNC_PHASE_CONV) {
         /* THE ROLL SOURCE ROW IS `chunk_rows - (taps-1) + plane` AND IT KNOWS NOTHING ABOUT AN
@@ -306,7 +325,8 @@ int ft_tt_op_gdnc_parameters(const ft_tt_op_gdnc_request *request,
      * refused for a nonzero one: the word must be zero on a CONV descriptor so this family's
      * shipped encoding is unchanged for the phase that does not use it. */
     out_words[FT_TT_OP_GDNC_FIRST_ROW] =
-        (request->phase == FT_TT_OP_GDNC_PHASE_DELTA) ? request->first_row : 0u;
+        ((request->phase == FT_TT_OP_GDNC_PHASE_DELTA) ? request->first_row : 0u) |
+        ((request->span_bands & 0xFFu) << 8) | ((request->span_last_rows & 0xFFu) << 16);
     out_words[FT_TT_OP_GDNC_DELTA_BAND] =
         (request->phase == FT_TT_OP_GDNC_PHASE_DELTA) ? request->gate_band : 0u;
 
@@ -326,7 +346,8 @@ int ft_tt_op_gdnc_parameters(const ft_tt_op_gdnc_request *request,
                                              (FT_TT_OP_GDNC_DELTA_FLAG_COMPACT |
                                               FT_TT_OP_GDNC_DELTA_FLAG_TABLE |
                                               FT_TT_OP_GDNC_DELTA_FLAG_STATE_ROUND))) |
-                                     (request->serialize ? FT_TT_OP_GDNC_FLAG_SERIALIZE : 0u);
+                                     (request->serialize ? FT_TT_OP_GDNC_FLAG_SERIALIZE : 0u) |
+                                     (request->span_bands != 0u ? FT_TT_OP_GDNC_FLAG_SPAN : 0u);
     /* PHASE CONV: two pages a column, the conv_out tile and then the RAW input tile the writer
      * takes the window roll's rows out of. PHASE DELTA: `state_tiles*(state_tiles+1)` a head.
      * The kernels test `tile_count` for EQUALITY against this, not for `>=`: it is fully
@@ -335,6 +356,12 @@ int ft_tt_op_gdnc_parameters(const ft_tt_op_gdnc_request *request,
         (request->phase == FT_TT_OP_GDNC_PHASE_DELTA)
             ? gdnc_head_count(request) * request->state_tiles * (request->state_tiles + 1u)
             : 2u * gdnc_col_count(request);
+    /* A span: the device's own count (ftgc_out_tiles), off the words just written. */
+    if (request->span_bands != 0u) {
+        ftgc_shape shape = ftgc_decode(out_words);
+
+        out_words[FT_TT_OP_GDNC_TILE_COUNT] = ftgc_out_tiles(&shape);
+    }
     return FT_TT_OK;
 }
 
@@ -381,7 +408,7 @@ static void resolve_cb_pages_at(uint32_t taps, uint32_t state_tiles, uint32_t de
      *   CB_STATE  CONV 1, DELTA `state_tiles^2`             -> two DELTA groups
      *   CB_BAND   CONV `2*taps`, DELTA 4                    -> lcm, so both divide
      *   CB_VECTOR CONV `taps`, DELTA 5                      -> `5*taps` divides both
-     *   CB_PROD   CONV `2*taps`, DELTA unused
+     *   CB_PROD   CONV `2*taps`, a DELTA span `state_tiles^2` (its carry) -> two of the larger
      *   CB_CC     DELTA 24 -> exactly one span, so its push is an EXACT HIT and self-rebasing
      *   CB_WORK   DELTA `9*state_tiles` -> the same
      *   CB_OUT    never indexed (the writer spells its own wrap) -> any count
@@ -404,7 +431,9 @@ static void resolve_cb_pages_at(uint32_t taps, uint32_t state_tiles, uint32_t de
                                            : conv_weight_group),
                                  gdnc_lcm(FT_TT_OP_GDNC_DELTA_VECTOR_SPAN,
                                           conv_weight_group));               /* CB_VECTOR */
-    out_pages[4] = 2u * band;                                                /* CB_PROD */
+    /* CB_PROD: CONV's products, and a DELTA span's carried state (two: the one read off the
+     * front, the next packed behind it) — on both grids. */
+    out_pages[4] = gdnc_round_up(2u * (band > state ? band : state), gdnc_lcm(band, state));
     out_pages[5] = FT_TT_OP_GDNC_DELTA_WORK_SPAN(state_tiles); /* CB_WORK */
     out_pages[6] = 1u;                            /* CB_SCRATCH — one gate run */
     out_pages[7] = 2u;                            /* CB_DECAY */

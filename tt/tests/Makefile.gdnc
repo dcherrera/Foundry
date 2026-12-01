@@ -3,6 +3,7 @@
 # Foundry Blackhole backend — the CHUNKWISE GATED-DELTA-NET op family's acceptance.
 #
 #   make -f Makefile.gdnc all                   -> build-gdnc/test_gdnc_ops   (off hardware)
+#   make -f Makefile.gdnc span                  -> build-gdnc/test_gdnc_span  (S.1 / S.2 spans)
 #   make -f Makefile.gdnc PHASE1B=1 card         -> build-gdnc-card/test_phase6_gdnc
 #
 # `card` and `all` are separate invocations on purpose: PHASE1B changes what the backend
@@ -91,13 +92,20 @@ CARD_TARGET := $(CARD_BUILD)/test_phase6_gdnc
 # here, or the card link fails on duplicate symbols.
 CARD_SUPPORT := $(filter-out $(BACKEND),$(HARDWARE_SESSION_SOURCES)) ft_tt_program_directory.c
 
-.PHONY: all card red clean table
+.PHONY: all card red clean table span
 
 TABLE_TARGET := $(BUILD)/test_gdnc_table
+SPAN_TARGET := $(BUILD)/test_gdnc_span
 
-all: $(TARGET) $(TABLE_TARGET)
+all: $(TARGET) $(TABLE_TARGET) $(SPAN_TARGET)
 
 table: $(TABLE_TARGET)
+
+span: $(SPAN_TARGET)
+
+# S.1 / S.2: a span descriptor against the per-band ones over an emulated DRAM (+ reds).
+$(SPAN_TARGET): test_gdnc_span.c $(BACKEND) $(SUPPORT) ../kernels/resident_gdnc_protocol.h | $(BUILD)
+	$(CC) $(CFLAGS) $(DEPFLAGS) -o $@ test_gdnc_span.c $(BACKEND) $(SUPPORT) $(LDLIBS)
 
 # The exact-gate front end (kernels/ftgc_table.h) over an emulated DRAM; links only the encoder.
 $(TABLE_TARGET): test_gdnc_table.c $(BACKEND) $(SUPPORT) ../kernels/ftgc_table.h | $(BUILD)
