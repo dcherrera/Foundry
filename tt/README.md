@@ -87,6 +87,31 @@ Retirement is by asking, never by reset: every blocking wait polls `stop_request
 loop, and `FT_TT_QUEUE_OP_STOP` is the in-stream sentinel. `assert_reset` on a blocked resident
 kernel is how cores were wedged.
 
+### FPU number rules at Float32 (measured, p150, 2026-11-27)
+
+How Float32 data moves through the FPU, with fp32 Dst at HiFi4. Measured by `tests/test_fpu_probe_card.c`
+(`kernels/fpu_probe_compute.c`): 3,072 crafted elements per op, each rule matched on every element.
+
+| step | rule |
+|---|---|
+| unpack Float32 → SrcA / SrcB | truncates to Tf32: 10 mantissa bits |
+| multiply (ELWMUL; also the reduce scaler, matmul) | the **SrcA operand keeps 9 mantissa bits**; SrcB keeps 10; the product is exact in fp32 |
+| add (ELWADD) | the smaller-exponent operand is rounded half away from zero to the larger operand's Tf32 grid, then added exactly. Unbiased, and the result can keep an 11th bit on a carry |
+| SFPU integer ops on fp32 Dst, then pack to Float32 | exact (load / store as Int32: the Fp32 store flushes denormals) |
+
+What follows for a kernel that carries state across iterations:
+- A value carried through the FPU loses bits at every **read**, and truncation is **biased**: it always moves toward
+  zero, so the errors of a recurrence add up instead of cancelling.
+- Put a carried value in **SrcB** for multiplies. In SrcA it loses one more bit. Note that `reduce_row` puts the
+  scaler in SrcA and the data in SrcB.
+- A constant operand that has to go in SrcA should be **pre-rounded** to 9 bits (nearest even) by the producer, so
+  its truncation is exact.
+- Adding a bias before a pack (0x1000 = half a 10-bit ulp) turns a later truncating read into rounding. It only
+  helps if the value still has bits below the Tf32 boundary: a value that comes out of an add is already on the
+  Tf32 grid.
+- The GDN decode kernel applies this (`kGdnFlagDecaySwap` + `kGdnFlagStateRound`). Its per-token drift fell to the
+  batched level.
+
 ## What works, with numbers
 
 All figures are **one core**, at HiFi4 and this card's 800 MHz (measured busy).
