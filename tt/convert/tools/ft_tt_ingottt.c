@@ -84,6 +84,20 @@ static int map_read(const char *path, mapped *m)
     return 0;
 }
 
+/** Drop the mapping's pages of [offset, offset+length): the walk is done with them, and a
+ *  whole-model verify would otherwise hold both files' pages (~56 GB) as resident memory. */
+static void release_pages(const mapped *m, uint64_t offset, uint64_t length)
+{
+    const uint64_t page = (uint64_t)sysconf(_SC_PAGESIZE);
+    uint64_t start = offset / page * page;
+    uint64_t stop = (offset + length + page - 1u) / page * page;
+
+    if (stop > m->bytes)
+        stop = (m->bytes + page - 1u) / page * page;
+    if (stop > start)
+        (void)madvise((void *)(m->base + start), (size_t)(stop - start), MADV_DONTNEED);
+}
+
 /** Compare a coded entry's decoded bytes with the source payload. */
 static int compare_coded(const ft_tt_ingottt_view *view, const unsigned char *source,
                          unsigned char *buffer, const char *name)
@@ -183,6 +197,9 @@ static int run_verify(const char *path, const char *source_path)
         ft_tt_ingottt_trailer_entry(&trailer, i, &record);
         failed |= verify_entry(&in, &stored[i], &record, source_path ? &source : NULL, buffer,
                                &escapes) != 0;
+        release_pages(&in, stored[i].data_offset, stored[i].byte_count);
+        if (source_path)
+            release_pages(&source, record.data_offset, record.byte_count);
     }
     printf("verify %s: %u entries, %llu escapes, %s%s (%.1f s)\n", path, header.tensor_count,
            (unsigned long long)escapes, failed ? "FAILED" : "ok",
