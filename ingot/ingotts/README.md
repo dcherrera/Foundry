@@ -35,14 +35,16 @@ Huffman tables), `its_zstd_literals.c`, `its_zstd_seq.c` (sequences, repeat offs
 make -C ingot its-test     # round trip against the zstd CLI (needs zstd) + must-fail suite
 make -C ingot its-asan     # must-fail suite under ASan + UBSan (after its-test)
 sh ingot/tests/fuzz_its_zstd.sh 1800 4        # libFuzzer, 4 jobs x 30 min (LLVM clang)
+sh ingot/tests/diff_its_zstd.sh               # fuzz corpus decoded by both us and the zstd CLI: same outcome
 sh ingot/tests/its_zstd_mutants.sh            # every decoder mutant must fail a test
 ```
 
 - Round trip (`tests/test_its_zstd.sh`): text, code, a binary, random, zeros, small-delta integers, runs,
-  empty and tiny inputs; levels 1, 3, 19, 22 and `--fast`; no checksum; unknown content size; long mode
-  (windows 2^27 and 2^31) on a file with matches 48 MB apart; multi-threaded frames; concatenated and
-  skippable frames; trained dictionaries (with and without the ID in the frame) and a raw-content dictionary.
-  Output must be byte-identical.
-- Must-fail (`tests/test_its_zstd.c`): hand-made frames for each error the format names; every truncation of
+  3-byte tokens (blocks of more than 32,512 sequences), empty and tiny inputs; levels 1, 3, 19, 22 and
+  `--fast`; no checksum; unknown content size; long mode (windows 2^27 and 2^31) on a file with matches 48 MB
+  apart; multi-threaded frames; concatenated and skippable frames; trained dictionaries (with and without the
+  ID in the frame) and a raw-content dictionary. Output must be byte-identical.
+- Must-fail (`tests/test_its_zstd.c`): hand-made frames for each error the format names (including Huffman and
+  sequence streams with unread bits, and dictionary repeat offsets past the content); every truncation of
   a set of frames fails; every bit flip of a checksummed frame fails or decodes to the original; a buffer one
   byte short fails; a small window limit refuses large windows; random block bodies never crash.

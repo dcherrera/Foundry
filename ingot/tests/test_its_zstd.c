@@ -20,7 +20,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-#include "ingot/ingotts/its_zstd.h"
+#include "ingot/ingotts/its_zstd_internal.h"   /* white box: dictionary content length */
 
 static int failures;
 static its_zstd_ctx *ctx;
@@ -194,6 +194,22 @@ static void test_dicts(const char *dir)
         CHECK(r == (first_ok ? 0 : ITS_ZSTD_EDICT_BAD), "dictionary cut at %zu: %d", cut, r);
     }
     CHECK(first_ok > 8 + 12 + 64, "dictionary loads when cut at %zu", first_ok);
+    /* Repeat offsets (the 12 bytes before the content) may not exceed the content length. */
+    if (d) {
+        size_t rep_at = n - d->content_len - 12, cl = d->content_len;
+        uint8_t keep[4];
+
+        memcpy(keep, buf + rep_at, 4);
+        for (int k = 0; k < 4; k++)
+            buf[rep_at + (size_t)k] = (uint8_t)((cl + 1) >> (8 * k));
+        CHECK(its_zstd_dict_new(buf, n, &raw) == ITS_ZSTD_EDICT_BAD, "repeat offset past the content");
+        for (int k = 0; k < 4; k++)
+            buf[rep_at + (size_t)k] = (uint8_t)(cl >> (8 * k));
+        CHECK(its_zstd_dict_new(buf, n, &raw) == 0, "repeat offset = content length");
+        its_zstd_dict_free(raw);
+        raw = NULL;
+        memcpy(buf + rep_at, keep, 4);
+    }
     CHECK(its_zstd_dict_new("plain bytes", 11, &raw) == 0 && its_zstd_dict_id(raw) == 0, "raw content");
     free(buf);
 
