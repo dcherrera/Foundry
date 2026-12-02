@@ -31,7 +31,16 @@ TESTS := $(B)/test_ingot_rans $(B)/test_ingot_codec $(B)/test_ingot_container $(
          $(B)/test_ingot_predict $(B)/test_ingot_predict_O0 $(B)/test_ingot_match \
          $(B)/test_ingot_match_O0
 
-.PHONY: all test clean bench
+# IngotTS: our own Zstandard decoder (ingotts/, RFC 8878).  `make its-test` needs the zstd CLI
+# (it writes the round-trip frames); `make its-asan` runs the must-fail suite under ASan+UBSan;
+# `make its-fuzz` builds the libFuzzer harness (an LLVM clang with libFuzzer: FUZZ_CC=...).
+ITS_SRC := ingotts/its_zstd_frame.c ingotts/its_zstd_entropy.c ingotts/its_zstd_literals.c \
+           ingotts/its_zstd_seq.c ingotts/its_xxh64.c
+ITS_HDR := ingotts/its_zstd.h ingotts/its_zstd_internal.h
+SAN := -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer
+FUZZ_CC ?= /opt/homebrew/opt/llvm/bin/clang -isysroot $(shell xcrun --show-sdk-path)
+
+.PHONY: all test clean bench its its-test its-asan its-fuzz
 bench: $(B)/bench_ingot_qtensor
 all: $(B)/ingot $(TESTS)
 
@@ -40,6 +49,30 @@ $(B):
 
 $(B)/ingot: cli/ingot_main.c cli/ingot_cli_info.c $(LIB_SRC) $(HEADERS) | $(B)
 	$(CC) $(CFLAGS) -o $@ cli/ingot_main.c cli/ingot_cli_info.c $(LIB_SRC) $(LDLIBS)
+
+its: $(B)/its_zstd_tool $(B)/test_its_zstd
+
+$(B)/its_zstd_tool: tests/its_zstd_tool.c $(ITS_SRC) $(ITS_HDR) | $(B)
+	$(CC) $(CFLAGS) -o $@ tests/its_zstd_tool.c $(ITS_SRC)
+
+$(B)/test_its_zstd: tests/test_its_zstd.c $(ITS_SRC) $(ITS_HDR) | $(B)
+	$(CC) $(CFLAGS) -o $@ tests/test_its_zstd.c $(ITS_SRC)
+
+$(B)/test_its_zstd_asan: tests/test_its_zstd.c $(ITS_SRC) $(ITS_HDR) | $(B)
+	$(CC) $(subst -O2,,$(CFLAGS)) $(SAN) -o $@ tests/test_its_zstd.c $(ITS_SRC)
+
+$(B)/fuzz_its_zstd: tests/fuzz_its_zstd.c $(ITS_SRC) $(ITS_HDR) | $(B)
+	$(FUZZ_CC) $(subst -O2,,$(CFLAGS)) -g -O1 -fsanitize=fuzzer,address,undefined -o $@ \
+	    tests/fuzz_its_zstd.c $(ITS_SRC)
+
+its-test: its
+	./tests/test_its_zstd.sh
+	./$(B)/test_its_zstd build/its_corpus
+
+its-asan: its $(B)/test_its_zstd_asan
+	./$(B)/test_its_zstd_asan build/its_corpus
+
+its-fuzz: $(B)/fuzz_its_zstd
 
 $(B)/test_ingot_%: tests/test_ingot_%.c tests/ingot_test_files.h $(LIB_SRC) $(HEADERS) | $(B)
 	$(CC) $(CFLAGS) -o $@ $< $(LIB_SRC) $(LDLIBS)
@@ -58,7 +91,8 @@ $(B)/test_ingot_match_O0: tests/test_ingot_match.c tests/ingot_test_files.h $(LI
 $(B)/bench_ingot_qtensor: tests/bench_ingot_qtensor.c $(LIB_SRC) $(HEADERS) | $(B)
 	$(CC) $(CFLAGS) -o $@ $< $(LIB_SRC) $(LDLIBS)
 
-test: $(TESTS) $(B)/ingot
+test: $(TESTS) $(B)/ingot $(B)/test_its_zstd
+	./$(B)/test_its_zstd
 	./$(B)/test_ingot_rans
 	./$(B)/test_ingot_codec
 	./$(B)/test_ingot_container
