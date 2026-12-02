@@ -174,6 +174,14 @@ typedef enum {
  */
 #define FT_TT_ARTIFACT_FLAG_ROPE_PAIRS_REVERSED 0x00000002u
 
+/**
+ * Some entries are IngotTT-coded (format FT_TT_FORMAT_INGOTTT_E2) and the file ends in an
+ * IngotTT trailer (convert/ft_tt_ingottt_file.h). Unlike the two bits above it changes how
+ * the bytes are STORED, not what the weights mean, so it is not in FT_TT_ARTIFACT_FLAGS_KNOWN:
+ * a reader must handle it explicitly (ft_tt_fttw_open does) or refuse the file.
+ */
+#define FT_TT_ARTIFACT_FLAG_INGOTTT 0x00000004u
+
 /** Every flag bit this build understands. Anything else is from the future. */
 #define FT_TT_ARTIFACT_FLAGS_KNOWN                                                                            \
     (FT_TT_ARTIFACT_FLAG_ROPE_SPLIT_HALF | FT_TT_ARTIFACT_FLAG_ROPE_PAIRS_REVERSED)

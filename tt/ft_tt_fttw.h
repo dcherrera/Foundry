@@ -33,6 +33,16 @@
  * repacking it, which is conversion work in the wrong place. The transpose belongs in the
  * converter. See ft_tt_op_matmul.h for the decision and its reasons.
  *
+ * ---------------------------------------------------------------------------
+ * INGOTTT ARTIFACTS
+ * ---------------------------------------------------------------------------
+ * An IngotTT artifact (convert/ft_tt_ingottt_file.h) stores its Bfp8_b matmul weights with
+ * 2-bit exponent offsets. ft_tt_fttw_open() presents its directory as the source artifact's,
+ * and ft_tt_fttw_upload() / ft_tt_fttw_upload_range() expand a coded tensor on the way to
+ * the card, so DRAM receives the same bytes as from the source FTTW. A coded entry's
+ * data_offset is poisoned: code that reads `base + data_offset` itself must refuse it (every
+ * such reader bounds-checks `data_offset + byte_count`, which the poison fails).
+ *
  * @status Reads the production MiniCPM5-1B artifact and uploads real tensors to DRAM.
  * @issues None
  * @todo None
@@ -52,7 +62,14 @@ typedef struct ft_tt_fttw {
     const unsigned char *base; /**< the mapping */
     size_t bytes;
     ft_tt_artifact_header header;
-    const ft_tt_artifact_entry *directory; /**< into the mapping; little-endian on disk */
+    /** What every reader indexes. Into the mapping for a plain artifact; for an IngotTT one
+     *  (FT_TT_ARTIFACT_FLAG_INGOTTT) the LOGICAL directory, where a coded entry reads as its
+     *  source Bfp8_b entry with a poisoned data_offset (convert/ft_tt_ingottt_file.h). */
+    const ft_tt_artifact_entry *directory;
+    /** The on-disk directory (== `directory` for a plain artifact). */
+    const ft_tt_artifact_entry *stored_directory;
+    ft_tt_artifact_entry *logical_directory; /**< owned; NULL for a plain artifact */
+    size_t logical_directory_bytes;
     int fd;
 } ft_tt_fttw;
 

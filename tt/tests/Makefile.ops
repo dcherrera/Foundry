@@ -121,7 +121,8 @@ BACKEND := $(SRC_DIR)/ft_tt_kmd.c \
 # Bfp8_b weight and to reconstruct the values the FPU will see, and ft_float_convert for
 # bf16. Compiling it in rather than reimplementing it is what keeps the reference honest
 # about quantization while staying independent about the OP.
-CONVERT_SRC := $(CONVERT)/ft_bfp.c $(CONVERT)/ft_float_convert.c
+CONVERT_SRC := $(CONVERT)/ft_bfp.c $(CONVERT)/ft_float_convert.c \
+               $(CONVERT)/ft_tt_ingottt.c $(CONVERT)/ft_tt_ingottt_file.c
 
 SUPPORT := ft_tt_test_report.c $(HARDWARE_SESSION_SOURCES) ft_tt_program_directory.c
 

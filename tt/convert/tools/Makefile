@@ -16,6 +16,8 @@
 #   ./build/ft_tt_fttw_list    model.fttw                 # what an artifact ACTUALLY holds
 #   ./build/ft_tt_gguf_slim    model.gguf model.meta.gguf # keys + non-matmul tensors only
 #   ./build/ft_tt_fttw_splice  base.fttw --tile-file t.mxtl --out tier.fttw  # splice tiles in
+#   ./build/ft_tt_ingottt encode model.bfp8.fttw model.ingottt.fttw  # exact E2 exponents
+#   ./build/ft_tt_ingottt verify model.ingottt.fttw --source model.bfp8.fttw
 #
 # The peak-RSS acceptance is measured, not assumed:
 #   /usr/bin/time -l ./build/ft_tt_convert_gguf ...   (macOS)
@@ -48,10 +50,12 @@ SOURCES := $(CONVERT)/ft_bfp.c \
            $(CONVERT)/ft_sha256.c \
            $(CONVERT)/ft_tt_tile_file.c \
            $(CONVERT)/ft_tt_artifact_splice.c \
+           $(CONVERT)/ft_tt_ingottt.c \
+           $(CONVERT)/ft_tt_ingottt_file.c \
            $(TT)/ft_tt_tilize.c
 
 PROGRAMS := ft_tt_convert_gguf ft_tt_pcc_gate ft_tt_ppl_arm_gguf ft_tt_fttw_list ft_tt_gguf_plan ft_tt_gguf_slim \
-            ft_tt_fttw_splice
+            ft_tt_fttw_splice ft_tt_ingottt
 TARGETS  := $(addprefix $(BUILD)/,$(PROGRAMS))
 
 .PHONY: all clean
