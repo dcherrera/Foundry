@@ -941,9 +941,13 @@ static bool read_matmul_pipelined(ftq_context *ctx, volatile FTQ_L1_PTR uint32_t
  * An AMC descriptor (resident_matmul_amc_protocol.h): this core's B panel (its stash when a1
  * says so, loaded first exactly as the solo pipelined reader does) and the group's A, through
  * resident_matmul_amc.h. Refused unless it is the one shape that loop serves: pipelined,
- * N-major, MB = 1, a reading descriptor (no probe, no row-0 half tile, no A-reuse), on a core
- * that has a group (leader or receiver). The leader's rectangles were checked at launch.
+ * N-major, MB = 1, a reading descriptor (ftamc_flags_refused: no probe, no row-0 half tile, no
+ * A-reuse that would fire), on a core that has a group (leader or receiver). The leader's
+ * rectangles were checked at launch.
  */
+_Static_assert(FTAMC_FLAG_ROW0 == kMatmulRow0 && FTAMC_FLAG_PROBE_NO_READ == kMatmulProbeNoRead &&
+                   FTAMC_FLAG_A_REUSE == kMatmulAReuse && FTAMC_FLAG_A_REUSE_RED == kMatmulAReuseRed,
+               "AMC word-13 flags");
 static bool read_matmul_amc(ftq_context *ctx, const coop_context *coop,
                             volatile FTQ_L1_PTR uint32_t *parameters, uint32_t depth,
                             uint32_t row_block, uint32_t column_block, bool pipelined,
@@ -951,10 +955,12 @@ static bool read_matmul_amc(ftq_context *ctx, const coop_context *coop,
 {
     const uint32_t flags = parameters[kMatmulBNMajor];
     const bool stash = (a1 & 0x80000000u) != 0u;
+    const uint32_t in0_ring_pages = ft_tensix_cb(CB_IN0)->fifo_size /
+                                    ft_tensix_cb(CB_IN0)->fifo_page_size;
     ftamc_shape shape;
 
     if (!pipelined || !b_n_major || row_block != 1u ||
-        (flags & (kMatmulProbeNoRead | kMatmulRow0 | kMatmulAReuse | kMatmulAReuseRed)) != 0u ||
+        ftamc_flags_refused(flags, in0_ring_pages, parameters[kMatmulTileInner]) ||
         (stash && (a1 & 0x40000000u) != 0u) ||
         coop->role == FT_TT_RESIDENT_COOP_ROLE_SOLO) {
         ctx->error = kErrBadParameters;

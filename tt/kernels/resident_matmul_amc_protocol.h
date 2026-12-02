@@ -80,6 +80,26 @@ static inline uint32_t ftamc_descriptor_tag(uint32_t descriptor, uint32_t column
     return ((descriptor & 0xFFu) << 24) | ((column_blocks & 0xFu) << 20) | (total & 0xFFFFFu);
 }
 
+/* Word-13 flags (resident_queue_protocol.h kMatmul*, equality checked where both are seen). */
+#define FTAMC_FLAG_ROW0 (1u << 10)
+#define FTAMC_FLAG_PROBE_NO_READ (1u << 12)
+#define FTAMC_FLAG_A_REUSE (1u << 18)
+#define FTAMC_FLAG_A_REUSE_RED (1u << 19)
+
+/**
+ * Does word 13 refuse an AMC descriptor? Row-0, the no-read probe and the A-reuse RED change
+ * what the reader reads, so they are refused. BYTES A-REUSE rides on every pipelined
+ * descriptor the host builds (grid ones too) and the solo reader acts on it only when CB_IN0's
+ * ring is exactly Kt pages; so it is refused only then, and otherwise ignored exactly as the
+ * solo reader ignores it. Measured: refusing the bit outright refused every grid descriptor.
+ */
+static inline int ftamc_flags_refused(uint32_t flags, uint32_t in0_ring_pages,
+                                      uint32_t tile_inner)
+{
+    return (flags & (FTAMC_FLAG_ROW0 | FTAMC_FLAG_PROBE_NO_READ | FTAMC_FLAG_A_REUSE_RED)) != 0u ||
+           ((flags & FTAMC_FLAG_A_REUSE) != 0u && in0_ring_pages == tile_inner);
+}
+
 /** Bytes between two receivers' ready words on the leader (one L1 line each). */
 #define FT_TT_RESIDENT_AMC_READY_STRIDE 16u
 /** Most receivers one leader serves: four packets of four. */

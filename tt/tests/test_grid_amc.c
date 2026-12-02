@@ -661,6 +661,32 @@ static void case_stop(void)
                          "error %u, %u done", g_result[1].error, g_result[1].done);
 }
 
+/** Word 13 as the host builds it for a grid descriptor (pipe bit 8 and BYTES A-REUSE bit 18 on
+ *  every pipelined descriptor) must pass; a reuse that would fire, row-0, the no-read probe and
+ *  the reuse RED must not. The card refused every grid descriptor while bit 18 was refused. */
+static void flag_check(const char *what, bool ok)
+{
+    ft_tt_test_check(what, ok, ok ? "as expected" : "WRONG");
+}
+
+static void case_flags(void)
+{
+    const uint32_t pipe = 1u << 8, ring = 2u * 4u; /* two depth-4 chunks */
+
+    flag_check("grid word 13 (pipe + A-reuse), Kt 160",
+               !ftamc_flags_refused(pipe | FTAMC_FLAG_A_REUSE, ring, 160u));
+    flag_check("grid word 13 (pipe + A-reuse), Kt 544",
+               !ftamc_flags_refused(pipe | FTAMC_FLAG_A_REUSE, ring, 544u));
+    flag_check("plain pipelined word", !ftamc_flags_refused(pipe, ring, 160u));
+    flag_check("A-reuse that would fire (ring == Kt) refused",
+               ftamc_flags_refused(pipe | FTAMC_FLAG_A_REUSE, ring, ring));
+    flag_check("row-0 refused", ftamc_flags_refused(pipe | FTAMC_FLAG_ROW0, ring, 160u));
+    flag_check("no-read probe refused",
+               ftamc_flags_refused(pipe | FTAMC_FLAG_PROBE_NO_READ, ring, 160u));
+    flag_check("A-reuse RED refused",
+               ftamc_flags_refused(pipe | FTAMC_FLAG_A_REUSE_RED, ring, 160u));
+}
+
 int main(void)
 {
     g_dram = malloc(DRAM_BYTES);
@@ -685,5 +711,7 @@ int main(void)
     case_drifted_ring();
     case_disagreeing_streams();
     case_stop();
+    ft_tt_test_step("word-13 flags");
+    case_flags();
     return ft_tt_test_finish();
 }

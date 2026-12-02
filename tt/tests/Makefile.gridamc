@@ -31,13 +31,15 @@ DEPFLAGS := -MMD -MP
 OBJECTS := $(BUILD)/test_grid_amc.o $(BUILD)/ft_tt_test_report.o
 TARGET  := $(BUILD)/test_grid_amc
 
-# Each mutant is one sed over kernels/resident_matmul_amc.h; each must make the suite FAIL.
+# Each mutant is one edit of kernels/resident_matmul_amc.h (or its protocol header); each must
+# make the suite FAIL.
 #   announce_early   a receiver announces block b+1 before its compute freed the chunk
 #   no_flush         the leader announces without the payload-left barrier
 #   no_ready_wait    the leader sends without waiting for the receivers' chunks
 #   no_ring_check    a drifted ring is not refused
 #   no_tag           receivers do not check the descriptor tag
-MUTANTS := announce_early no_flush no_ready_wait no_ring_check no_tag
+#   areuse_refused   BYTES A-REUSE refused outright (refused every grid descriptor on the card)
+MUTANTS := announce_early no_flush no_ready_wait no_ring_check no_tag areuse_refused
 
 # The plan reaches ft_tt_device.c only for the logger and error codes; the reset writes go to a
 # recorder, so nothing opens a device.
@@ -61,7 +63,11 @@ $(BUILD)/mutant/kernels/resident_matmul_amc.h: $(SRC_DIR)/kernels/resident_matmu
 	mkdir -p $(BUILD)/mutant/kernels
 	bash ./mutate_grid_amc.sh $(MUTANT) $< $@
 
-$(BUILD)/test_grid_amc.o: test_grid_amc.c $(if $(MUTANT),$(BUILD)/mutant/kernels/resident_matmul_amc.h) | $(BUILD)
+$(BUILD)/mutant/kernels/resident_matmul_amc_protocol.h: $(SRC_DIR)/kernels/resident_matmul_amc_protocol.h | $(BUILD)
+	mkdir -p $(BUILD)/mutant/kernels
+	bash ./mutate_grid_amc.sh $(MUTANT) $< $@
+
+$(BUILD)/test_grid_amc.o: test_grid_amc.c $(if $(MUTANT),$(BUILD)/mutant/kernels/resident_matmul_amc.h $(BUILD)/mutant/kernels/resident_matmul_amc_protocol.h) | $(BUILD)
 	$(CC) $(CFLAGS) $(DEPFLAGS) -c $< -o $@
 
 $(BUILD)/%.o: %.c | $(BUILD)
