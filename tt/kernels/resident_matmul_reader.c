@@ -112,6 +112,23 @@
 #define IN1_TILE_BYTES ft_tensix_compile_time_arg(3)
 #define WAIT_MODE ft_tensix_compile_time_arg(4)
 
+/* The GRID AMC build (program `rtriad_grid_amc`: rtriad_bfp8_swiglu's recipe plus
+ * -DFT_RTRIAD_GRID_AMC=1), booted on prefill grid cores only. An AMC descriptor
+ * (resident_matmul_amc_protocol.h) runs resident_matmul_amc.h's pipelined A-multicast loop;
+ * the fused readers are compiled out (a grid core never runs a fused descriptor), which is
+ * what leaves the slab room for it. Compute and writer are the fused program's, byte for byte. */
+#if defined(FT_RTRIAD_GRID_AMC) && FT_RTRIAD_GRID_AMC
+#if !defined(FT_RTRIAD_SWIGLU) || !FT_RTRIAD_SWIGLU
+#error "resident_matmul_reader.c: FT_RTRIAD_GRID_AMC is built on the fused program's recipe"
+#endif
+#define FTMM_GRID_AMC 1
+#include "resident_matmul_amc.h"
+/** This core's place in its multicast group, read once at launch. */
+static ftamc_link ftmm_amc_link;
+#else
+#define FTMM_GRID_AMC 0
+#endif
+
 /* =========================================================================
  * The MIXED-WEIGHT build (`KERNEL_DEFINES=-DFT_RTRIAD_MIXW=1
  * -DFT_RTRIAD_MIXW_ALT_TILE_BYTES=576`, program `rtriad_mixw`): one residency serving Bfp8_b
@@ -463,6 +480,9 @@ static bool descriptor_is_executable(ftq_context *ctx, const coop_context *coop,
                                      uint32_t tile_inner, uint32_t depth, uint32_t column_block,
                                      uint32_t row_block)
 {
+#if FTMM_GRID_AMC
+    (void)coop; /* the role check is read_matmul_amc()'s in this build */
+#endif
     if (tile_rows == 0u || tile_cols == 0u || tile_inner == 0u || depth == 0u ||
         column_block == 0u || row_block == 0u || IN0_TILE_BYTES == 0u || IN1_TILE_BYTES == 0u) {
         ctx->error = kErrBadParameters;
@@ -498,6 +518,7 @@ static bool descriptor_is_executable(ftq_context *ctx, const coop_context *coop,
          * every status word clean; cooperation is disarmed on this model anyway (its
          * `Nt = 1` weights break the all-or-nothing rule), so this costs nothing. */
         ctx->error = kErrBadParameters;
+#if !FTMM_GRID_AMC
     else if (cooperative != (coop->role != FT_TT_RESIDENT_COOP_ROLE_SOLO))
         /* COOPERATION IS ALL-OR-NOTHING FOR A RESIDENCY, and this is the line that makes
          * it so. A non-SOLO member that ran a solo descriptor would push CB_IN0 pages its
@@ -505,6 +526,7 @@ static bool descriptor_is_executable(ftq_context *ctx, const coop_context *coop,
          * their buffers with every kernel completing and every status word clean. Refusing
          * strands the triad and costs a re-arm, which is the cheap outcome. */
         ctx->error = kErrCoopRoleMismatch;
+#endif
     else
         return true;
     return false;
@@ -914,7 +936,59 @@ static bool read_matmul_pipelined(ftq_context *ctx, volatile FTQ_L1_PTR uint32_t
     return !ctx->aborting;
 }
 
-#if defined(FT_RTRIAD_SWIGLU) && FT_RTRIAD_SWIGLU
+#if FTMM_GRID_AMC
+/**
+ * An AMC descriptor (resident_matmul_amc_protocol.h): this core's B panel (its stash when a1
+ * says so, loaded first exactly as the solo pipelined reader does) and the group's A, through
+ * resident_matmul_amc.h. Refused unless it is the one shape that loop serves: pipelined,
+ * N-major, MB = 1, a reading descriptor (ftamc_flags_refused: no probe, no row-0 half tile, no
+ * A-reuse that would fire), on a core that has a group (leader or receiver). The leader's
+ * rectangles were checked at launch.
+ */
+_Static_assert(FTAMC_FLAG_ROW0 == kMatmulRow0 && FTAMC_FLAG_PROBE_NO_READ == kMatmulProbeNoRead &&
+                   FTAMC_FLAG_A_REUSE == kMatmulAReuse && FTAMC_FLAG_A_REUSE_RED == kMatmulAReuseRed,
+               "AMC word-13 flags");
+static bool read_matmul_amc(ftq_context *ctx, const coop_context *coop,
+                            volatile FTQ_L1_PTR uint32_t *parameters, uint32_t depth,
+                            uint32_t row_block, uint32_t column_block, bool pipelined,
+                            uint32_t b_n_major, uint32_t a1)
+{
+    const uint32_t flags = parameters[kMatmulBNMajor];
+    const bool stash = (a1 & 0x80000000u) != 0u;
+    const uint32_t in0_ring_pages = ft_tensix_cb(CB_IN0)->fifo_size /
+                                    ft_tensix_cb(CB_IN0)->fifo_page_size;
+    ftamc_shape shape;
+
+    if (!pipelined || !b_n_major || row_block != 1u ||
+        ftamc_flags_refused(flags, in0_ring_pages, parameters[kMatmulTileInner]) ||
+        (stash && (a1 & 0x40000000u) != 0u) ||
+        coop->role == FT_TT_RESIDENT_COOP_ROLE_SOLO) {
+        ctx->error = kErrBadParameters;
+        return false;
+    }
+    shape.tile_rows = parameters[kMatmulTileRows];
+    shape.tile_inner = parameters[kMatmulTileInner];
+    shape.tile_cols = parameters[kMatmulTileCols];
+    shape.depth = depth;
+    shape.column_block = column_block;
+    shape.a_x = parameters[kMatmulAX];
+    shape.a_y = parameters[kMatmulAY];
+    shape.a_base = parameters[kMatmulABase];
+    shape.b_x = stash ? ftmm_self_x : parameters[kMatmulBX];
+    shape.b_y = stash ? ftmm_self_y : parameters[kMatmulBY];
+    shape.b_base = stash ? (a1 & 0x00FFFFFFu) << 4 : parameters[kMatmulBBase];
+    shape.b_tile_bytes = B_TILE_BYTES;
+    shape.skip_payload =
+        parameters[kMatmulCooperative] == FT_TT_RESIDENT_AMC_DESCRIPTOR_RED_SKIP_PAYLOAD;
+    if (stash && !ftmm_load_stash(ctx, shape.b_base, shape.tile_cols * shape.tile_inner * B_TILE_BYTES,
+                                  parameters[kMatmulBX], parameters[kMatmulBY],
+                                  parameters[kMatmulBBase], false))
+        return false;
+    return ftamc_read_descriptor(ctx, &ftmm_amc_link, &shape);
+}
+#endif
+
+#if defined(FT_RTRIAD_SWIGLU) && FT_RTRIAD_SWIGLU && !FTMM_GRID_AMC
 /** Descriptor a2 of the descriptor being read: the up shard's bank coordinate. */
 static uint32_t ftsw_reader_a2;
 
@@ -1018,7 +1092,7 @@ static bool read_swiglu_pipelined(ftq_context *ctx, volatile FTQ_L1_PTR uint32_t
 }
 #endif
 
-#if defined(FT_RTRIAD_RESADD) && FT_RTRIAD_RESADD
+#if defined(FT_RTRIAD_RESADD) && FT_RTRIAD_RESADD && !FTMM_GRID_AMC
 /**
  * The RESADD reader (S3a): read_swiglu_pipelined()'s walk with ONE pass per column block (the
  * projection's own B), plus the residual. Once the first K block of column block c has landed,
@@ -1188,11 +1262,33 @@ static bool read_one_matmul(ftq_context *ctx, coop_context *coop,
     if (!ftmm_select_weight_tile(ctx, parameters[kMatmulBNMajor]))
         return false;
 #endif
+#if FTMM_GRID_AMC
+    /* The cooperate word is SOLO or AMC, per descriptor; the decode values are refused here
+     * and the role is read_matmul_amc()'s to check. */
+    if (cooperative != 0u && !ftamc_descriptor_is_amc(cooperative)) {
+        ctx->error = kErrCoopRoleMismatch;
+        return false;
+    }
+    if (!descriptor_is_executable(ctx, coop, false, tile_rows, tile_cols, tile_inner, depth,
+                                  column_block, row_block))
+        return false;
+#else
     if (!descriptor_is_executable(ctx, coop, cooperative != 0u, tile_rows, tile_cols, tile_inner,
                                   depth, column_block, row_block))
         return false;
+#endif
 
-#if defined(FT_RTRIAD_SWIGLU) && FT_RTRIAD_SWIGLU
+#if FTMM_GRID_AMC
+    /* A grid core never runs a fused descriptor; this build has no fused reader. */
+    if ((block_word & (FT_TT_MATMUL_SWIGLU_FLAG | FT_TT_MATMUL_RESADD_FLAG)) != 0u) {
+        ctx->error = kErrBadParameters;
+        return false;
+    }
+    if (ftamc_descriptor_is_amc(cooperative))
+        return read_matmul_amc(ctx, coop, parameters, depth, row_block, column_block, pipelined,
+                               b_n_major, starve_blocks);
+#endif
+#if defined(FT_RTRIAD_SWIGLU) && FT_RTRIAD_SWIGLU && !FTMM_GRID_AMC
     /* A FUSED descriptor: a1 is the up shard's base, not a starve count or a stash. Anything
      * but the one shape the fused reader serves is refused, never read as a plain matmul. */
     if ((block_word & FT_TT_MATMUL_SWIGLU_FLAG) != 0u) {
@@ -1208,7 +1304,7 @@ static bool read_one_matmul(ftq_context *ctx, coop_context *coop,
                                      starve_blocks, ftsw_reader_a2);
     }
 #endif
-#if defined(FT_RTRIAD_RESADD) && FT_RTRIAD_RESADD
+#if defined(FT_RTRIAD_RESADD) && FT_RTRIAD_RESADD && !FTMM_GRID_AMC
     /* A RESADD descriptor: a1/a2 are the residual strip, not a starve count or a stash. The
      * panel CB must hold whole 2*NB blocks and the residual CB whole NB blocks (protocol). */
     if ((block_word & FT_TT_MATMUL_RESADD_FLAG) != 0u) {
@@ -1490,6 +1586,26 @@ void kernel_main(void)
 
     ftq_context_init(&ctx);
     coop_read_arguments(&coop);
+#if FTMM_GRID_AMC
+    ftmm_amc_link.role = coop.role;
+    ftmm_amc_link.leader_x = coop.leader_x;
+    ftmm_amc_link.leader_y = coop.leader_y;
+    ftmm_amc_link.ready_address = coop.ready_semaphore_address;
+    ftmm_amc_link.arrival_address = coop.arrival_semaphore_address;
+    ftmm_amc_link.counter_address = coop.counter_word_address;
+    ftmm_amc_link.receiver_count = coop.receiver_count;
+    ftmm_amc_link.receiver_index = FTQ_RUNTIME_ARG(kArgAmcReceiverIndex);
+    ftmm_amc_link.packet_count = coop.group_count;
+    for (uint32_t index = 0u; index < FT_TT_RESIDENT_COOP_MAX_GROUPS; index++)
+        ftmm_amc_link.packet[index] = coop.group[index];
+    ftmm_amc_link.tag_address = FTQ_RUNTIME_ARG(kArgAmcTagWord);
+    ftmm_amc_link.tag_staging_address = FTQ_RUNTIME_ARG(kArgAmcTagStaging);
+    ftmm_amc_link.spin_limit = coop.spin_limit;
+    ftmm_amc_link.stop_flag = coop.stop_flag;
+    ftmm_amc_link.arrivals = 0u;
+    ftmm_amc_link.ready_need = 0u;
+    ftmm_amc_link.descriptors = 0u;
+#endif
 #if defined(FT_RTRIAD_MOE) && FT_RTRIAD_MOE
     ftmoe_boot();
 #endif
@@ -1522,6 +1638,15 @@ void kernel_main(void)
      * fail: it TRUNCATES onto a different live endpoint, and on this board a wrong
      * endpoint is a hung NoC and a walk to the machine. So the geometry is checked once,
      * here, before anything can be issued. */
+#if FTMM_GRID_AMC
+    /* A group member with nowhere to agree on descriptors cannot run one. */
+    if (coop.role != FT_TT_RESIDENT_COOP_ROLE_SOLO &&
+        (ftmm_amc_link.tag_address == 0u || ftmm_amc_link.tag_staging_address == 0u ||
+         coop.receiver_count > FT_TT_RESIDENT_AMC_MAX_RECEIVERS ||
+         (coop.role == FT_TT_RESIDENT_COOP_ROLE_RECEIVER &&
+          ftmm_amc_link.receiver_index >= coop.receiver_count)))
+        coop.role = 0xFFFFFFFFu; /* refused just below, by the same path as a bad partition */
+#endif
     if (!coop_configuration_is_legal(&coop)) {
         ctx.error = kErrCoopBadPartition;
         ctx.control[kFieldError] = ctx.error;
@@ -1566,7 +1691,7 @@ void kernel_main(void)
 
         if (opcode == kOpMatmul) {
             ftq_status_set(&ctx, kStateCbReserveBack);
-#if defined(FT_RTRIAD_SWIGLU) && FT_RTRIAD_SWIGLU
+#if defined(FT_RTRIAD_SWIGLU) && FT_RTRIAD_SWIGLU && !FTMM_GRID_AMC
             ftsw_reader_a2 = a2;
 #endif
             done = read_one_matmul(&ctx, &coop,

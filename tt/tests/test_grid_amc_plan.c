@@ -1,0 +1,206 @@
+/* SPDX-License-Identifier: AGPL-3.0-or-later */
+/* Copyright (C) 2026 David (Corey) Herrera */
+/**
+ * test_grid_amc_plan.c — the prefill grid A-multicast's host half (ft_tt_op_matmul_grid_amc.h),
+ * OFF HARDWARE, on the p150's real grid geometry (Tensix x 1..7 and 10..16, y 2..11; the grid
+ * is live indices 0..47).
+ *
+ * What a wrong plan costs on silicon, and so what is checked:
+ *  - a group that crosses x = 8..9, or a rectangle holding a core outside its group, writes a
+ *    multicast into another residency's L1 (or hangs the NoC);
+ *  - a packet of more than four destinations wedged cores at the next boot (measured);
+ *  - a receiver given the wrong ready-word index makes its leader wait on the wrong word;
+ *  - a reset that misses a word lets a first wait pass on the previous run's count.
+ *
+ *   make -f Makefile.gridamc plan
+ */
+#define _POSIX_C_SOURCE 200809L
+
+#include <stdio.h>
+#include <string.h>
+
+#include "ft_tt_op_matmul_grid_amc.h"
+#include "ft_tt_test_report.h"
+
+static const uint32_t g_x[14] = { 1, 2, 3, 4, 5, 6, 7, 10, 11, 12, 13, 14, 15, 16 };
+
+/** Live index -> translated coordinate on a full 14-column p150. */
+static ft_tt_noc_coord p150_core(uint32_t index)
+{
+    ft_tt_noc_coord c;
+
+    c.x = g_x[index % 14u];
+    c.y = 2u + index / 14u;
+    return c;
+}
+
+typedef struct recorder {
+    uint32_t x[64], y[64];
+    uint64_t address[64];
+    uint32_t count;
+} recorder;
+
+static int record(void *user, uint16_t x, uint16_t y, uint64_t address, const void *src,
+                  size_t bytes)
+{
+    recorder *r = (recorder *)user;
+
+    (void)src;
+    if (r->count == 64u || bytes != 4u)
+        return FT_TT_ERROR;
+    r->x[r->count] = x;
+    r->y[r->count] = y;
+    r->address[r->count++] = address;
+    return FT_TT_OK;
+}
+
+/** Every group: one row run, leftmost leads, rectangles inside the group, <= 4 a packet. */
+static void check_groups(const char *what, const ft_tt_grid_amc_plan *plan,
+                         const ft_tt_noc_coord *cores, uint32_t count)
+{
+    uint32_t bad = 0, grouped = 0;
+
+    for (uint32_t g = 0; g < plan->group_count; g++) {
+        const ft_tt_op_matmul_resident_multicast *group = &plan->group[g];
+        uint32_t destinations = 0;
+
+        for (uint32_t m = 1; m < group->member_count; m++)
+            if (group->member[m].y != group->member[0].y ||
+                group->member[m].x != group->member[0].x + m)
+                bad++;
+        for (uint32_t p = 0; p < group->partition.rectangle_count; p++) {
+            const ft_tt_multicast_rectangle *r = &group->partition.rectangle[p];
+            uint32_t inside = 0;
+
+            if (r->destination_count > 4u || (r->x_low <= 9u && r->x_high >= 8u))
+                bad++;
+            for (uint32_t i = 0; i < count; i++)
+                if (cores[i].x >= r->x_low && cores[i].x <= r->x_high && cores[i].y >= r->y_low &&
+                    cores[i].y <= r->y_high) {
+                    inside++;
+                    if (plan->group_of[i] != g || plan->place[i] == 0u)
+                        bad++; /* a core outside the group, or the leader, would be written */
+                }
+            if (inside != r->destination_count)
+                bad++;
+            destinations += r->destination_count;
+        }
+        if (destinations != group->member_count - 1u ||
+            group->ready_semaphore_address != ft_tt_grid_amc_ready_address())
+            bad++;
+    }
+    for (uint32_t i = 0; i < count; i++)
+        if (plan->group_of[i] != FT_TT_GRID_AMC_SOLO) {
+            const ft_tt_op_matmul_resident_multicast *group = &plan->group[plan->group_of[i]];
+
+            grouped++;
+            if (group->member[plan->place[i]].x != cores[i].x ||
+                group->member[plan->place[i]].y != cores[i].y)
+                bad++;
+        }
+    ft_tt_test_check_fmt(what, bad == 0, "%u groups, %u of %u cores grouped, %u violations",
+                         plan->group_count, grouped, count, bad);
+}
+
+static void case_p150_grid(void)
+{
+    static ft_tt_grid_amc_plan plan;
+    ft_tt_noc_coord cores[48];
+    uint32_t sizes[8] = { 0 };
+
+    for (uint32_t i = 0; i < 48u; i++)
+        cores[i] = p150_core(i);
+    ft_tt_test_check("48-core grid, groups of 4: planned",
+                     ft_tt_grid_amc_plan_build(cores, 48u, 4u, 1000u, &plan) == FT_TT_OK, NULL);
+    check_groups("48-core grid, groups of 4: row runs, <= 4 a packet, nothing outside", &plan,
+                 cores, 48u);
+    for (uint32_t g = 0; g < plan.group_count; g++)
+        sizes[plan.group[g].member_count]++;
+    /* Six 7-runs -> 4 + 3 each; the 6-run of row 3 -> 3 + 3. */
+    ft_tt_test_check_fmt("48-core grid, groups of 4: 6 groups of 4, 8 of 3",
+                         plan.group_count == 14u && sizes[4] == 6u && sizes[3] == 8u,
+                         "%u groups (%u of 4, %u of 3)", plan.group_count, sizes[4], sizes[3]);
+    ft_tt_test_check("48-core grid, groups of 7: planned",
+                     ft_tt_grid_amc_plan_build(cores, 48u, 7u, 1000u, &plan) == FT_TT_OK, NULL);
+    check_groups("48-core grid, groups of 7: row runs, two packets, nothing outside", &plan,
+                 cores, 48u);
+    ft_tt_test_check_fmt("48-core grid, groups of 7: 7 groups", plan.group_count == 7u, "%u",
+                         plan.group_count);
+}
+
+static void case_args_and_reset(void)
+{
+    static ft_tt_grid_amc_plan plan;
+    ft_tt_noc_coord cores[15];
+    uint32_t args[kArgAmcCount];
+    recorder rec = { { 0 }, { 0 }, { 0 }, 0 };
+    ft_tt_noc_access noc;
+
+    for (uint32_t i = 0; i < 15u; i++)
+        cores[i] = p150_core(i); /* row 0, and core 14 alone on row 1 */
+    (void)ft_tt_grid_amc_plan_build(cores, 15u, 4u, 1000u, &plan);
+    ft_tt_test_check_fmt("a run's lone core is SOLO", plan.group_of[14] == FT_TT_GRID_AMC_SOLO,
+                         "group %u", plan.group_of[14]);
+
+    memset(args, 0xAB, sizeof(args));
+    (void)ft_tt_grid_amc_args(&plan, 0u, args);
+    ft_tt_test_check_fmt("leader args: role, receivers, tag words",
+                         args[kArgCoopRole] == FT_TT_RESIDENT_COOP_ROLE_LEADER &&
+                             args[kArgCoopReceiverCount] == 3u && args[kArgCoopGroupCount] == 1u &&
+                             args[kArgAmcTagWord] == ft_tt_grid_amc_tag_address() &&
+                             args[kArgAmcTagStaging] == ft_tt_grid_amc_tag_staging_address() &&
+                             args[kArgCoopReadySemaphore] == ft_tt_grid_amc_ready_address(),
+                         "role %u receivers %u packets %u", args[kArgCoopRole],
+                         args[kArgCoopReceiverCount], args[kArgCoopGroupCount]);
+    (void)ft_tt_grid_amc_args(&plan, 2u, args);
+    ft_tt_test_check_fmt("receiver args: role, ready-word index, no geometry",
+                         args[kArgCoopRole] == FT_TT_RESIDENT_COOP_ROLE_RECEIVER &&
+                             args[kArgAmcReceiverIndex] == 1u && args[kArgCoopGroupCount] == 0u &&
+                             args[kArgCoopLeaderX] == 1u && args[kArgCoopLeaderY] == 2u,
+                         "role %u index %u", args[kArgCoopRole], args[kArgAmcReceiverIndex]);
+    memset(args, 0xAB, sizeof(args));
+    (void)ft_tt_grid_amc_args(&plan, 14u, args);
+    ft_tt_test_check_fmt("solo args: all zero (role SOLO)",
+                         args[kArgCoopRole] == 0u && args[kArgAmcTagWord] == 0u &&
+                             args[kArgCoopSpinLimit] == 0u,
+                         "role %u", args[kArgCoopRole]);
+
+    noc.user = &rec;
+    noc.write = record;
+    (void)ft_tt_grid_amc_reset_core(&noc, &plan, 0u);
+    ft_tt_test_check_fmt("leader reset: arrival, tag, counter, staging, 3 ready words, all on itself",
+                         rec.count == 7u && rec.x[0] == 1u && rec.x[6] == 1u &&
+                             rec.address[6] == ft_tt_grid_amc_ready_address() +
+                                                   2u * FT_TT_RESIDENT_AMC_READY_STRIDE,
+                         "%u writes", rec.count);
+    rec.count = 0;
+    (void)ft_tt_grid_amc_reset_core(&noc, &plan, 3u);
+    ft_tt_test_check_fmt("receiver reset: arrival and tag on itself",
+                         rec.count == 2u && rec.x[0] == 4u && rec.x[1] == 4u, "%u writes",
+                         rec.count);
+    rec.count = 0;
+    (void)ft_tt_grid_amc_reset_core(&noc, &plan, 14u);
+    ft_tt_test_check_fmt("solo reset: nothing", rec.count == 0u, "%u writes", rec.count);
+}
+
+static void case_refusals(void)
+{
+    static ft_tt_grid_amc_plan plan;
+    ft_tt_noc_coord cores[4] = { { 1, 2 }, { 2, 2 }, { 3, 2 }, { 4, 2 } };
+
+    ft_tt_test_check("groups of 1 refused",
+                     ft_tt_grid_amc_plan_build(cores, 4u, 1u, 1000u, &plan) == FT_TT_EINVAL, NULL);
+    ft_tt_test_check("an unbounded spin refused",
+                     ft_tt_grid_amc_plan_build(cores, 4u, 4u, 0u, &plan) == FT_TT_EINVAL, NULL);
+    ft_tt_test_check("groups of 18 refused (17 receivers)",
+                     ft_tt_grid_amc_plan_build(cores, 4u, 18u, 1000u, &plan) == FT_TT_EINVAL, NULL);
+}
+
+int main(void)
+{
+    ft_tt_test_step("grid A-multicast plan");
+    case_p150_grid();
+    case_args_and_reset();
+    case_refusals();
+    return ft_tt_test_finish();
+}
