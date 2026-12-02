@@ -17,6 +17,15 @@ original file (same sha256).
 Files decode as a stream: a downloader can rebuild the original while the `.ingot` arrives,
 holding only a few MB. Format: [`FORMAT.md`](FORMAT.md).
 
+**IngotTT** is a fixed-rate, exact form of a Tenstorrent Bfp8_b weight artifact (FTTW): each tile's
+64 shared exponents become one base byte plus 2-bit offsets when they fit (about 99% of tiles on
+real models; the rest keep their raw bytes), about 4.3% off the file. Pantheon expands it to the
+original tiles as it uploads them. It lives with the FTTW code it extends:
+[`tt/convert/ft_tt_ingottt.h`](../tt/convert/ft_tt_ingottt.h) (tensor format),
+[`tt/convert/ft_tt_ingottt_file.h`](../tt/convert/ft_tt_ingottt_file.h) (file), tool
+`tt/convert/tools/ft_tt_ingottt` (`encode`, `expand`, `verify --source`), tests
+`make -C tt/convert/tests ingottt`.
+
 ## Build and test
 
 ```
