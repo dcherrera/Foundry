@@ -12,18 +12,57 @@
 #include "ft_tt_fttw.h"
 
 #include <fcntl.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
 #include "convert/ft_float_convert.h"
+#include "convert/ft_tt_ingottt_file.h"
 #include "ft_tt_device.h"
 #include "ft_tt_op_l1_layout.h"
 #include "ft_tt_tilize.h"
 
 /** How much of a tensor to hand the accessor per call when the caller says "default". */
 #define FTTW_DEFAULT_CHUNK_BYTES 0x10000u
+/** Staging for an IngotTT expansion: 60 whole Bfp8_b tiles, just under the default chunk. */
+#define FTTW_INGOTTT_STAGING_BYTES (60u * FT_TT_INGOTTT_TILE_BYTES)
+
+/**
+ * An IngotTT artifact: check its trailer and build the LOGICAL directory every reader sees,
+ * in which a coded entry reads as the Bfp8_b entry it was (with a poisoned data_offset, so
+ * a direct `base + data_offset` reader is refused rather than handed coded bytes). The
+ * stored directory stays reachable for the expansion in ft_tt_fttw_upload_range().
+ */
+static int fttw_open_ingottt(const char *path, ft_tt_fttw *artifact)
+{
+    ft_tt_ingottt_trailer trailer;
+    ft_tt_artifact_entry *logical;
+    size_t bytes = (size_t)artifact->header.tensor_count * sizeof(*logical);
+    uint32_t index;
+
+    if (ft_tt_ingottt_trailer_read(artifact->base, (uint64_t)artifact->bytes, &artifact->header,
+                                   artifact->stored_directory, &trailer) != FT_TT_INGOTTT_OK) {
+        ft_tt_log_error("fttw: %s has the IngotTT flag but no valid IngotTT trailer", path);
+        return FT_TT_EINVAL;
+    }
+    logical = calloc(bytes ? bytes : 1u, 1u);
+    if (!logical) {
+        ft_tt_log_error("fttw: no memory for the logical directory of %s", path);
+        return FT_TT_EIO;
+    }
+    for (index = 0; index < artifact->header.tensor_count; index++) {
+        ft_tt_ingottt_source_entry source;
+
+        ft_tt_ingottt_trailer_entry(&trailer, index, &source);
+        ft_tt_ingottt_logical_entry(&artifact->stored_directory[index], &source, &logical[index]);
+    }
+    artifact->logical_directory = logical;
+    artifact->logical_directory_bytes = bytes;
+    artifact->directory = logical;
+    return FT_TT_OK;
+}
 
 int ft_tt_fttw_open(const char *path, ft_tt_fttw *out_artifact)
 {
@@ -76,7 +115,7 @@ int ft_tt_fttw_open(const char *path, ft_tt_fttw *out_artifact)
      * hold split-half rows where GGUF had interleaved ones — so an unknown bit is refused
      * rather than ignored. Ignoring it is exactly the silent-wrong-answer shape the
      * `layout` field exists to prevent. */
-    if (out_artifact->header.flags & ~FT_TT_ARTIFACT_FLAGS_KNOWN) {
+    if (out_artifact->header.flags & ~(FT_TT_ARTIFACT_FLAGS_KNOWN | FT_TT_ARTIFACT_FLAG_INGOTTT)) {
         ft_tt_log_error("fttw: %s header flags 0x%08x carry bits this build does not know", path,
                         out_artifact->header.flags);
         munmap((void *)base, (size_t)status.st_size);
@@ -102,6 +141,24 @@ int ft_tt_fttw_open(const char *path, ft_tt_fttw *out_artifact)
     out_artifact->fd = fd;
     out_artifact->directory =
         (const ft_tt_artifact_entry *)(base + out_artifact->header.directory_offset);
+    out_artifact->stored_directory = out_artifact->directory;
+    if (out_artifact->header.flags & FT_TT_ARTIFACT_FLAG_INGOTTT) {
+        if (fttw_open_ingottt(path, out_artifact) != FT_TT_OK) {
+            ft_tt_fttw_close(out_artifact);
+            return FT_TT_EINVAL;
+        }
+        return FT_TT_OK;
+    }
+    /* A coded entry without the flag has lost its trailer's guarantees: refuse it rather
+     * than let a reader take its bytes as tiles. */
+    for (uint32_t index = 0; index < out_artifact->header.tensor_count; index++) {
+        if (out_artifact->directory[index].format == FT_TT_FORMAT_INGOTTT_E2) {
+            ft_tt_log_error("fttw: %s entry %u is IngotTT-coded but the header has no IngotTT flag",
+                            path, index);
+            ft_tt_fttw_close(out_artifact);
+            return FT_TT_EINVAL;
+        }
+    }
     return FT_TT_OK;
 }
 
@@ -109,6 +166,7 @@ void ft_tt_fttw_close(ft_tt_fttw *artifact)
 {
     if (!artifact)
         return;
+    free(artifact->logical_directory);
     if (artifact->base)
         munmap((void *)artifact->base, artifact->bytes);
     if (artifact->fd > 0)
@@ -169,6 +227,74 @@ uint32_t ft_tt_fttw_tile_bytes(uint32_t format)
     }
 }
 
+/** The STORED entry behind `entry` when it is IngotTT-coded, else NULL. `entry` must come
+ *  from this artifact's directory; any other pointer is treated as raw. */
+static const ft_tt_artifact_entry *fttw_stored_coded(const ft_tt_fttw *artifact,
+                                                     const ft_tt_artifact_entry *entry)
+{
+    uintptr_t first = (uintptr_t)artifact->logical_directory;
+    uintptr_t at = (uintptr_t)entry;
+    size_t index;
+
+    if (!artifact->logical_directory || at < first ||
+        at >= first + (uintptr_t)artifact->header.tensor_count * sizeof(*entry) ||
+        (at - first) % sizeof(*entry) != 0u)
+        return NULL;
+    index = (at - first) / sizeof(*entry);
+    return artifact->stored_directory[index].format == FT_TT_FORMAT_INGOTTT_E2
+               ? &artifact->stored_directory[index]
+               : NULL;
+}
+
+/**
+ * Upload part of a coded tensor: expand the logical Bfp8_b run [source_offset, +source_bytes)
+ * through a staging buffer, so the card receives exactly the bytes the source FTTW holds.
+ * The run is bounded against the LOGICAL tensor, like the raw path.
+ */
+static int fttw_upload_coded_range(const ft_tt_fttw *artifact, const ft_tt_artifact_entry *entry,
+                                   uint64_t source_offset, uint64_t source_bytes,
+                                   const ft_tt_noc_access *noc, uint16_t x, uint16_t y,
+                                   uint32_t address, uint32_t chunk_bytes)
+{
+    unsigned char staging[FTTW_INGOTTT_STAGING_BYTES];
+    const ft_tt_artifact_entry *stored = fttw_stored_coded(artifact, entry);
+    ft_tt_ingottt_view view;
+    uint64_t offset = 0;
+
+    if (source_bytes == 0u || source_offset + source_bytes > entry->byte_count) {
+        ft_tt_log_error("fttw: %s range +%llu..%llu is outside its %llu payload bytes",
+                        entry->name, (unsigned long long)source_offset,
+                        (unsigned long long)(source_offset + source_bytes),
+                        (unsigned long long)entry->byte_count);
+        return FT_TT_EINVAL;
+    }
+    if (ft_tt_ingottt_entry_view(artifact->base, (uint64_t)artifact->bytes, stored, &view) !=
+            FT_TT_INGOTTT_OK ||
+        ft_tt_ingottt_view_decoded_bytes(&view) != entry->byte_count) {
+        ft_tt_log_error("fttw: %s IngotTT payload does not validate", entry->name);
+        return FT_TT_EINVAL;
+    }
+    if (chunk_bytes == 0u || chunk_bytes > sizeof(staging))
+        chunk_bytes = sizeof(staging);
+    while (offset < source_bytes) {
+        uint32_t bytes = source_bytes - offset < chunk_bytes ? (uint32_t)(source_bytes - offset)
+                                                             : chunk_bytes;
+        int rc;
+
+        if (ft_tt_ingottt_decode_range(&view, source_offset + offset, bytes, staging) !=
+            FT_TT_INGOTTT_OK)
+            return FT_TT_EINVAL;
+        rc = noc->write(noc->user, x, y, (uint64_t)address + offset, staging, bytes);
+        if (rc != FT_TT_OK) {
+            ft_tt_log_error("fttw: uploading %s at +%llu failed: %s", entry->name,
+                            (unsigned long long)(source_offset + offset), ft_tt_error_string(rc));
+            return rc;
+        }
+        offset += bytes;
+    }
+    return FT_TT_OK;
+}
+
 int ft_tt_fttw_upload_range(const ft_tt_fttw *artifact, const ft_tt_artifact_entry *entry,
                             uint64_t source_offset, uint64_t source_bytes,
                             const ft_tt_noc_access *noc, uint16_t x, uint16_t y,
@@ -180,6 +306,9 @@ int ft_tt_fttw_upload_range(const ft_tt_fttw *artifact, const ft_tt_artifact_ent
 
     if (!artifact || !entry || !noc)
         return FT_TT_EINVAL;
+    if (fttw_stored_coded(artifact, entry))
+        return fttw_upload_coded_range(artifact, entry, source_offset, source_bytes, noc, x, y,
+                                       address, chunk_bytes);
     if (entry->data_offset + entry->byte_count > (uint64_t)artifact->bytes) {
         ft_tt_log_error("fttw: %s payload runs past the artifact", entry->name);
         return FT_TT_EINVAL;
@@ -225,6 +354,9 @@ int ft_tt_fttw_upload(const ft_tt_fttw *artifact, const ft_tt_artifact_entry *en
 
     if (!artifact || !entry || !noc)
         return FT_TT_EINVAL;
+    if (fttw_stored_coded(artifact, entry))
+        return fttw_upload_coded_range(artifact, entry, 0u, entry->byte_count, noc, x, y,
+                                       address, chunk_bytes);
     if (entry->data_offset + entry->byte_count > (uint64_t)artifact->bytes) {
         ft_tt_log_error("fttw: %s payload runs past the artifact", entry->name);
         return FT_TT_EINVAL;
