@@ -271,13 +271,13 @@ static FT_BH_INLINE void gdnc_matmul_tiles(uint32_t in0, uint32_t in1, uint32_t 
 
 /* ---- Waits (out of line: spin loops with no Tensix instruction) ------------------------- */
 
-static __attribute__((noinline)) bool gdnc_wait_front(ftq_context *ctx, uint32_t cb,
+static __attribute__((noinline, noclone)) bool gdnc_wait_front(ftq_context *ctx, uint32_t cb,
                                                       uint32_t pages)
 {
     return ftq_cb_wait_front_stoppable(ctx, (int32_t)cb, (int32_t)pages, WAIT_MODE);
 }
 
-static __attribute__((noinline)) bool gdnc_reserve_back(ftq_context *ctx, uint32_t cb,
+static __attribute__((noinline, noclone)) bool gdnc_reserve_back(ftq_context *ctx, uint32_t cb,
                                                         uint32_t pages)
 {
     return ftq_cb_reserve_back_stoppable(ctx, (int32_t)cb, (int32_t)pages, WAIT_MODE);
@@ -483,15 +483,15 @@ static void delta_cc_matmul(ftq_context *ctx, uint32_t a, uint32_t b, uint32_t i
     delta_cc_commit(ctx, pushed);
 }
 
-/** [C,S] = X . N0^T for CB_WORK group `group`, into group `out_group`. */
+/** [C,S] = X . N0^T for CB_WORK group `group`, into group `out_group`; N0 in `state`. */
 static void delta_state_project(ftq_context *ctx, uint32_t group, uint32_t out_group,
-                                uint32_t tiles)
+                                uint32_t tiles, uint32_t state)
 {
-    gdnc_matmul_init(CB_WORK, CB_STATE, 1u);
+    gdnc_matmul_init(CB_WORK, state, 1u);
     for (uint32_t row_block = 0; row_block < tiles; row_block++) {
         FT_TENSIX_MATH(ft_tensix_math_wait_for_dest_available());
         for (uint32_t index = 0; index < tiles; index++)
-            gdnc_matmul_tiles(CB_WORK, CB_STATE, wk(group, tiles, index),
+            gdnc_matmul_tiles(CB_WORK, state, wk(group, tiles, index),
                               row_block * tiles + index);
         commit_dst_block_to(ctx, CB_WORK, 1u);
     }
@@ -534,23 +534,28 @@ static void delta_solve(ftq_context *ctx, uint32_t tiles)
 }
 
 /**
- * One v-head: y tiles to CB_OUT, then the new state. The last loop issues two matmuls in one
- * DST section, the second on a different operand pair than the init named, with no re-init;
- * the adds likewise reuse the reversed boot configuration.
+ * One v-head sub-chunk: y tiles to CB_OUT, then the new state to `state_out`, from the state in
+ * `state` (CB_STATE as the reader staged it; a span's later sub-chunks CB_PROD, the state the
+ * one before packed there — same Float32 bytes, same unpack). The last loop issues two matmuls
+ * in one DST section, the second on a different operand pair than the init named, with no
+ * re-init; the adds likewise reuse the reversed boot configuration. Out of line: inlined into
+ * the span's sub-chunk loop it costs the compute image TEXT it does not have.
  */
-static void delta_one_head(ftq_context *ctx, uint32_t tiles, bool round)
+static __attribute__((noinline)) void delta_one_head(ftq_context *ctx, uint32_t tiles,
+                                                    bool round, uint32_t state,
+                                                    uint32_t state_out)
 {
     const uint32_t k_first = tiles;
     const uint32_t v_first = 2u * tiles;
 
     (void)gdnc_wait_front(ctx, CB_IN, 3u * tiles);
-    (void)gdnc_wait_front(ctx, CB_STATE, tiles * tiles);
+    (void)gdnc_wait_front(ctx, state, tiles * tiles);
     (void)gdnc_wait_front(ctx, CB_DECAY, 1u);
     (void)gdnc_wait_front(ctx, CB_VECTOR, (uint32_t)kGdncDeltaVectorSpan);
     delta_scale_rows(ctx, CB_IN, k_first, (uint32_t)kGdncGateP, tiles);
     (void)gdnc_wait_front(ctx, CB_WORK, ((uint32_t)kWorkKh + 1u) * tiles);
     delta_solve(ctx, tiles);
-    delta_state_project(ctx, (uint32_t)kWorkKh, (uint32_t)kWorkKn, tiles);
+    delta_state_project(ctx, (uint32_t)kWorkKh, (uint32_t)kWorkKn, tiles, state);
 
     gdnc_addsub_tiles_init(SUB_WORD, CB_IN);
     for (uint32_t index = 0; index < tiles; index++) {
@@ -570,7 +575,7 @@ static void delta_one_head(ftq_context *ctx, uint32_t tiles, bool round)
 
     delta_scale_rows(ctx, CB_IN, 0u, (uint32_t)kGdncGatePS, tiles);
     (void)gdnc_wait_front(ctx, CB_WORK, ((uint32_t)kWorkQh + 1u) * tiles);
-    delta_state_project(ctx, (uint32_t)kWorkQh, (uint32_t)kWorkQn, tiles);
+    delta_state_project(ctx, (uint32_t)kWorkQh, (uint32_t)kWorkQn, tiles, state);
 
     gdnc_matmul_init(CB_CC, CB_WORK, 0u);
     for (uint32_t index = 0; index < tiles; index++) {
@@ -600,18 +605,18 @@ static void delta_one_head(ftq_context *ctx, uint32_t tiles, bool round)
     delta_scale_rows(ctx, CB_IN, k_first, (uint32_t)kGdncGateF, tiles);
     (void)gdnc_wait_front(ctx, CB_WORK, ((uint32_t)kWorkKb + 1u) * tiles);
 
-    gdnc_matmul_init(CB_CC, CB_STATE, 0u);
+    gdnc_matmul_init(CB_CC, state, 0u);
     for (uint32_t row_block = 0; row_block < tiles; row_block++) {
         for (uint32_t index = 0; index < tiles; index++) {
             FT_TENSIX_MATH(ft_tensix_math_wait_for_dest_available());
-            gdnc_matmul_tiles(CB_CC, CB_STATE, (uint32_t)kCcGi, row_block * tiles + index);
+            gdnc_matmul_tiles(CB_CC, state, (uint32_t)kCcGi, row_block * tiles + index);
             gdnc_matmul_tiles(CB_WORK, CB_WORK, wk(kWorkUt, tiles, row_block),
                               wk(kWorkKb, tiles, index));
             if (round) {
                 FT_TENSIX_MATH(ft_tensix_math_tf32_round_bias_tile_init());
                 FT_TENSIX_MATH(ft_tensix_math_tf32_round_bias_tile(0u));
             }
-            commit_dst_block_to(ctx, CB_OUT, 1u);
+            commit_dst_block_to(ctx, state_out, 1u);
             /* The SFPU init reset the counters this loop's matmuls run on. */
             if (round)
                 FT_TENSIX_MATH(ft_tensix_math_matmul_init(0u, MATMUL_FIDELITY_INCREMENT,
@@ -621,7 +626,7 @@ static void delta_one_head(ftq_context *ctx, uint32_t tiles, bool round)
     }
 
     FT_TENSIX_UNPACK(ft_tensix_compute_cb_pop_front(CB_IN, 3u * tiles));
-    FT_TENSIX_UNPACK(ft_tensix_compute_cb_pop_front(CB_STATE, tiles * tiles));
+    FT_TENSIX_UNPACK(ft_tensix_compute_cb_pop_front(state, tiles * tiles));
     FT_TENSIX_UNPACK(ft_tensix_compute_cb_pop_front(CB_DECAY, 1));
     FT_TENSIX_UNPACK(ft_tensix_compute_cb_pop_front(CB_VECTOR, (uint32_t)kGdncDeltaVectorSpan));
     FT_TENSIX_UNPACK(ft_tensix_compute_cb_pop_front(CB_CC, (uint32_t)kGdncDeltaCcSpan));
@@ -676,13 +681,25 @@ static void compute_one_gdnc(ftq_context *ctx, volatile FTQ_L1_PTR uint32_t *par
         const bool round =
             (parameters[kGdncFlags] & (uint32_t)kGdncDeltaFlagStateRound) != 0u;
 
+        /* S.1: a span runs the head's sub-chunks in order with the state in CB_PROD between
+         * them; only the last sub-chunk's state goes out. Outside a span: one, CB_STATE in,
+         * CB_OUT out — the shipped head. */
+        const uint32_t subs = shape.span != 0u ? ftgc_span_sub_count(&shape) : 1u;
+
         for (index = 0; index < shape.head_count; index++)
-            delta_one_head(ctx, shape.state_tiles, round);
+            for (uint32_t sub = 0; sub < subs; sub++)
+                delta_one_head(ctx, shape.state_tiles, round, sub == 0u ? CB_STATE : CB_PROD,
+                               sub + 1u == subs ? CB_OUT : CB_PROD);
     } else {
         const uint32_t depth = conv_block_depth(&shape);
 
         batch = product_batch(constants);
-        for (index = 0; index < shape.col_count; index += depth)
+        /* S.2: a span is its bands' blocks, band-inner — the same block on other bytes (the
+         * reader and the writer place them). */
+        const uint32_t blocks =
+            (shape.col_count / depth) * (shape.span != 0u ? shape.span_bands : 1u);
+
+        for (index = 0; index < blocks; index++)
             conv_one_block(ctx, shape.conv_taps, batch, depth);
     }
     FT_TENSIX_UNPACK(ft_tensix_compute_cb_pop_front(CB_BAND, constants));

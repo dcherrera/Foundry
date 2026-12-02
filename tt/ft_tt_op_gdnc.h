@@ -304,6 +304,17 @@ typedef struct ft_tt_op_gdnc_request {
     uint32_t gate_band;
     /** PM 8: set FT_TT_OP_GDNC_FLAG_SERIALIZE (either phase). */
     bool serialize;
+    /**
+     * S.1 / S.2, either phase: a SPAN of `span_bands` consecutive 32-row bands in one
+     * descriptor (0 = not a span). The operands are BAND-MAJOR strips, dense: band b at the
+     * base + b * one band's tiles (DELTA: q|k|v in, y out; CONV: the stream in and out). Every
+     * band has 32 rows but the last, which has `span_last_rows` (CONV: >= conv_taps - 1).
+     * `first_row` 0. DELTA: `chunk_rows` is the sub-chunk length C (16 or 32), gates by TABLE
+     * only, the strips' band of band b `gate_band + b`; bit-identical to the per-band
+     * descriptors (`ftgc_span_sub()` order). CONV: `chunk_rows` 32. kGdncFlagSpan says why.
+     */
+    uint32_t span_bands;
+    uint32_t span_last_rows;
 } ft_tt_op_gdnc_request;
 
 /** PM 8: mirrors kGdncFlagSerialize — either phase. The reader does not start this descriptor
@@ -323,6 +334,11 @@ typedef struct ft_tt_op_gdnc_request {
 /** Mirrors kGdncDeltaFlagStateRound — DELTA only: d1, each carried-state tile is packed with
  *  0x1000 added to its fp32 bits, so the next Tf32 unpack rounds instead of truncating. */
 #define FT_TT_OP_GDNC_DELTA_FLAG_STATE_ROUND 0x800u
+
+/** Mirrors kGdncFlagSpan — either phase, set by the encoder when `span_bands` != 0. */
+#define FT_TT_OP_GDNC_FLAG_SPAN 0x1000u
+/** Mirrors kGdncSpanMaxBands. */
+#define FT_TT_OP_GDNC_SPAN_MAX_BANDS 32u
 
 
 /**
