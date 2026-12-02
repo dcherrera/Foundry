@@ -19,6 +19,7 @@ Thumbs.db
 */tests/test_*
 !*/tests/test_*.c
 !*/tests/test_*.cu
+!*/tests/test_*.sh
 */tests/validate_*
 */tests/bench_*
 !*/tests/bench_*.c
