@@ -349,6 +349,25 @@ enum { kGdncDeltaFlagTable = 0x400 };
  *  Tf32 (ties away from zero) instead of truncating. kGdnFlagStateRound's rule; the stored
  *  state carries up to half a Tf32 ulp of bias. */
 enum { kGdncDeltaFlagStateRound = 0x800 };
+/**
+ * S.1 / S.2, either phase: THE SPAN. One descriptor covers `span_bands` consecutive 32-row
+ * BANDS of band-major strips (band b of an operand at its base + b * the operand's band stride,
+ * `ftgc_span_in_stride_tiles()` / `ftgc_span_out_stride_tiles()`), every band full but the last,
+ * which has `span_last_rows`. Both live in kGdncFirstRow's upper bytes; `first_row` must be 0.
+ *
+ * PHASE DELTA: head-outer, sub-chunk-inner (`ftgc_span_sub()`, C = chunk_rows): the head's
+ * state is read ONCE, carried in L1 (CB_PROD, the compute thread's own buffer in this phase) and
+ * written ONCE. Each sub-chunk is the per-descriptor arithmetic on the same bytes, so a span is
+ * bit-identical to the N descriptors it replaces. Gates by TABLE only (band = kGdncDeltaBand + b).
+ *
+ * PHASE CONV: column-block-outer, band-inner, each band the shipped block on its band's bytes;
+ * band b > 0 assembles its window from the last `taps-1` rows of band b-1's input, and only the
+ * last band rolls the window. chunk_rows must be 32.
+ */
+enum { kGdncFlagSpan = 0x1000 };
+enum { kGdncByteSpanBands = 1 };    /**< kGdncFirstRow byte 1: bands, 1..kGdncSpanMaxBands */
+enum { kGdncByteSpanLastRows = 2 }; /**< kGdncFirstRow byte 2: the last band's rows, 1..32 */
+enum { kGdncSpanMaxBands = 32 };
 
 /** TOTAL tiles this descriptor writes through CB_OUT -- all the writer reads.
  *  PHASE CONV: two a column, the conv_out tile then the RAW input tile the roll comes from.
@@ -528,6 +547,10 @@ typedef struct ftgc_shape {
     /** PHASE CONV: the CONV block depth THE HOST placed for, off `kGdncByteConvDepth`.
      *  Decoded unconditionally so a DELTA descriptor's zero is visible rather than absent. */
     uint32_t declared_conv_depth;
+    uint32_t span;           /**< kGdncFlagSpan set */
+    uint32_t span_bands;     /**< span: bands; 0 otherwise */
+    uint32_t span_last_rows; /**< span: the last band's rows; 0 otherwise */
+    uint32_t row_word_high;  /**< kGdncFirstRow above byte 0: refused nonzero outside a span */
 } ftgc_shape;
 
 FTQ_INLINE uint32_t ftgc_byte(uint32_t word, uint32_t index)
@@ -562,7 +585,11 @@ FTQ_INLINE ftgc_shape ftgc_decode(volatile FTQ_L1_PTR uint32_t *parameters)
     shape.col_count = (slice_word >> 16) & 0xFFFFu;
     shape.head_first = shape.first_col;
     shape.head_count = shape.col_count;
-    shape.first_row = parameters[kGdncFirstRow];
+    shape.first_row = ftgc_byte(parameters[kGdncFirstRow], 0u);
+    shape.row_word_high = parameters[kGdncFirstRow] >> 8;
+    shape.span = (parameters[kGdncFlags] & (uint32_t)kGdncFlagSpan) != 0u ? 1u : 0u;
+    shape.span_bands = ftgc_byte(parameters[kGdncFirstRow], kGdncByteSpanBands);
+    shape.span_last_rows = ftgc_byte(parameters[kGdncFirstRow], kGdncByteSpanLastRows);
     shape.tile_bytes = parameters[kGdncTileBytes];
     shape.tile_count = parameters[kGdncTileCount];
     shape.declared_conv_depth = ftgc_byte(parameters[kGdncFlags], kGdncByteConvDepth);
@@ -709,9 +736,15 @@ FTQ_INLINE uint32_t ftgc_y_tile(const ftgc_shape *shape, uint32_t head, uint32_t
  * `D[t][.] = 0` there), so the only thing a longer write can land on them is the zero they
  * already hold, and one length is one fewer thing for a later descriptor to get wrong.
  */
+FTQ_INLINE uint32_t ftgc_y_write_offset_at(const ftgc_shape *shape, uint32_t first_row)
+{
+    return (first_row / (uint32_t)kGdncFaceRows) * (shape->tile_bytes / 2u);
+}
+
+/** `ftgc_y_write_offset_at()` at the descriptor's own first row. */
 FTQ_INLINE uint32_t ftgc_y_write_offset(const ftgc_shape *shape)
 {
-    return (shape->first_row / (uint32_t)kGdncFaceRows) * (shape->tile_bytes / 2u);
+    return ftgc_y_write_offset_at(shape, shape->first_row);
 }
 
 /** Tiles of the recurrent state one layer owns -- what a stager allocates. */
@@ -739,6 +772,66 @@ FTQ_INLINE uint32_t ftgc_gate_offset(uint32_t head, uint32_t run)
     return head * (uint32_t)kGdncGateStride + run * (uint32_t)kGdncTileRows;
 }
 
+/* ---------------------------------------------------------------------------
+ * THE SPAN (kGdncFlagSpan). One implementation for the three kernels, the host encoder and
+ * the host emulation (tests/test_gdnc_span.c).
+ * --------------------------------------------------------------------------- */
+
+/** Live rows of span band `band`: 32 for every band but the last. */
+FTQ_INLINE uint32_t ftgc_span_band_rows(const ftgc_shape *shape, uint32_t band)
+{
+    return band + 1u == shape->span_bands ? shape->span_last_rows : (uint32_t)kGdncTileRows;
+}
+
+/** PHASE DELTA: sub-chunks a full band holds at C = chunk_rows. */
+FTQ_INLINE uint32_t ftgc_span_subs_per_band(const ftgc_shape *shape)
+{
+    return (uint32_t)kGdncTileRows / shape->chunk_rows;
+}
+
+/** PHASE DELTA: the span's sub-chunks, in position order. */
+FTQ_INLINE uint32_t ftgc_span_sub_count(const ftgc_shape *shape)
+{
+    return (shape->span_bands - 1u) * ftgc_span_subs_per_band(shape) +
+           (shape->span_last_rows + shape->chunk_rows - 1u) / shape->chunk_rows;
+}
+
+/** PHASE DELTA: sub-chunk `sub`'s band, first strip row and live rows — what descriptor `sub`
+ *  of the per-band sequence names (a band's sub-chunks at 0, C, ...; the last band's past its
+ *  rows absent). */
+FTQ_INLINE void ftgc_span_sub(const ftgc_shape *shape, uint32_t sub, uint32_t *band,
+                              uint32_t *first_row, uint32_t *live)
+{
+    const uint32_t per_band = ftgc_span_subs_per_band(shape);
+    const uint32_t rows = ftgc_span_band_rows(shape, sub / per_band);
+    const uint32_t first = (sub % per_band) * shape->chunk_rows;
+
+    *band = sub / per_band;
+    *first_row = first;
+    *live = rows - first < shape->chunk_rows ? rows - first : shape->chunk_rows;
+}
+
+/** Tiles between consecutive bands of the input strip: the band-major strip is dense. */
+FTQ_INLINE uint32_t ftgc_span_in_stride_tiles(const ftgc_shape *shape)
+{
+    return shape->phase == (uint32_t)kGdncPhaseDelta ? ftgc_delta_input_tiles(shape)
+                                                     : shape->conv_tile_cols;
+}
+
+/** Tiles between consecutive bands of the output strip (y, or conv_out). */
+FTQ_INLINE uint32_t ftgc_span_out_stride_tiles(const ftgc_shape *shape)
+{
+    return shape->phase == (uint32_t)kGdncPhaseDelta ? ftgc_delta_y_tiles(shape)
+                                                     : shape->conv_tile_cols;
+}
+
+/** PHASE CONV, span band `band` > 0: the input row of band `band - 1` that becomes window row
+ *  `plane` — the row the per-band writer would have rolled into plane `plane`. */
+FTQ_INLINE uint32_t ftgc_span_window_row(const ftgc_shape *shape, uint32_t band, uint32_t plane)
+{
+    return ftgc_span_band_rows(shape, band - 1u) - (shape->conv_taps - 1u) + plane;
+}
+
 /** Tiles the writer drains for this descriptor.
  *
  *  PHASE CONV: per column one conv_out tile and then the RAW input tile the roll is taken
@@ -749,6 +842,14 @@ FTQ_INLINE uint32_t ftgc_gate_offset(uint32_t head, uint32_t run)
  *  that costs no staging wins. */
 FTQ_INLINE uint32_t ftgc_out_tiles(const ftgc_shape *shape)
 {
+    /* A span: every sub-chunk's y row and the state once a head (DELTA); every band's
+     * conv_out and raw tile a column (CONV; the writer rolls only the last band's). */
+    if (shape->span != 0u) {
+        if (shape->phase == (uint32_t)kGdncPhaseDelta)
+            return shape->head_count * shape->state_tiles *
+                   (ftgc_span_sub_count(shape) + shape->state_tiles);
+        return 2u * shape->col_count * shape->span_bands;
+    }
     if (shape->phase == (uint32_t)kGdncPhaseDelta)
         return shape->head_count * shape->state_tiles * (shape->state_tiles + 1u);
     return 2u * shape->col_count;
@@ -778,6 +879,24 @@ FTQ_INLINE bool ftgc_shape_is_supported(const ftgc_shape *shape)
 {
     if (shape->chunk_rows == 0u || shape->chunk_rows > (uint32_t)kGdncTileRows)
         return false;
+    /* THE SPAN'S FIELDS BEFORE ANYTHING DERIVED FROM THEM. Outside a span the upper bytes of
+     * kGdncFirstRow are refused, so a stray span word is not silently a one-band descriptor. */
+    if (shape->span != 0u) {
+        if (shape->first_row != 0u || shape->span_bands == 0u ||
+            shape->span_bands > (uint32_t)kGdncSpanMaxBands || shape->span_last_rows == 0u ||
+            shape->span_last_rows > (uint32_t)kGdncTileRows)
+            return false;
+        /* DELTA's C must be face-aligned (16 or 32); CONV runs whole bands. */
+        if (shape->phase == (uint32_t)kGdncPhaseDelta &&
+            (shape->chunk_rows % (uint32_t)kGdncFaceRows) != 0u)
+            return false;
+        if (shape->phase == (uint32_t)kGdncPhaseConv &&
+            (shape->chunk_rows != (uint32_t)kGdncTileRows ||
+             shape->conv_taps < 2u || shape->span_last_rows < shape->conv_taps - 1u))
+            return false;
+    } else if (shape->row_word_high != 0u) {
+        return false;
+    }
     if (shape->tile_count != ftgc_out_tiles(shape))
         return false;
 

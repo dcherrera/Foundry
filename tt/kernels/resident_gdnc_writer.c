@@ -171,9 +171,9 @@ static void issue_whole_tile(uint32_t source, uint32_t x, uint32_t y, uint32_t a
  * reads as half a prompt.
  */
 static void issue_y_tile(uint32_t source, uint32_t x, uint32_t y, uint32_t address,
-                         const ftgc_shape *shape)
+                         const ftgc_shape *shape, uint32_t first_row)
 {
-    const uint32_t offset = ftgc_y_write_offset(shape);
+    const uint32_t offset = ftgc_y_write_offset_at(shape, first_row);
 
     ft_tensix_noc_write(source + offset, ft_tensix_noc_address(x, y, address + offset),
                         TILE_BYTES - offset);
@@ -188,12 +188,13 @@ static void issue_y_tile(uint32_t source, uint32_t x, uint32_t y, uint32_t addre
  * decode token, in the decode family's own layout) reads.
  */
 static void issue_window_roll(uint32_t source, const gdnc_sinks *sinks,
-                              const ftgc_shape *shape, uint32_t column)
+                              const ftgc_shape *shape, uint32_t column, uint32_t rows)
 {
     uint32_t plane;
 
     for (plane = 0; plane + 1u < shape->conv_taps; plane++) {
-        const uint32_t row = ftgc_roll_source_row(shape, plane);
+        /* `ftgc_roll_source_row()` at the chunk's own rows (a span's: its last band's). */
+        const uint32_t row = rows - (shape->conv_taps - 1u) + plane;
         const uint32_t destination =
             sinks->state_base + ftgc_plane_tile(shape, plane, column) * TILE_BYTES;
         uint32_t half;
@@ -230,12 +231,54 @@ static bool write_one_conv(ftq_context *ctx, const gdnc_sinks *sinks, const ftgc
 
             issue_whole_tile(page_address(front, 0u), sinks->activation_x, sinks->activation_y,
                              sinks->activation_base + column * TILE_BYTES);
-            issue_window_roll(page_address(front, 1u), sinks, shape, column);
+            issue_window_roll(page_address(front, 1u), sinks, shape, column, shape->chunk_rows);
             ft_tensix_noc_write_barrier();
         }
         /* ONE PAGE AT A TIME, for the reason page_address() states. */
         ft_tensix_cb_pop_front(CB_OUT, 1);
         ft_tensix_cb_pop_front(CB_OUT, 1);
+    }
+    return !ctx->aborting;
+}
+
+/**
+ * S.2: the writer half of a CONV span, in the compute thread's block order — per block of
+ * `depth` columns, band-inner: band b's conv_out tiles to its band of the output strip; the
+ * raw tiles behind them are the LAST band's roll and dropped on every other band.
+ */
+static bool write_conv_span(ftq_context *ctx, const gdnc_sinks *sinks, const ftgc_shape *shape)
+{
+    const uint32_t stride = ftgc_span_out_stride_tiles(shape) * TILE_BYTES;
+    uint32_t depth = shape->declared_conv_depth;
+    uint32_t first;
+
+    /* The compute thread's block depth: the declared one (strict-equal to its own, or the
+     * reader refused), shrunk to divide the slice the way it shrinks it. */
+    if (depth == 0u || depth > shape->col_count)
+        depth = depth == 0u ? 1u : shape->col_count;
+    while (depth > 1u && (shape->col_count % depth) != 0u)
+        depth--;
+    for (first = 0; first < shape->col_count; first += depth) {
+        for (uint32_t band = 0; band < shape->span_bands; band++) {
+            for (uint32_t slot = 0; slot < depth; slot++) {
+                const uint32_t column = shape->first_col + first + slot;
+
+                if (ftq_cb_wait_front_stoppable(ctx, (int32_t)CB_OUT, 2, WAIT_MODE)) {
+                    const uint32_t front = ft_tensix_cb_read_pointer(CB_OUT);
+
+                    issue_whole_tile(page_address(front, 0u), sinks->activation_x,
+                                     sinks->activation_y,
+                                     sinks->activation_base + band * stride +
+                                         column * TILE_BYTES);
+                    if (band + 1u == shape->span_bands)
+                        issue_window_roll(page_address(front, 1u), sinks, shape, column,
+                                          shape->span_last_rows);
+                    ft_tensix_noc_write_barrier();
+                }
+                ft_tensix_cb_pop_front(CB_OUT, 1);
+                ft_tensix_cb_pop_front(CB_OUT, 1);
+            }
+        }
     }
     return !ctx->aborting;
 }
@@ -267,15 +310,27 @@ static bool write_one_conv(ftq_context *ctx, const gdnc_sinks *sinks, const ftgc
 static bool write_one_delta(ftq_context *ctx, const gdnc_sinks *sinks, const ftgc_shape *shape)
 {
     const uint32_t tiles = shape->state_tiles;
+    /* S.1: a span's head is every sub-chunk's y row, then the state once. */
+    const uint32_t subs = shape->span != 0u ? ftgc_span_sub_count(shape) : 1u;
     uint32_t index;
 
     for (index = 0; index < shape->head_count; index++) {
         const uint32_t head = shape->head_first + index;
         uint32_t group;
 
-        /* Group 0 is y; group `1 + r` is state tile-row `r`. THE ORDER IS THE WIRE CONTRACT
-         * the compute thread's emit order is defined over. */
-        for (group = 0; group <= tiles; group++) {
+        /* Groups 0..subs-1 are y (sub-chunk s's); group `subs + r` is state tile-row `r`. THE
+         * ORDER IS THE WIRE CONTRACT the compute thread's emit order is defined over. */
+        for (group = 0; group < subs + tiles; group++) {
+            uint32_t y_base = 0u;
+            uint32_t first_row = shape->first_row;
+
+            if (group < subs && shape->span != 0u) {
+                uint32_t band;
+                uint32_t live;
+
+                ftgc_span_sub(shape, group, &band, &first_row, &live);
+                y_base = band * ftgc_span_out_stride_tiles(shape) * TILE_BYTES;
+            }
             /* THE ABORT PATH IS THE SHIPPED ONE: a wait that gives up issues nothing and
              * still pops, so the producer drains rather than deadlocking. */
             if (ftq_cb_wait_front_stoppable(ctx, (int32_t)CB_OUT, (int32_t)tiles, WAIT_MODE)) {
@@ -288,17 +343,17 @@ static bool write_one_delta(ftq_context *ctx, const gdnc_sinks *sinks, const ftg
                      * carried state's rows are STATE DIMENSIONS and every sub-chunk rewrites
                      * all of them. Sharing one issue helper between the two would have been
                      * the bug. */
-                    if (group == 0u) {
+                    if (group < subs) {
                         issue_y_tile(page_address(front, page), sinks->activation_x,
                                      sinks->activation_y,
-                                     sinks->activation_base +
+                                     sinks->activation_base + y_base +
                                          ftgc_y_tile(shape, head, page) * TILE_BYTES,
-                                     shape);
+                                     shape, first_row);
                     } else {
                         issue_whole_tile(page_address(front, page), sinks->state_x,
                                          sinks->state_y,
                                          sinks->state_base +
-                                             ftgc_state_tile(shape, head, group - 1u, page) *
+                                             ftgc_state_tile(shape, head, group - subs, page) *
                                                  TILE_BYTES);
                     }
                 }
@@ -335,7 +390,8 @@ static bool write_one_gdnc(ftq_context *ctx, volatile FTQ_L1_PTR uint32_t *param
     load_sinks(&sinks, parameters);
     if (shape.phase == (uint32_t)kGdncPhaseDelta)
         return write_one_delta(ctx, &sinks, &shape);
-    return write_one_conv(ctx, &sinks, &shape);
+    return shape.span != 0u ? write_conv_span(ctx, &sinks, &shape)
+                            : write_one_conv(ctx, &sinks, &shape);
 }
 
 void kernel_main(void)

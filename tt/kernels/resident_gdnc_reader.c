@@ -253,9 +253,13 @@ static bool read_band(ftq_context *ctx, const gdnc_endpoints *endpoints,
  * into an unreserved page is corruption a barrier cannot undo.
  */
 static bool read_column_group(ftq_context *ctx, const gdnc_endpoints *endpoints,
-                              const ftgc_shape *shape, uint32_t first_column, uint32_t depth)
+                              const ftgc_shape *shape, uint32_t first_column, uint32_t depth,
+                              uint32_t band)
 {
     const uint32_t taps = shape->conv_taps;
+    /* S.2: band `band` of a span's band-major strip (0 outside a span). */
+    const uint32_t band_in = endpoints->activation_in +
+                             band * ftgc_span_in_stride_tiles(shape) * TILE_BYTES;
     uint32_t in_write;
     uint32_t window_write;
     uint32_t weight_write;
@@ -282,8 +286,7 @@ static bool read_column_group(ftq_context *ctx, const gdnc_endpoints *endpoints,
          * depth — which is the reason the depth costs no extra transactions here. */
         ft_tensix_noc_read(ft_tensix_noc_address(endpoints->activation_x,
                                                  endpoints->activation_y,
-                                                 endpoints->activation_in +
-                                                     first_column * TILE_BYTES),
+                                                 band_in + first_column * TILE_BYTES),
                            in_write, depth * TILE_BYTES);
 
         /* THE WINDOW ASSEMBLY. Plane p's ROW 0 becomes ROW p of one tile: two 64-byte pieces
@@ -303,13 +306,26 @@ static bool read_column_group(ftq_context *ctx, const gdnc_endpoints *endpoints,
                 uint32_t half;
 
                 for (half = 0; half < 2u; half++) {
-                    ft_tensix_noc_read(
-                        ft_tensix_noc_address(endpoints->state_x, endpoints->state_y,
-                                              source +
-                                                  ftgc_face_row_offset((uint32_t)kGdncStripRow,
-                                                                       half)),
-                        window_write + slot * TILE_BYTES + ftgc_face_row_offset(plane, half),
-                        ftgc_face_row_bytes());
+                    /* S.2, band b > 0 of a span: window row `plane` is the input row of band
+                     * b-1 the per-band writer would have rolled there. It reaches the compute
+                     * thread through the same Tf32 unpack the rolled copy went through, so the
+                     * operand is the same. */
+                    const uint64_t from =
+                        band == 0u
+                            ? ft_tensix_noc_address(endpoints->state_x, endpoints->state_y,
+                                                    source + ftgc_face_row_offset(
+                                                                 (uint32_t)kGdncStripRow, half))
+                            : ft_tensix_noc_address(
+                                  endpoints->activation_x, endpoints->activation_y,
+                                  band_in - ftgc_span_in_stride_tiles(shape) * TILE_BYTES +
+                                      (first_column + slot) * TILE_BYTES +
+                                      ftgc_face_row_offset(
+                                          ftgc_span_window_row(shape, band, plane), half));
+
+                    ft_tensix_noc_read(from,
+                                       window_write + slot * TILE_BYTES +
+                                           ftgc_face_row_offset(plane, half),
+                                       ftgc_face_row_bytes());
                 }
             }
         }
@@ -451,21 +467,32 @@ static ftgc_table_state gdnc_table_state;
 
 static const ftgc_table_io gdnc_table_io = {0, 0u, 0, 0};
 
-/** One v-head: q | k | v, the carried state, the decay-ratio tile and the five gate columns. */
+/** One sub-chunk: where it reads, and whether it is the head's first (the state read). */
+typedef struct gdnc_sub {
+    uint32_t in_offset;  /**< bytes into the input strip: its band's */
+    uint32_t first_row;
+    uint32_t chunk_rows;
+    uint32_t band;       /**< the alpha/beta strips' band (TABLE) */
+    bool state;          /**< read the head's carried state (a span reads it once) */
+} gdnc_sub;
+
+/** One v-head sub-chunk: q | k | v, the carried state (once a head), the decay-ratio tile and
+ *  the five gate columns. */
 static bool read_one_head(ftq_context *ctx, const gdnc_endpoints *endpoints,
-                          const ftgc_shape *shape, uint32_t head)
+                          const ftgc_shape *shape, uint32_t head, const gdnc_sub *sub)
 {
     const uint32_t tiles = shape->state_tiles;
     const uint32_t state = tiles * tiles;
     uint32_t in_write;
-    uint32_t state_write;
+    uint32_t state_write = 0u;
     uint32_t decay_write;
     uint32_t scratch;
     uint32_t stream;
 
     if (!ftq_cb_reserve_back_stoppable(ctx, (int32_t)CB_IN, (int32_t)(3u * tiles), WAIT_MODE))
         return false;
-    if (!ftq_cb_reserve_back_stoppable(ctx, (int32_t)CB_STATE, (int32_t)state, WAIT_MODE))
+    if (sub->state &&
+        !ftq_cb_reserve_back_stoppable(ctx, (int32_t)CB_STATE, (int32_t)state, WAIT_MODE))
         return false;
     if (!ftq_cb_reserve_back_stoppable(ctx, (int32_t)CB_DECAY, 1, WAIT_MODE))
         return false;
@@ -474,14 +501,15 @@ static bool read_one_head(ftq_context *ctx, const gdnc_endpoints *endpoints,
         return false;
 
     in_write = ft_tensix_cb_write_pointer(CB_IN);
-    state_write = ft_tensix_cb_write_pointer(CB_STATE);
+    if (sub->state)
+        state_write = ft_tensix_cb_write_pointer(CB_STATE);
     decay_write = ft_tensix_cb_write_pointer(CB_DECAY);
     scratch = ft_tensix_cb_write_pointer(CB_SCRATCH);
 
     if (!ctx->aborting && gdnc_table) {
         /* The same header + run, looked up (its own barriers, before the big reads). */
-        ftgc_table_head(&gdnc_table_io, &gdnc_table_state, scratch, head, gdnc_band,
-                        gdnc_first_row, shape->chunk_rows);
+        ftgc_table_head(&gdnc_table_io, &gdnc_table_state, scratch, head, sub->band,
+                        sub->first_row, sub->chunk_rows);
     } else if (!ctx->aborting && gdnc_compact) {
         /* The compact header and this head's decay|beta first, behind their own barrier: the
          * build below needs them, and it runs while the big reads are in flight. */
@@ -506,25 +534,26 @@ static bool read_one_head(ftq_context *ctx, const gdnc_endpoints *endpoints,
         for (stream = 0; stream < 3u; stream++)
             ft_tensix_noc_read(
                 ft_tensix_noc_address(endpoints->activation_x, endpoints->activation_y,
-                                      endpoints->activation_in +
+                                      endpoints->activation_in + sub->in_offset +
                                           ftgc_delta_head_tile(shape, stream, head) *
                                               TILE_BYTES),
                 in_write + stream * tiles * TILE_BYTES, tiles * TILE_BYTES);
 
-        ft_tensix_noc_read(
-            ft_tensix_noc_address(endpoints->state_x, endpoints->state_y,
-                                  endpoints->state_base +
-                                      ftgc_state_tile(shape, head, 0u, 0u) * TILE_BYTES),
-            state_write, state * TILE_BYTES);
+        if (sub->state)
+            ft_tensix_noc_read(
+                ft_tensix_noc_address(endpoints->state_x, endpoints->state_y,
+                                      endpoints->state_base +
+                                          ftgc_state_tile(shape, head, 0u, 0u) * TILE_BYTES),
+                state_write, state * TILE_BYTES);
 
         if (gdnc_compact) {
             const volatile uint32_t *header =
                 (const volatile uint32_t *)(uintptr_t)(scratch + COMPACT_SCRATCH_OFFSET);
             const volatile uint32_t *run = header + FTGC_COMPACT_HEADER_WORDS;
 
-            ftgc_compact_decay_tile(run, gdnc_first_row, shape->chunk_rows,
+            ftgc_compact_decay_tile(run, sub->first_row, sub->chunk_rows,
                                     (volatile uint32_t *)(uintptr_t)decay_write);
-            ftgc_compact_gate(run, run + 32u, gdnc_first_row, shape->chunk_rows, header[0],
+            ftgc_compact_gate(run, run + 32u, sub->first_row, sub->chunk_rows, header[0],
                               (volatile uint32_t *)(uintptr_t)scratch);
         } else {
             ft_tensix_noc_read(
@@ -553,7 +582,8 @@ static bool read_one_head(ftq_context *ctx, const gdnc_endpoints *endpoints,
     }
 
     ft_tensix_cb_push_back(CB_IN, 3u * tiles);
-    ft_tensix_cb_push_back(CB_STATE, state);
+    if (sub->state)
+        ft_tensix_cb_push_back(CB_STATE, state);
     ft_tensix_cb_push_back(CB_DECAY, 1);
     return true;
 }
@@ -671,6 +701,12 @@ static bool delta_is_executable(const ftgc_shape *shape)
         !index_grid_is_safe(CB_WORK, work))
         return false;
     if (ft_tensix_cb(CB_DECAY)->fifo_num_pages < 1u)
+        return false;
+    /* A SPAN carries the head's state in CB_PROD (unused by DELTA otherwise): the compute
+     * thread reads one state off its front while it packs the next behind it, so two states,
+     * on the state's grid. */
+    if (shape->span != 0u && (!index_grid_is_safe(CB_PROD, state) ||
+                              ft_tensix_cb(CB_PROD)->fifo_num_pages < 2u * state))
         return false;
     if (ft_tensix_cb(CB_SCRATCH)->fifo_num_pages < 1u)
         return false;
@@ -798,8 +834,13 @@ static bool read_one_gdnc(ftq_context *ctx, volatile FTQ_L1_PTR uint32_t *parame
     gdnc_table = delta && (parameters[kGdncFlags] & (uint32_t)kGdncDeltaFlagTable) != 0u;
     gdnc_compact = gdnc_table ||
                    (delta && (parameters[kGdncFlags] & (uint32_t)kGdncDeltaFlagCompact) != 0u);
-    gdnc_first_row = parameters[kGdncFirstRow];
+    gdnc_first_row = shape.first_row;
     gdnc_band = parameters[kGdncDeltaBand];
+    /* A DELTA span looks every sub-chunk's gates up by TABLE (its band is this word + b). */
+    if (shape.span != 0u && delta && !gdnc_table) {
+        ftq_abort(ctx, kErrBadParameters);
+        return false;
+    }
     /* The table map needs the whole 4 KiB scratch page at 64 B (the DRAM granule). */
     if (gdnc_table && (TILE_BYTES < FTGT_SCRATCH_BYTES ||
                        (ft_tensix_cb_write_pointer(CB_SCRATCH) % 64u) != 0u)) {
@@ -816,11 +857,36 @@ static bool read_one_gdnc(ftq_context *ctx, volatile FTQ_L1_PTR uint32_t *parame
         ftq_abort(ctx, kErrBadParameters);
 
     if (delta) {
+        gdnc_sub sub;
+
         if (!read_delta_constants(ctx, &endpoints))
             return false;
-        for (index = 0; index < shape.head_count; index++)
-            if (!read_one_head(ctx, &endpoints, &shape, shape.head_first + index))
-                return false;
+        sub.in_offset = 0u;
+        sub.first_row = gdnc_first_row;
+        sub.chunk_rows = shape.chunk_rows;
+        sub.band = gdnc_band;
+        sub.state = true;
+        for (index = 0; index < shape.head_count; index++) {
+            if (shape.span == 0u) {
+                if (!read_one_head(ctx, &endpoints, &shape, shape.head_first + index, &sub))
+                    return false;
+                continue;
+            }
+            /* S.1: head-outer, sub-chunk-inner; the state is read by the first sub-chunk only.
+             * The table front end's face cache is keyed by head alone, so it is dropped at
+             * every sub-chunk (a new band or row half). */
+            for (uint32_t s = 0; s < ftgc_span_sub_count(&shape); s++) {
+                uint32_t band;
+
+                ftgc_span_sub(&shape, s, &band, &sub.first_row, &sub.chunk_rows);
+                sub.in_offset = band * ftgc_span_in_stride_tiles(&shape) * TILE_BYTES;
+                sub.band = gdnc_band + band;
+                sub.state = s == 0u;
+                gdnc_table_state.staged = 0u;
+                if (!read_one_head(ctx, &endpoints, &shape, shape.head_first + index, &sub))
+                    return false;
+            }
+        }
         return !ctx->aborting;
     }
 
@@ -835,9 +901,14 @@ static bool read_one_gdnc(ftq_context *ctx, volatile FTQ_L1_PTR uint32_t *parame
 
         if (depth == 0u)
             return false;
+        const uint32_t bands = shape.span != 0u ? shape.span_bands : 1u;
+
+        /* S.2: a span is its bands' blocks, band-inner (the compute thread's order). */
         for (index = 0; index < shape.col_count; index += depth)
-            if (!read_column_group(ctx, &endpoints, &shape, shape.first_col + index, depth))
-                return false;
+            for (uint32_t band = 0; band < bands; band++)
+                if (!read_column_group(ctx, &endpoints, &shape, shape.first_col + index, depth,
+                                       band))
+                    return false;
     }
     return !ctx->aborting;
 }
