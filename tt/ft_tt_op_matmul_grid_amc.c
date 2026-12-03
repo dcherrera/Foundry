@@ -105,41 +105,105 @@ static int add_run(const ft_tt_noc_coord *cores, const uint32_t *order, uint32_t
     return FT_TT_OK;
 }
 
-int ft_tt_grid_amc_plan_build(const ft_tt_noc_coord *cores, uint32_t core_count,
-                              uint32_t max_group, uint32_t spin_limit, ft_tt_grid_amc_plan *out)
+/** Group cores [plan->core_count, core_count) among themselves into `plan` (in place). */
+static int plan_add_cores(const ft_tt_noc_coord *cores, uint32_t core_count, uint32_t max_group,
+                          uint32_t spin_limit, ft_tt_grid_amc_plan *plan)
 {
-    static ft_tt_grid_amc_plan plan; /* ~80 KiB: not on a caller's stack */
     uint32_t order[FT_TT_GRID_AMC_MAX_CORES];
+    const uint32_t first = plan->core_count, count = core_count - first;
     uint32_t run_first = 0u;
 
-    if (cores == NULL || out == NULL || core_count == 0u ||
-        core_count > FT_TT_GRID_AMC_MAX_CORES || max_group < 2u ||
-        max_group > 1u + FT_TT_RESIDENT_AMC_MAX_RECEIVERS || spin_limit == 0u) {
-        ft_tt_log_error("grid amc: %u cores, groups of %u, spin limit %u is out of range",
-                        core_count, max_group, spin_limit);
-        return FT_TT_EINVAL;
-    }
-    plan.core_count = core_count;
-    plan.group_count = 0u;
-    for (uint32_t i = 0; i < FT_TT_GRID_AMC_MAX_CORES; i++) {
-        plan.group_of[i] = FT_TT_GRID_AMC_SOLO;
-        plan.place[i] = 0u;
-    }
-    sort_by_row(cores, core_count, order);
-    for (uint32_t i = 1; i <= core_count; i++) {
-        const bool ends = i == core_count || cores[order[i]].y != cores[order[i - 1u]].y ||
+    sort_by_row(cores + first, count, order);
+    for (uint32_t i = 0; i < count; i++)
+        order[i] += first;
+    for (uint32_t i = 1; i <= count; i++) {
+        const bool ends = i == count || cores[order[i]].y != cores[order[i - 1u]].y ||
                           cores[order[i]].x != cores[order[i - 1u]].x + 1u;
 
         if (ends) {
             const int rc = add_run(cores, order, run_first, i - run_first, max_group,
-                                   spin_limit, &plan);
+                                   spin_limit, plan);
 
             if (rc != FT_TT_OK)
                 return rc;
             run_first = i;
         }
     }
-    *out = plan;
+    plan->core_count = core_count;
+    return FT_TT_OK;
+}
+
+/** The arguments both entry points take, in range. */
+static bool plan_args_ok(const ft_tt_noc_coord *cores, uint32_t core_count, uint32_t max_group,
+                         uint32_t spin_limit)
+{
+    if (cores != NULL && core_count != 0u && core_count <= FT_TT_GRID_AMC_MAX_CORES &&
+        max_group >= 2u && max_group <= 1u + FT_TT_RESIDENT_AMC_MAX_RECEIVERS && spin_limit != 0u)
+        return true;
+    ft_tt_log_error("grid amc: %u cores, groups of %u, spin limit %u is out of range", core_count,
+                    max_group, spin_limit);
+    return false;
+}
+
+int ft_tt_grid_amc_plan_build(const ft_tt_noc_coord *cores, uint32_t core_count,
+                              uint32_t max_group, uint32_t spin_limit, ft_tt_grid_amc_plan *out)
+{
+    static ft_tt_grid_amc_plan plan; /* ~80 KiB: not on a caller's stack */
+    int rc;
+
+    if (out == NULL || !plan_args_ok(cores, core_count, max_group, spin_limit))
+        return FT_TT_EINVAL;
+    plan.core_count = 0u;
+    plan.group_count = 0u;
+    for (uint32_t i = 0; i < FT_TT_GRID_AMC_MAX_CORES; i++) {
+        plan.group_of[i] = FT_TT_GRID_AMC_SOLO;
+        plan.place[i] = 0u;
+    }
+    rc = plan_add_cores(cores, core_count, max_group, spin_limit, &plan);
+    if (rc == FT_TT_OK)
+        *out = plan;
+    return rc;
+}
+
+int ft_tt_grid_amc_plan_append(const ft_tt_noc_coord *cores, uint32_t core_count,
+                               uint32_t max_group, uint32_t spin_limit, ft_tt_grid_amc_plan *plan)
+{
+    static ft_tt_grid_amc_plan grown; /* written back only on success */
+    int rc;
+
+    if (plan == NULL || !plan_args_ok(cores, core_count, max_group, spin_limit) ||
+        core_count <= plan->core_count)
+        return FT_TT_EINVAL;
+    grown = *plan;
+#ifdef FT_TT_GRID_AMC_PLAN_RED_REGROUP
+    grown.core_count = 0u; /* RED: regroup every core, the running ones too */
+    grown.group_count = 0u;
+#endif
+    rc = plan_add_cores(cores, core_count, max_group, spin_limit, &grown);
+    if (rc == FT_TT_OK)
+        *plan = grown;
+    return rc;
+}
+
+int ft_tt_grid_amc_plan_truncate(ft_tt_grid_amc_plan *plan, uint32_t core_count)
+{
+    uint32_t groups = 0u;
+
+    if (plan == NULL || core_count > plan->core_count)
+        return FT_TT_EINVAL;
+    for (uint32_t i = 0; i < core_count; i++)
+        if (plan->group_of[i] != FT_TT_GRID_AMC_SOLO && plan->group_of[i] + 1u > groups)
+            groups = plan->group_of[i] + 1u;
+    /* A kept group with a dropped member would multicast to a core outside the grid. */
+    for (uint32_t i = core_count; i < plan->core_count; i++)
+        if (plan->group_of[i] != FT_TT_GRID_AMC_SOLO && plan->group_of[i] < groups)
+            return FT_TT_EINVAL;
+    for (uint32_t i = core_count; i < plan->core_count; i++) {
+        plan->group_of[i] = FT_TT_GRID_AMC_SOLO;
+        plan->place[i] = 0u;
+    }
+    plan->core_count = core_count;
+    plan->group_count = groups;
     return FT_TT_OK;
 }
 

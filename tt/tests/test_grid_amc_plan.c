@@ -170,6 +170,52 @@ static void case_full_grid(void)
                      NULL);
 }
 
+/* A grid extend appends: running cores keep their groups and places, even beside a new core. */
+static void case_append(void)
+{
+    static ft_tt_grid_amc_plan base, plan;
+    ft_tt_noc_coord cores[11];
+    uint32_t bad = 0u;
+
+    /* Running: live 14..16 (x 1..3) and 21..23 (x 10..12) on row 1. New: live 17..20 (x 4..7),
+     * which would join 14..16 in one 7-run if the plan were built afresh, and live 0..0. */
+    for (uint32_t i = 0; i < 3u; i++) {
+        cores[i] = p150_core(14u + i);
+        cores[3u + i] = p150_core(21u + i);
+    }
+    for (uint32_t i = 0; i < 4u; i++)
+        cores[6u + i] = p150_core(17u + i);
+    cores[10] = p150_core(0u);
+    (void)ft_tt_grid_amc_plan_build(cores, 6u, 4u, 1000u, &base);
+    plan = base;
+    ft_tt_test_check("append 6 -> 11: planned",
+                     ft_tt_grid_amc_plan_append(cores, 11u, 4u, 1000u, &plan) == FT_TT_OK, NULL);
+    for (uint32_t i = 0; i < 6u; i++)
+        if (plan.group_of[i] != base.group_of[i] || plan.place[i] != base.place[i])
+            bad++;
+    for (uint32_t i = 6u; i < 10u; i++)
+        if (plan.group_of[i] < base.group_count || plan.group_of[i] == FT_TT_GRID_AMC_SOLO)
+            bad++;
+    ft_tt_test_check_fmt("append: running cores keep group and place, new run its own group",
+                         bad == 0u && plan.group_count == base.group_count + 1u &&
+                             plan.group_of[10] == FT_TT_GRID_AMC_SOLO && plan.core_count == 11u,
+                         "%u wrong, %u groups (base %u)", bad, plan.group_count, base.group_count);
+    check_groups("append: row runs, nothing outside", &plan, cores, 11u);
+    ft_tt_test_check("truncate 11 -> 6: back to the base plan",
+                     ft_tt_grid_amc_plan_truncate(&plan, 6u) == FT_TT_OK &&
+                         plan.group_count == base.group_count && plan.core_count == 6u &&
+                         memcmp(plan.group_of, base.group_of, sizeof(plan.group_of)) == 0 &&
+                         memcmp(plan.place, base.place, sizeof(plan.place)) == 0,
+                     NULL);
+    ft_tt_test_check("truncate inside a group refused",
+                     ft_tt_grid_amc_plan_truncate(&plan, 2u) == FT_TT_EINVAL &&
+                         plan.core_count == 6u,
+                     NULL);
+    ft_tt_test_check("append of no new core refused",
+                     ft_tt_grid_amc_plan_append(cores, 6u, 4u, 1000u, &plan) == FT_TT_EINVAL,
+                     NULL);
+}
+
 static void case_args_and_reset(void)
 {
     static ft_tt_grid_amc_plan plan;
@@ -243,6 +289,7 @@ int main(void)
     ft_tt_test_step("grid A-multicast plan");
     case_p150_grid();
     case_full_grid();
+    case_append();
     case_args_and_reset();
     case_refusals();
     return ft_tt_test_finish();

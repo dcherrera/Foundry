@@ -8,6 +8,7 @@
 #
 # NO CARD. RED arms, each must FAIL (built in their own directory):
 #   make -f Makefile.gridamc RED=skip_payload run   the leader never sends A (receivers stale)
+#   make -f Makefile.gridamc RED=regroup plan       an append regroups the running cores too
 #   make -f Makefile.gridamc mutants                every kernel-header mutant below must FAIL
 
 CC      ?= cc
@@ -43,9 +44,12 @@ MUTANTS := announce_early no_flush no_ready_wait no_ring_check no_tag areuse_ref
 
 # The plan reaches ft_tt_device.c only for the logger and error codes; the reset writes go to a
 # recorder, so nothing opens a device.
-PLAN_BUILD   := ../build/test-gridamc-plan
+PLAN_BUILD   := ../build/test-gridamc-plan$(if $(RED),-red-$(RED),)
 PLAN_CFLAGS  := -std=c99 -O1 -g -Wall -Wextra -Werror -pedantic -Wshadow -Wconversion \
                 -Wstrict-prototypes -Wformat=2 -fstack-protector-strong -I$(SRC_DIR)
+ifeq ($(RED),regroup)
+PLAN_CFLAGS  += -DFT_TT_GRID_AMC_PLAN_RED_REGROUP
+endif
 PLAN_SOURCES := $(SRC_DIR)/ft_tt_op_matmul_grid_amc.c \
                 $(SRC_DIR)/ft_tt_op_matmul_resident_multicast.c \
                 $(SRC_DIR)/ft_tt_group_broadcast_partition.c $(SRC_DIR)/ft_tt_multicast.c \

@@ -77,6 +77,29 @@ int ft_tt_grid_amc_plan_build(const ft_tt_noc_coord *cores, uint32_t core_count,
                               uint32_t max_group, uint32_t spin_limit, ft_tt_grid_amc_plan *out);
 
 /**
+ * Grow a plan: group cores [plan->core_count, core_count) among THEMSELVES (row runs, as
+ * ft_tt_grid_amc_plan_build()) and append those groups. The plan's cores keep their groups and
+ * places, so cores already running with their args are untouched (a grid extend).
+ *
+ * @param cores       TRANSLATED coordinates of every grid core, grid index order
+ * @param core_count  plan->core_count + 1 .. FT_TT_GRID_AMC_MAX_CORES
+ * @return FT_TT_OK; FT_TT_EINVAL out of range; the partition's error. `plan` is changed only
+ *         on success.
+ *
+ * Thread-safe: no    Reentrant: no    Signal-safe: no (logs on failure)
+ */
+int ft_tt_grid_amc_plan_append(const ft_tt_noc_coord *cores, uint32_t core_count,
+                               uint32_t max_group, uint32_t spin_limit, ft_tt_grid_amc_plan *plan);
+
+/**
+ * Shrink a plan to its first `core_count` cores (a grid retract): the cores past it and their
+ * groups go. FT_TT_EINVAL, plan unchanged, if a kept group holds a dropped core.
+ *
+ * Thread-safe: yes    Reentrant: yes    Signal-safe: yes
+ */
+int ft_tt_grid_amc_plan_truncate(ft_tt_grid_amc_plan *plan, uint32_t core_count);
+
+/**
  * Fill grid core `core`'s reader tail, args kArgCoopRole..kArgAmcReceiverIndex, beside the
  * queue's ten words already in `out_args`. A SOLO core gets zeroes (role SOLO).
  *
