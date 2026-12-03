@@ -31,10 +31,10 @@
 #include "ft_tt_op_matmul_resident_multicast.h"
 #include "kernels/resident_matmul_amc_protocol.h"
 
-/** Grid cores one plan describes (Pantheon's grid holds at most 64). */
-#define FT_TT_GRID_AMC_MAX_CORES 64u
-/** Groups one plan holds: 64 cores in groups of at least two. */
-#define FT_TT_GRID_AMC_MAX_GROUPS 32u
+/** Grid cores one plan describes (Pantheon's grid holds at most 128, U.3 full grid). */
+#define FT_TT_GRID_AMC_MAX_CORES 128u
+/** Groups one plan holds: 128 cores in groups of at least two. */
+#define FT_TT_GRID_AMC_MAX_GROUPS 64u
 /** A core in no group (a run's leftover single core, or past the plan). */
 #define FT_TT_GRID_AMC_SOLO 0xFFFFFFFFu
 

@@ -42,7 +42,7 @@ uint32_t ft_tt_grid_amc_ready_address(void)
     return FT_TT_OP_COOP_CONTROL_BASE + FT_TT_GRID_AMC_READY_OFFSET;
 }
 
-/** Grid indices sorted by (y, x): insertion sort, at most 64 entries. */
+/** Grid indices sorted by (y, x): insertion sort, at most 128 entries. */
 static void sort_by_row(const ft_tt_noc_coord *cores, uint32_t count, uint32_t *order)
 {
     for (uint32_t i = 0; i < count; i++) {
@@ -108,7 +108,7 @@ static int add_run(const ft_tt_noc_coord *cores, const uint32_t *order, uint32_t
 int ft_tt_grid_amc_plan_build(const ft_tt_noc_coord *cores, uint32_t core_count,
                               uint32_t max_group, uint32_t spin_limit, ft_tt_grid_amc_plan *out)
 {
-    static ft_tt_grid_amc_plan plan; /* ~40 KiB: not on a caller's stack */
+    static ft_tt_grid_amc_plan plan; /* ~80 KiB: not on a caller's stack */
     uint32_t order[FT_TT_GRID_AMC_MAX_CORES];
     uint32_t run_first = 0u;
 

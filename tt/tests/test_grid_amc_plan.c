@@ -3,7 +3,7 @@
 /**
  * test_grid_amc_plan.c — the prefill grid A-multicast's host half (ft_tt_op_matmul_grid_amc.h),
  * OFF HARDWARE, on the p150's real grid geometry (Tensix x 1..7 and 10..16, y 2..11; the grid
- * is live indices 0..47).
+ * is live indices 0..47, and up to 128 cores for the U.3 full grid).
  *
  * What a wrong plan costs on silicon, and so what is checked:
  *  - a group that crosses x = 8..9, or a rectangle holding a core outside its group, writes a
@@ -128,6 +128,48 @@ static void case_p150_grid(void)
                          plan.group_count);
 }
 
+/* U.3 full grid: the 48 grid cores plus the lent GDN cores and decode members 1-15 (79), and a
+ * 128-core grid; past 64 cores the plan must still be row runs with nothing outside a group. */
+static void case_full_grid(void)
+{
+    static const uint32_t lent[31] = { 90,  133, 134, 135, 136, 137, 138, 139, 50,  51, 52,
+                                       53,  54,  55,  56,  57,  96,  97,  98,  99,  100, 101,
+                                       102, 103, 104, 105, 106, 107, 108, 109, 110 };
+    static ft_tt_grid_amc_plan plan;
+    ft_tt_noc_coord cores[129];
+    uint32_t grouped = 0u;
+
+    for (uint32_t i = 0; i < 48u; i++)
+        cores[i] = p150_core(i);
+    for (uint32_t i = 0; i < 31u; i++)
+        cores[48u + i] = p150_core(lent[i]);
+    ft_tt_test_check("79-core grid, groups of 4: planned",
+                     ft_tt_grid_amc_plan_build(cores, 79u, 4u, 1000u, &plan) == FT_TT_OK, NULL);
+    check_groups("79-core grid, groups of 4: row runs, <= 4 a packet, nothing outside", &plan,
+                 cores, 79u);
+    for (uint32_t i = 0; i < 79u; i++)
+        grouped += plan.group_of[i] != FT_TT_GRID_AMC_SOLO;
+    /* Live 90 (x 7) joins no run (89 and 91 are not grid cores): the only SOLO core. */
+    ft_tt_test_check_fmt("79-core grid, groups of 4: 78 grouped, live 90 SOLO",
+                         grouped == 78u && plan.group_of[48] == FT_TT_GRID_AMC_SOLO, "%u grouped",
+                         grouped);
+    for (uint32_t i = 0; i < 129u; i++)
+        cores[i] = p150_core(i);
+    /* Each 7-run -> 2 + 2 + 2 + SOLO: nine rows of 6 groups and the last 2-run, 55 (> the old 32). */
+    ft_tt_test_check_fmt("128-core grid, groups of 2: planned, 55 groups",
+                         ft_tt_grid_amc_plan_build(cores, 128u, 2u, 1000u, &plan) == FT_TT_OK &&
+                             plan.group_count == 55u,
+                         "%u groups", plan.group_count);
+    check_groups("128-core grid, groups of 2: row runs, nothing outside", &plan, cores, 128u);
+    ft_tt_test_check("128-core grid, groups of 4: planned",
+                     ft_tt_grid_amc_plan_build(cores, 128u, 4u, 1000u, &plan) == FT_TT_OK, NULL);
+    check_groups("128-core grid, groups of 4: row runs, <= 4 a packet, nothing outside", &plan,
+                 cores, 128u);
+    ft_tt_test_check("129 cores refused",
+                     ft_tt_grid_amc_plan_build(cores, 129u, 4u, 1000u, &plan) == FT_TT_EINVAL,
+                     NULL);
+}
+
 static void case_args_and_reset(void)
 {
     static ft_tt_grid_amc_plan plan;
@@ -200,6 +242,7 @@ int main(void)
 {
     ft_tt_test_step("grid A-multicast plan");
     case_p150_grid();
+    case_full_grid();
     case_args_and_reset();
     case_refusals();
     return ft_tt_test_finish();
