@@ -609,6 +609,14 @@ test-topk-logits: cuda/tests/test_topk_logits
 cuda/tests/test_topk_logits: cuda/tests/test_topk_logits.c cuda/fc_cuda.c cuda/fc_cuda.h cuda/fc_cuda_ptx.h
 	$(CC) $(CFLAGS) -o $@ cuda/tests/test_topk_logits.c cuda/fc_cuda.c -lm -ldl
 
+# Qwen4 PLE / engram kernels vs a CPU reference: sharded gather + combine bit-exact,
+# the layer to a tolerance over chunked decode/prefill (ONE K80 die).
+test-ple-engram: cuda/tests/test_ple_engram
+	./cuda/tests/test_ple_engram
+
+cuda/tests/test_ple_engram: cuda/tests/test_ple_engram.c cuda/fc_cuda.c cuda/fc_cuda.h cuda/fc_cuda_ptx.h
+	$(CC) $(CFLAGS) -o $@ cuda/tests/test_ple_engram.c cuda/fc_cuda.c -lm -ldl
+
 # Rank-select MoE router bit-exact to the block router, and under a time budget (ONE K80 die).
 test-moe-router-rank: cuda/tests/test_moe_router_rank
 	./cuda/tests/test_moe_router_rank
