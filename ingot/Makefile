@@ -30,7 +30,8 @@ TESTS := $(B)/test_ingot_rans $(B)/test_ingot_codec $(B)/test_ingot_container $(
          $(B)/test_ingot_rows \
          $(B)/test_ingot_quant $(B)/test_ingot_stream $(B)/test_ingot_kquant \
          $(B)/test_ingot_predict $(B)/test_ingot_predict_O0 $(B)/test_ingot_match \
-         $(B)/test_ingot_match_O0 $(B)/test_ingot_roles $(B)/test_ingot_header
+         $(B)/test_ingot_match_O0 $(B)/test_ingot_roles $(B)/test_ingot_header \
+         $(B)/test_ingot_match_search
 
 # IngotTS: our own Zstandard decoder (ingotts/, RFC 8878).  `make its-test` needs the zstd CLI
 # (it writes the round-trip frames); `make its-asan` runs the must-fail suite under ASan+UBSan;
@@ -217,6 +218,7 @@ test: $(TESTS) $(B)/ingot $(B)/test_its_zstd $(B)/test_its_container $(B)/test_i
 	./$(B)/test_ingot_match_O0 contexts
 	./$(B)/test_ingot_roles
 	./$(B)/test_ingot_header
+	./$(B)/test_ingot_match_search
 	./tests/test_ingot_cli.sh
 
 clean:
