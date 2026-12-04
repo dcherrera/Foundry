@@ -72,6 +72,9 @@ macOS, OpenBLAS on Linux). The default flags include `-march=native`, so build o
 that will run the code, or add `PORTABLE=1` for a copyable build (`-march=x86-64-v2` on x86-64).
 
 ```
+# Clone with the IngotTS submodule (ingot/ingotts); in an existing clone: git submodule update --init
+git clone --recursive https://github.com/dcherrera/Foundry.git
+
 # Build all modules
 make all
 

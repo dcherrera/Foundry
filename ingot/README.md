@@ -26,8 +26,11 @@ original tiles as it uploads them. It lives with the FTTW code it extends:
 `tt/convert/tools/ft_tt_ingottt` (`encode`, `expand`, `verify --source`), tests
 `make -C tt/convert/tests ingottt`.
 
-`ingotts/` holds the IngotTS decoder for training-data shards: our own Zstandard decoder, written
-from RFC 8878 ([`ingotts/README.md`](ingotts/README.md)).
+`ingotts/` is IngotTS, the shard format for training data: a block-indexed container with our own
+Zstandard encoder and decoder, written from RFC 8878. It is a git submodule
+([github.com/dcherrera/ingotts](https://github.com/dcherrera/ingotts)); `git submodule update --init`
+fetches it. Its README lists its tests; `make -C ingot its-test`, `its2-test` and the other its
+targets run them.
 
 ## Build and test
 

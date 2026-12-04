@@ -1,0 +1,3 @@
+[submodule "ingot/ingotts"]
+	path = ingot/ingotts
+	url = https://github.com/dcherrera/ingotts.git
