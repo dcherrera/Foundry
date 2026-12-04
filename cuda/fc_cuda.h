@@ -1690,6 +1690,66 @@ void fc_sync_ctx(fc_cuda_ctx *ctx);
 /* Wait for all pending GPU operations on the process-default context. */
 void fc_sync(void);
 
+/* ================================================================
+ * Qwen4 PLE / engram (ple_engram.cu)
+ *
+ * The engram table (Q8_0 rows of head_dim) is split into contiguous row
+ * ranges, one per die. Per token the host computes n_heads row ids; every
+ * shard die gathers the heads it owns into a partial, the partials reach the
+ * die running the PLE layer, and fc_ple_combine_ctx picks each head from its
+ * one owner. fc_ple_apply_ctx then runs the layer on the hc residual streams.
+ * All launchers return 0 when queued on ctx's stream, -1 when refused (bad
+ * arguments or kernels missing from the PTX); nothing is launched on -1.
+ *
+ * Thread-safe: no (ctx's stream)   Reentrant: no   Signal-safe: no
+ * ================================================================ */
+#define FC_PLE_MAX_SHARDS  8
+#define FC_PLE_RING_TOKENS 9    /* (conv kernel 4 - 1) * dilation 3 */
+
+/* One shard's gather. table = the shard's raw GGUF Q8_0 rows (row r of the
+ * shard is table row row_begin + r); rows = u64 [n][n_heads] row ids;
+ * partial = f32 [n][n_heads * head_dim], heads not owned written as 0;
+ * mask = u64 [n], bit h set when the shard owns head h. n_heads <= 32,
+ * head_dim % 32 == 0. */
+int fc_ple_gather_q80_ctx(fc_cuda_ctx *ctx, fc_buffer *table, fc_buffer *rows,
+                          fc_buffer *partial, fc_buffer *mask, int n, int n_heads,
+                          int head_dim, unsigned long long row_begin,
+                          unsigned long long row_end);
+
+/* out [n][n_heads * head_dim] = each head taken from the one shard whose mask
+ * owns it (partials/masks: n_shards same-die buffers). A head with zero or two
+ * owners is written as 0 and sets *err_flag (int, device) to 1; the flag is
+ * never cleared here, so zero it before the call and read it after a sync. */
+int fc_ple_combine_ctx(fc_cuda_ctx *ctx, fc_buffer *const *partials,
+                       fc_buffer *const *masks, int n_shards, fc_buffer *out,
+                       fc_buffer *err_flag, int n, int n_heads, int head_dim);
+
+/* The PLE layer's device weights. */
+typedef struct {
+    fc_buffer *kv;          /* [ple_key ; ple_value] stacked, Q8_0 in the
+                             * fc_repack_weight layout: (hc + 1) * n_embd rows
+                             * of n_embd */
+    fc_buffer *norm_key;    /* f32 [hc * n_embd] */
+    fc_buffer *norm_query;  /* f32 [hc * n_embd] */
+    fc_buffer *norm_conv;   /* f32 [hc * n_embd] */
+    fc_buffer *conv;        /* f32 [hc * n_embd][4]: GGUF ple_conv1d (BF16)
+                             * widened, row c = the taps of channel c */
+    int hc, n_embd;
+    float eps;
+} fc_ple_weights;
+
+/* Scratch bytes fc_ple_apply_ctx needs for n tokens. */
+size_t fc_ple_scratch_bytes(int hc, int n_embd, int n);
+
+/* The PLE layer on n tokens: e = f32 [n][n_embd] engram vectors, x = f32
+ * [n][hc * n_embd] residual (updated in place), ring = f32
+ * [FC_PLE_RING_TOKENS][hc * n_embd] conv state (zeroed at sequence start,
+ * slot = token index % 9), ring_pos = tokens already through the layer % 9;
+ * the caller advances it by n. n == 1 is 2 launches (matvec + fused mix),
+ * n > 1 is 3. */
+int fc_ple_apply_ctx(fc_cuda_ctx *ctx, const fc_ple_weights *w, fc_buffer *e, fc_buffer *x,
+                     fc_buffer *ring, int ring_pos, fc_buffer *scratch, int n);
+
 #ifdef __cplusplus
 }
 #endif

@@ -1,0 +1,254 @@
+/* SPDX-License-Identifier: AGPL-3.0-or-later */
+/* Copyright (C) 2026 David (Corey) Herrera */
+/**
+ * @file   ple_engram.cu
+ * @brief  Qwen4 PLE ("engram") kernels: sharded Q8_0 row gather, owner-select combine,
+ *         the PLE gate/norm and the dilated causal conv with its ring state.
+ *
+ * Target: sm_37 (K80). PTX symbols (FC_PTX_PLE_ENGRAM in ../cuda/fc_cuda_ptx.h):
+ *   fc_ple_gather_q80  one engram shard: dequantize the rows it owns of each token's
+ *                      n_heads row ids into a partial [n][n_heads * head_dim] + owner mask
+ *   fc_ple_combine     owner select across shards (exactly one owner per head, else *err)
+ *   fc_ple_mix         per (stream, token): K/X group RMS, gate sigmoid(signed-sqrt(K.Q)),
+ *                      Gv = gate * V, N = groupRMS(Gv) * gamma; with fuse = 1 (n == 1)
+ *                      also the conv, the residual update and the ring write
+ *   fc_ple_conv        per channel over n tokens: C = silu(dilated conv), X += Gv + C,
+ *                      ring update (n > 1, after fc_ple_mix with fuse = 0)
+ *
+ * Math (one token, hc streams of n_embd, hcd = hc * n_embd):
+ *   K = groupRMS(Wk E) * gk, V = Wv E, Qs = groupRMS(X) * gq
+ *   a_s = (K_s . Qs_s) / sqrt(n_embd), a_s = sign(a_s) sqrt(max(|a_s|, 1e-6))
+ *   Gv_s = sigmoid(a_s) V, N = groupRMS(Gv) * gc
+ *   C[c] = silu(w[c,3] N_t[c] + w[c,0] N_{t-9}[c] + w[c,1] N_{t-6}[c] + w[c,2] N_{t-3}[c])
+ *   X += Gv + C
+ * Wk E and Wv E are not here: the caller stacks [ple_key ; ple_value] into one Q8_0
+ * weight and runs the fc_matvec_q80 family once, so kv[t] = [K (hcd) | V (n_embd)].
+ *
+ * Ring: ring[9][hcd] holds N by absolute token index, slot = token % 9, zeros at start.
+ * ring_pos = tokens already pushed % 9 = the slot the next token writes; back b tokens
+ * is slot (ring_pos + 9 - b) % 9. Entries never move, so a decode step reads 3 slots
+ * and writes 1.
+ *
+ * FC_PLE_POISON (test-only red proofs, never set in a shipped build): 1 gather reads
+ * the next lane's quant, 2 combine always takes shard 0, 3 gate drops the sign,
+ * 4 conv reads N_{t-8} for N_{t-9}.
+ *
+ * @status None
+ * @issues None
+ * @todo   None
+ */
+
+#include <cuda_fp16.h>
+
+#ifndef FC_PLE_POISON
+#define FC_PLE_POISON 0
+#endif
+
+#define FC_PLE_MAX_SHARDS 8
+#define FC_PLE_HIST       9     /* (conv kernel 4 - 1) * dilation 3 */
+#define FC_PLE_Q80_BLOCK  34    /* GGUF Q8_0: f16 d, 32 x s8 */
+
+extern "C" {
+
+/* Up to FC_PLE_MAX_SHARDS partials and their owner masks, passed by value. */
+struct fc_ple_parts {
+    const float *part[FC_PLE_MAX_SHARDS];
+    const unsigned long long *mask[FC_PLE_MAX_SHARDS];
+};
+
+__device__ __forceinline__ float fc_ple_silu(float x) {
+    return x / (1.0f + expf(-x));
+}
+
+/* Block-wide sum of v (blockDim.x a multiple of 32, <= 1024); every thread gets it. */
+__device__ __forceinline__ float fc_ple_block_sum(float v, float *sh) {
+    for (int o = 16; o > 0; o >>= 1)
+        v += __shfl_down_sync(0xffffffffu, v, o);
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    __syncthreads();   /* sh may still be read by the previous call */
+    if (lane == 0)
+        sh[warp] = v;
+    __syncthreads();
+    v = (int)threadIdx.x < (int)(blockDim.x >> 5) ? sh[threadIdx.x] : 0.0f;
+    if (warp == 0)
+        for (int o = 16; o > 0; o >>= 1)
+            v += __shfl_down_sync(0xffffffffu, v, o);
+    if (threadIdx.x == 0)
+        sh[32] = v;
+    __syncthreads();
+    return sh[32];
+}
+
+/*
+ * One engram shard's gather. The shard holds table rows [row_begin, row_end) as raw
+ * GGUF Q8_0 rows of head_dim (a multiple of 32), shard row r = table row r - row_begin.
+ * Grid (n), block 32 * n_heads: warp h takes head h of token blockIdx.x, lane l value l
+ * of each 32-block. Heads the shard does not own are written as zeros, so a partial
+ * never carries stale data; mask[t] bit h = owned.
+ */
+__global__ void fc_ple_gather_q80(const unsigned char *table, const unsigned long long *rows,
+                                  float *out, unsigned long long *mask, int n_heads,
+                                  int head_dim, unsigned long long row_begin,
+                                  unsigned long long row_end) {
+    const int t = blockIdx.x, h = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const unsigned long long row = rows[(size_t)t * n_heads + h];
+    const bool own = row >= row_begin && row < row_end;
+    float *dst = out + ((size_t)t * n_heads + h) * head_dim;
+    const int nblk = head_dim >> 5;
+    if (own) {
+        const unsigned long long r = row - row_begin;
+        const int q = FC_PLE_POISON == 1 ? (lane + 1) & 31 : lane;
+        const unsigned char *src = table + r * (unsigned long long)(nblk * FC_PLE_Q80_BLOCK);
+        for (int b = 0; b < nblk; b++) {
+            const unsigned char *blk = src + b * FC_PLE_Q80_BLOCK;
+            const float d = __half2float(__ushort_as_half(*(const unsigned short *)blk));
+            dst[b * 32 + lane] = d * (float)(signed char)blk[2 + q];
+        }
+    } else {
+        for (int b = 0; b < nblk; b++)
+            dst[b * 32 + lane] = 0.0f;
+    }
+    if (threadIdx.x == 0) {
+        unsigned long long m = 0;
+        for (int k = 0; k < n_heads; k++) {
+            const unsigned long long rk = rows[(size_t)t * n_heads + k];
+            if (rk >= row_begin && rk < row_end)
+                m |= 1ull << k;
+        }
+        mask[t] = m;
+    }
+}
+
+/*
+ * E[t] = for each head, the slice of the one shard whose mask owns it. Not a sum: a
+ * head with zero or two owners is a sharding bug, flagged in *err (left set) and
+ * written as zeros. Grid (n), block 256.
+ */
+__global__ void fc_ple_combine(struct fc_ple_parts parts, int n_shards, float *out, int *err,
+                               int n_heads, int head_dim) {
+    const int t = blockIdx.x, e = n_heads * head_dim;
+    for (int i = threadIdx.x; i < e; i += blockDim.x) {
+        const int h = i / head_dim;
+        const float *src = FC_PLE_POISON == 2 ? parts.part[0] : 0;
+        int n_own = FC_PLE_POISON == 2 ? 1 : 0;
+        /* constant shard indices only: a runtime index into the by-value struct copies
+         * it to local memory (a 128-byte stack frame on sm_37) */
+        #pragma unroll
+        for (int s = 0; s < FC_PLE_MAX_SHARDS; s++)
+            if (FC_PLE_POISON != 2 && s < n_shards && (parts.mask[s][t] >> h & 1ull)) {
+                src = parts.part[s];
+                n_own++;
+            }
+        if (n_own != 1) {
+            out[(size_t)t * e + i] = 0.0f;
+            if (i % head_dim == 0)
+                atomicExch(err, 1);
+            continue;
+        }
+        out[(size_t)t * e + i] = src[(size_t)t * e + i];
+    }
+}
+
+/* Gate of stream s from K_s and X_s: sigmoid(signed-sqrt(groupRMS dot / sqrt(e))). */
+__device__ float fc_ple_gate_one(const float *K, const float *X, const float *gk,
+                                 const float *gq, int e, float eps, float *sh) {
+    float ssk = 0.0f, ssx = 0.0f;
+    for (int i = threadIdx.x; i < e; i += blockDim.x) {
+        ssk += K[i] * K[i];
+        ssx += X[i] * X[i];
+    }
+    const float ik = 1.0f / sqrtf(fc_ple_block_sum(ssk, sh) / (float)e + eps);
+    const float ix = 1.0f / sqrtf(fc_ple_block_sum(ssx, sh) / (float)e + eps);
+    float dot = 0.0f;
+    for (int i = threadIdx.x; i < e; i += blockDim.x)
+        dot += (K[i] * ik * gk[i]) * (X[i] * ix * gq[i]);
+    const float a = fc_ple_block_sum(dot, sh) / sqrtf((float)e);
+    const float mag = sqrtf(fmaxf(fabsf(a), 1e-6f));
+    const float sgn = FC_PLE_POISON == 3 ? 1.0f : (float)((a > 0.0f) - (a < 0.0f));
+    return 1.0f / (1.0f + expf(-sgn * mag));
+}
+
+/*
+ * Grid (hc, n), block 256 (a multiple of 32). Block (s, t): gate[t][s] and N[t][s] from
+ * kv[t] = [K | V] (stride kv_stride floats) and X[t]. With fuse (n == 1 only) the block
+ * also finishes its stream: C from the ring, X += Gv + C, ring[ring_pos] = N.
+ * conv_w is f32 [hcd][4] (the GGUF BF16 taps widened once at upload; row c = taps of c).
+ */
+__global__ void fc_ple_mix(const float *kv, int kv_stride, float *X, const float *gk,
+                           const float *gq, const float *gc, const float *conv_w, float *ring,
+                           int ring_pos, float *gate, float *N, int hc, int e, float eps,
+                           int fuse) {
+    __shared__ float sh[33];
+    const int s = blockIdx.x, t = blockIdx.y, hcd = hc * e;
+    const float *K = kv + (size_t)t * kv_stride + (size_t)s * e;
+    const float *V = kv + (size_t)t * kv_stride + hcd;
+    float *Xs = X + (size_t)t * hcd + (size_t)s * e;
+    const size_t g0 = (size_t)s * e;
+    const float sg = fc_ple_gate_one(K, Xs, gk + g0, gq + g0, e, eps, sh);
+    float ssg = 0.0f;
+    for (int i = threadIdx.x; i < e; i += blockDim.x) {
+        const float gv = sg * V[i];
+        ssg += gv * gv;
+    }
+    const float ig = 1.0f / sqrtf(fc_ple_block_sum(ssg, sh) / (float)e + eps);
+    if (threadIdx.x == 0)
+        gate[(size_t)t * hc + s] = sg;
+    const int b9 = ring_pos, b6 = (ring_pos + 3) % FC_PLE_HIST, b3 = (ring_pos + 6) % FC_PLE_HIST;
+    const int b9p = FC_PLE_POISON == 4 ? (ring_pos + 1) % FC_PLE_HIST : b9;
+    for (int i = threadIdx.x; i < e; i += blockDim.x) {
+        const size_t c = g0 + i;
+        const float gv = sg * V[i];
+        const float nv = gv * ig * gc[c];
+        if (!fuse) {
+            N[(size_t)t * hcd + c] = nv;
+            continue;
+        }
+        const float *w = conv_w + c * 4;
+        float acc = w[3] * nv;
+        acc += w[0] * ring[(size_t)b9p * hcd + c];
+        acc += w[1] * ring[(size_t)b6 * hcd + c];
+        acc += w[2] * ring[(size_t)b3 * hcd + c];
+        Xs[i] += gv + fc_ple_silu(acc);
+        ring[(size_t)b9 * hcd + c] = nv;
+    }
+}
+
+/*
+ * Grid ceil(hcd / 256), block 256: thread c walks the n tokens in order through a
+ * 9-deep shift register seeded from the ring (constant indices, so it stays in
+ * registers), then writes the last min(n, 9) N values back to their absolute slots.
+ */
+__global__ void fc_ple_conv(const float *kv, int kv_stride, float *X, const float *conv_w,
+                            float *ring, int ring_pos, const float *gate, const float *N,
+                            int n, int hc, int e) {
+    const int hcd = hc * e;
+    const int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= hcd)
+        return;
+    const int s = c / e, i = c % e;
+    const float w0 = conv_w[(size_t)c * 4], w1 = conv_w[(size_t)c * 4 + 1];
+    const float w2 = conv_w[(size_t)c * 4 + 2], w3 = conv_w[(size_t)c * 4 + 3];
+    float h[FC_PLE_HIST];
+    #pragma unroll
+    for (int k = 0; k < FC_PLE_HIST; k++)
+        h[k] = ring[(size_t)((ring_pos + k) % FC_PLE_HIST) * hcd + c];
+    for (int t = 0; t < n; t++) {
+        const float nv = N[(size_t)t * hcd + c];
+        float acc = w3 * nv;
+        acc += w0 * (FC_PLE_POISON == 4 ? h[1] : h[0]);
+        acc += w1 * h[3];
+        acc += w2 * h[6];
+        const float gv = gate[(size_t)t * hc + s] * kv[(size_t)t * kv_stride + hcd + i];
+        X[(size_t)t * hcd + c] += gv + fc_ple_silu(acc);
+        #pragma unroll
+        for (int k = 0; k < FC_PLE_HIST - 1; k++)
+            h[k] = h[k + 1];
+        h[FC_PLE_HIST - 1] = nv;
+    }
+    #pragma unroll
+    for (int j = 0; j < FC_PLE_HIST; j++)
+        if (j < n)
+            ring[(size_t)((ring_pos + n - 1 - j) % FC_PLE_HIST) * hcd + c] = h[FC_PLE_HIST - 1 - j];
+}
+
+} /* extern "C" */
