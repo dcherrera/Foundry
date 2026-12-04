@@ -6,6 +6,11 @@
  *         FSE and Huffman encode tables, and the entropy stage that turns one format block's parse
  *         into an RFC 8878 block (Raw, RLE or Compressed, by exact size).
  *
+ * @status Active
+ * @issues None
+ * @todo   None
+ */
+/*
  * The entropy stage mirrors the decoder's state across the format blocks of one frame: repeat
  * offsets, the previous Huffman table (Treeless literals) and the previous FSE tables (Repeat
  * mode), all kept as the decoder's own table types (itz_entropy).  Encode tables are derived from
@@ -14,10 +19,6 @@
  *
  * No floating point; every tie has a rule (stated where it is broken).  Nothing here allocates
  * except itse_ctx_new.
- *
- * @status Active
- * @issues None
- * @todo   None
  */
 #ifndef FOUNDRY_INGOTTS_ENC_INTERNAL_H
 #define FOUNDRY_INGOTTS_ENC_INTERNAL_H
