@@ -1,0 +1,308 @@
+/* SPDX-License-Identifier: AGPL-3.0-or-later */
+/* Copyright (C) 2026 David (Corey) Herrera */
+/**
+ * @file   its_enc_tool.c
+ * @brief  Test driver for the IngotTS encoder.
+ *
+ *   its_enc_tool replay IN.zst OUT [DICT KIND]   re-encode a CLI frame's own parse: every block's
+ *                                                literals and sequences are read with our decoder's
+ *                                                internals, then written by our entropy stage into
+ *                                                a v2 frame (same block boundaries).  Prints one
+ *                                                line: blocks and block bytes, the CLI's and ours.
+ *   its_enc_tool synth KIND SIZE SEED OUT [DICT KIND]   generated data with its parse (KIND 0-5,
+ *                                                -1 mixed per block) to OUT.orig, its frame to OUT
+ *
+ * KIND of a dictionary: 1 formatted, 2 raw content.
+ *
+ * @status Active
+ * @issues None
+ * @todo   None
+ */
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#define ITS_TEST_NO_CHECK
+#include "ingot/ingotts/its_enc_internal.h"
+#include "its_enc_test_util.h"
+#include "its_test_util.h"
+/* Included for its static helpers (seq_count, seq_table, resolve_offset); not linked separately. */
+#include "ingot/ingotts/its_zstd_seq.c"
+
+typedef struct {
+    its_seq          *seq;
+    size_t            nseq, seq_cap;
+    itse_parse_block *blk;
+    size_t            nblk, blk_cap;
+    uint64_t          cli_bytes, cli_cmp;     /* all block bytes; compressed blocks only */
+    uint32_t          cli_type[4];
+} parse_t;
+
+static int grow(void **p, size_t *cap, size_t need, size_t elem)
+{
+    if (need <= *cap)
+        return 0;
+    size_t n = *cap ? *cap : 64;
+
+    while (n < need)
+        n *= 2;
+    void *q = realloc(*p, n * elem);
+
+    if (!q)
+        return -1;
+    *p = q;
+    *cap = n;
+    return 0;
+}
+
+/* The sequences of one compressed block, as the decoder reads them (not executed). */
+static int parse_sequences(its_zstd_ctx *ctx, const uint8_t *src, size_t len, parse_t *P,
+                           uint64_t *match_bytes)
+{
+    uint32_t nseq = 0;
+    int n = seq_count(src, len, &nseq), r;
+    size_t p;
+    itz_bitr b;
+
+    *match_bytes = 0;
+    if (n < 0)
+        return n;
+    p = (size_t)n;
+    if (nseq == 0)
+        return 0;
+    unsigned modes = src[p++];
+
+    if ((r = seq_table(ctx, &ctx->ent.ll, &ctx->pre_ll, modes >> 6, src + p, len - p,
+                       ITZ_LL_LOG_MAX, ITZ_LL_CODES)) < 0)
+        return r;
+    p += (size_t)r;
+    if ((r = seq_table(ctx, &ctx->ent.of, &ctx->pre_of, (modes >> 4) & 3u, src + p, len - p,
+                       ITZ_OF_LOG_MAX, ITZ_OF_CODES)) < 0)
+        return r;
+    p += (size_t)r;
+    if ((r = seq_table(ctx, &ctx->ent.ml, &ctx->pre_ml, (modes >> 2) & 3u, src + p, len - p,
+                       ITZ_ML_LOG_MAX, ITZ_ML_CODES)) < 0)
+        return r;
+    p += (size_t)r;
+    if (itz_bitr_init(&b, src + p, len - p) ||
+        grow((void **)&P->seq, &P->seq_cap, P->nseq + nseq, sizeof(*P->seq)))
+        return ITS_ZSTD_ESEQUENCES;
+    const itz_fse_table *llt = &ctx->ent.ll, *oft = &ctx->ent.of, *mlt = &ctx->ent.ml;
+    uint32_t lls = (uint32_t)itz_bitr_read(&b, llt->log), ofs = (uint32_t)itz_bitr_read(&b, oft->log);
+    uint32_t mls = (uint32_t)itz_bitr_read(&b, mlt->log);
+
+    for (uint32_t i = 0; i < nseq; i++) {
+        unsigned ofc = oft->e[ofs].symbol, mlc = mlt->e[mls].symbol, llc = llt->e[lls].symbol;
+        uint32_t off;
+
+        itz_bitr_reload(&b);
+        uint32_t ofv = (1u << ofc) + (uint32_t)itz_bitr_read(&b, ofc);
+        if (ofc > 24)
+            itz_bitr_reload(&b);
+        uint32_t ml = itz_ml_base[mlc] + (uint32_t)itz_bitr_read(&b, itz_ml_bits[mlc]);
+        uint32_t ll = itz_ll_base[llc] + (uint32_t)itz_bitr_read(&b, itz_ll_bits[llc]);
+
+        if (resolve_offset(ctx->ent.rep, ofv, ll, &off))
+            return ITS_ZSTD_ESEQUENCES;
+        P->seq[P->nseq + i] = (its_seq){ll, ml, off};
+        *match_bytes += ml;
+        if (i + 1 < nseq) {
+            itz_bitr_reload(&b);
+            lls = llt->e[lls].base + (uint32_t)itz_bitr_read(&b, llt->e[lls].bits);
+            mls = mlt->e[mls].base + (uint32_t)itz_bitr_read(&b, mlt->e[mls].bits);
+            ofs = oft->e[ofs].base + (uint32_t)itz_bitr_read(&b, oft->e[ofs].bits);
+        }
+    }
+    if (b.left != 0)
+        return ITS_ZSTD_ESEQUENCES;
+    P->nseq += nseq;
+    return (int)nseq;
+}
+
+/* Every block of the one frame in src: its decoded length and parse (offsets into P->seq). */
+static int parse_frame(const uint8_t *src, size_t len, const its_zstd_dict *zd, parse_t *P)
+{
+    its_zstd_frame_info info;
+    its_zstd_ctx *ctx = its_zstd_ctx_new();
+    int r = ctx ? its_zstd_frame_header(src, len, &info) : ITS_ZSTD_ENOMEM;
+    size_t pos = info.header_bytes;
+
+    if (r)
+        goto out;
+    if (zd && zd->has_entropy) {
+        memcpy(&ctx->ent, &zd->entropy, sizeof(ctx->ent));
+    } else {
+        ctx->ent.rep[0] = 1;
+        ctx->ent.rep[1] = 4;
+        ctx->ent.rep[2] = 8;
+    }
+    for (;;) {
+        r = ITS_ZSTD_ETRUNCATED;
+        if (len - pos < 3)
+            goto out;
+        uint32_t bh = itz_rd24(src + pos), type = (bh >> 1) & 3u, size = bh >> 3;
+        size_t body = type == 1 ? 1 : size, first = P->nseq;
+        uint64_t blen = size, mb = 0;
+
+        if (type == 3 || len - pos - 3 < body ||
+            grow((void **)&P->blk, &P->blk_cap, P->nblk + 1, sizeof(*P->blk)))
+            goto out;
+        if (type == 2) {
+            int n = itz_literals(ctx, src + pos + 3, size, ITZ_BLOCK_MAX);
+
+            if (n < 0 || (r = parse_sequences(ctx, src + pos + 3 + n, size - (size_t)n, P, &mb)) < 0) {
+                r = n < 0 ? n : r;
+                goto out;
+            }
+            blen = ctx->lit_len + mb;
+            P->cli_cmp += 3 + body;
+        }
+        P->blk[P->nblk++] = (itse_parse_block){(size_t)blen, NULL, P->nseq - first};
+        P->cli_type[type]++;
+        P->cli_bytes += 3 + body;
+        pos += 3 + body;
+        if (bh & 1)
+            break;
+    }
+    r = 0;
+out:
+    its_zstd_ctx_free(ctx);
+    return r;
+}
+
+static int load_dict(const char *path, const char *kind, its_dict **d)
+{
+    size_t n = 0;
+    uint8_t *buf = its_test_read(path, &n);
+    int r = buf ? its_dict_new(buf, n, atoi(kind), 0, d) : ITS_EIO;
+
+    free(buf);
+    return r;
+}
+
+/* Bytes of blocks in our frame (header and checksum excluded); compressed blocks per type. */
+static uint64_t frame_block_bytes(const uint8_t *f, size_t flen, size_t hb, uint32_t *types)
+{
+    size_t pos = hb;
+
+    while (pos + 3 <= flen) {
+        uint32_t bh = itz_rd24(f + pos), type = (bh >> 1) & 3u, size = bh >> 3;
+
+        types[type]++;
+        pos += 3 + (type == 1 ? 1 : size);
+        if (bh & 1)
+            break;
+    }
+    return pos - hb;
+}
+
+static int cmd_replay(const char *in, const char *out, const char *dpath, const char *dkind)
+{
+    size_t zlen = 0, got = 0;
+    uint8_t *z = its_test_read(in, &zlen), *content = NULL, *frame = NULL;
+    its_dict *dict = NULL;
+    its_zstd_ctx *dctx = its_zstd_ctx_new();
+    itse_ctx *c = itse_ctx_new();
+    parse_t P = {0};
+    its_zstd_frame_info info;
+    uint32_t ours_type[4] = {0};
+    int r = 1;
+
+    if (!z || !dctx || !c || (dpath && load_dict(dpath, dkind, &dict)) ||
+        its_zstd_frame_header(z, zlen, &info) || info.content_size == ITS_ZSTD_UNKNOWN_SIZE) {
+        fprintf(stderr, "replay: cannot read %s (or its dictionary / content size)\n", in);
+        goto out;
+    }
+    content = malloc((size_t)info.content_size + 1);
+    if (!content || its_zstd_decompress(dctx, content, (size_t)info.content_size, z, zlen,
+                                        dict ? dict->zd : NULL, &got)) {
+        fprintf(stderr, "replay: %s does not decode\n", in);
+        goto out;
+    }
+    if ((r = parse_frame(z, zlen, dict ? dict->zd : NULL, &P)) != 0) {
+        fprintf(stderr, "replay: %s: parse failed (%s)\n", in, its_zstd_error_name(r));
+        r = 1;
+        goto out;
+    }
+    r = 1;
+    for (size_t b = 0, at = 0; b < P.nblk; b++) {   /* sequences now stay put: point at them */
+        P.blk[b].seq = P.seq + (P.blk[b].nseq ? at : 0);
+        at += P.blk[b].nseq;
+    }
+    size_t cap = 13 + 3 * (P.nblk ? P.nblk : 1) + got + 4;
+    int64_t flen = (frame = malloc(cap)) ? itse_frame(c, content, got, dict, P.blk, P.nblk, frame, cap)
+                                         : ITS_ENOMEM;
+
+    if (flen < 0 || its_test_write(out, frame, (size_t)flen)) {
+        fprintf(stderr, "replay: %s: encode failed (%s)\n", in, its_error_name((int)flen));
+        goto out;
+    }
+    uint8_t head[16];
+    uint64_t ours = frame_block_bytes(frame, (size_t)flen, its_enc_frame_header(head, got, dict),
+                                      ours_type);
+
+    printf("replay %s: %zu bytes, %zu blocks (cli raw %u rle %u cmp %u; ours raw %u rle %u cmp %u) "
+           "%zu seqs: cli %llu ours %llu block bytes (%.4f)\n",
+           in, got, P.nblk, P.cli_type[0], P.cli_type[1], P.cli_type[2], ours_type[0], ours_type[1],
+           ours_type[2], P.nseq, (unsigned long long)P.cli_bytes, (unsigned long long)ours,
+           P.cli_bytes ? (double)ours / (double)P.cli_bytes : 1.0);
+    r = 0;
+out:
+    free(z);
+    free(content);
+    free(frame);
+    free(P.seq);
+    free(P.blk);
+    its_dict_free(dict);
+    its_zstd_ctx_free(dctx);
+    itse_ctx_free(c);
+    return r;
+}
+
+static int cmd_synth(int kind, size_t n, uint64_t seed, const char *out, const char *dpath,
+                     const char *dkind)
+{
+    char path[1024];
+    its_dict *dict = NULL;
+    uint8_t *src = malloc(n ? n : 1), *frame = NULL;
+    its_seq *seq = malloc((n / 3 + n / ITS_FORMAT_BLOCK + 2) * sizeof(*seq));
+    itse_parse_block *blocks = malloc((n / ITS_FORMAT_BLOCK + 2) * sizeof(*blocks));
+    itse_ctx *c = itse_ctx_new();
+    int r = 1;
+
+    if (!src || !seq || !blocks || !c || (dpath && load_dict(dpath, dkind, &dict)))
+        goto out;
+    size_t nb = syn_parse(src, n, seed, kind, dict ? dict->zd->content : NULL,
+                          dict ? dict->zd->content_len : 0, seq, blocks);
+    size_t cap = 13 + 3 * (nb ? nb : 1) + n + 4;
+    int64_t flen = (frame = malloc(cap)) ? itse_frame(c, src, n, dict, blocks, nb, frame, cap)
+                                         : ITS_ENOMEM;
+
+    snprintf(path, sizeof(path), "%s.orig", out);
+    if (flen < 0 || its_test_write(out, frame, (size_t)flen) || its_test_write(path, src, n)) {
+        fprintf(stderr, "synth: failed (%s)\n", flen < 0 ? its_error_name((int)flen) : "write");
+        goto out;
+    }
+    r = 0;
+out:
+    free(src);
+    free(seq);
+    free(blocks);
+    free(frame);
+    its_dict_free(dict);
+    itse_ctx_free(c);
+    return r;
+}
+
+int main(int argc, char **argv)
+{
+    if ((argc == 4 || argc == 6) && !strcmp(argv[1], "replay"))
+        return cmd_replay(argv[2], argv[3], argc == 6 ? argv[4] : NULL, argc == 6 ? argv[5] : NULL);
+    if ((argc == 6 || argc == 8) && !strcmp(argv[1], "synth"))
+        return cmd_synth(atoi(argv[2]), (size_t)strtoull(argv[3], NULL, 10),
+                         strtoull(argv[4], NULL, 10), argv[5], argc == 8 ? argv[6] : NULL,
+                         argc == 8 ? argv[7] : NULL);
+    fprintf(stderr, "usage: its_enc_tool replay IN.zst OUT [DICT KIND] | "
+                    "synth KIND SIZE SEED OUT [DICT KIND]\n");
+    return 2;
+}

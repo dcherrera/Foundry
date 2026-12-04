@@ -12,35 +12,35 @@
 #include "ingot/ingotts/its_zstd_internal.h"
 
 /* Predefined distributions (§3.1.1.3.2.2). */
-static const int16_t LL_DEFAULT[ITZ_LL_CODES] = {
+const int16_t itz_ll_default[ITZ_LL_CODES] = {
     4, 3, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 2, 3, 2, 1, 1, 1, 1, 1,
     -1, -1, -1, -1};
-static const int16_t ML_DEFAULT[ITZ_ML_CODES] = {
+const int16_t itz_ml_default[ITZ_ML_CODES] = {
     1, 4, 3, 2, 2, 2, 2, 2, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
     1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, -1, -1, -1, -1, -1, -1, -1};
-static const int16_t OF_DEFAULT[29] = {
+const int16_t itz_of_default[ITZ_OF_DEFAULT_CODES] = {
     1, 1, 1, 1, 1, 1, 2, 2, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, -1, -1, -1, -1, -1};
 
 /* Literals length and match length codes: baseline and extra bits (§3.1.1.3.2.1). */
-static const uint32_t LL_BASE[ITZ_LL_CODES] = {
+const uint32_t itz_ll_base[ITZ_LL_CODES] = {
     0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 18, 20, 22, 24, 28, 32, 40, 48, 64,
     128, 256, 512, 1024, 2048, 4096, 8192, 16384, 32768, 65536};
-static const uint8_t LL_BITS[ITZ_LL_CODES] = {
+const uint8_t itz_ll_bits[ITZ_LL_CODES] = {
     0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 3, 3, 4, 6, 7, 8, 9, 10, 11,
     12, 13, 14, 15, 16};
-static const uint32_t ML_BASE[ITZ_ML_CODES] = {
+const uint32_t itz_ml_base[ITZ_ML_CODES] = {
     3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28,
     29, 30, 31, 32, 33, 34, 35, 37, 39, 41, 43, 47, 51, 59, 67, 83, 99, 131, 259, 515, 1027, 2051,
     4099, 8195, 16387, 32771, 65539};
-static const uint8_t ML_BITS[ITZ_ML_CODES] = {
+const uint8_t itz_ml_bits[ITZ_ML_CODES] = {
     0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
     1, 1, 1, 1, 2, 2, 3, 3, 4, 4, 5, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16};
 
 void itz_seq_predefined(its_zstd_ctx *ctx)
 {
-    itz_fse_build(&ctx->pre_ll, LL_DEFAULT, ITZ_LL_CODES, 6);
-    itz_fse_build(&ctx->pre_ml, ML_DEFAULT, ITZ_ML_CODES, 6);
-    itz_fse_build(&ctx->pre_of, OF_DEFAULT, 29, 5);
+    itz_fse_build(&ctx->pre_ll, itz_ll_default, ITZ_LL_CODES, 6);
+    itz_fse_build(&ctx->pre_ml, itz_ml_default, ITZ_ML_CODES, 6);
+    itz_fse_build(&ctx->pre_of, itz_of_default, ITZ_OF_DEFAULT_CODES, 5);
 }
 
 /* One table per its mode (§3.1.1.3.2.1): predefined, RLE, FSE-described, or repeat. */
@@ -174,8 +174,8 @@ static int seq_run(its_zstd_ctx *ctx, itz_bitr *b, uint32_t nseq, itz_out *out)
         uint32_t ofv = (1u << ofc) + (uint32_t)itz_bitr_read(b, ofc);
         if (ofc > 24)                                /* 57 bits after a reload: 24 + 16 + 16 fit */
             itz_bitr_reload(b);
-        uint32_t ml = ML_BASE[mlc] + (uint32_t)itz_bitr_read(b, ML_BITS[mlc]);
-        uint32_t ll = LL_BASE[llc] + (uint32_t)itz_bitr_read(b, LL_BITS[llc]);
+        uint32_t ml = itz_ml_base[mlc] + (uint32_t)itz_bitr_read(b, itz_ml_bits[mlc]);
+        uint32_t ll = itz_ll_base[llc] + (uint32_t)itz_bitr_read(b, itz_ll_bits[llc]);
 
         if (resolve_offset(ctx->ent.rep, ofv, ll, &off))
             return ITS_ZSTD_ESEQUENCES;

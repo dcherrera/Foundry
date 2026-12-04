@@ -28,7 +28,28 @@ open:   header (80 B) | frame 0 ... frame k-1
 - Dictionaries are named by the sha256 of the file: formatted (kind 1, with its zstd ID) or raw content (kind
   2, up to 8 MiB).
 - Encoder: level 0 writes raw blocks (valid frames, ratio about 1.0). Levels 1 (fast) and 2 (high) are not
-  built yet.
+  built yet; their entropy stage is (below).
+
+## Encoder entropy stage (`its_enc_internal.h`)
+
+One format block's parse (literals + `(literal length, match length, offset)` sequences) in, one RFC 8878
+block out: RLE if every byte is equal, Compressed if strictly smaller than Raw, else Raw.
+
+- Literals: Raw, RLE, Compressed (a new Huffman table) or Treeless (the previous one), by exact size. Code
+  lengths by package-merge (optimal, at most 11 bits; leaves ordered by count then symbol). Tree description
+  FSE-coded (accuracy log 5 or 6) or direct 4-bit weights, the smaller; 1 stream only when smaller than 4.
+- Sequences: offsets coded through the repeat offsets exactly as the decoder resolves them; per symbol type
+  Predefined, RLE, FSE_Compressed (accuracy log from the smallest that fits to 9 / 8 / 9) or Repeat, by exact
+  cost (description + coded bits); backward bitstream.
+- FSE normalization is deterministic: a share under one cell gets -1, the rest proportional (at least 1),
+  shortfall +1 by largest remainder, excess -1 off the largest count; ties go to the lower symbol, equal-cost
+  modes to the lower mode number. No floating point.
+- Encode tables are derived from the decoder's own decode tables, and the decoder's state (repeat offsets,
+  previous Huffman and FSE tables) is mirrored across the blocks of a frame; it changes only when a block is
+  written Compressed.
+
+Files: `its_enc_internal.h`, `its_enc_fse.c`, `its_enc_huf.c`, `its_enc_literals.c`, `its_enc_seq.c`,
+`its_enc_block.c` (block choice, frames from a parse).
 
 ```c
 its_enc *e = its_enc_new(ITS_LEVEL_RAW, 4 << 20);
@@ -79,6 +100,9 @@ make -C ingot its2-asan      # v2 suites under ASan + UBSan
 make -C ingot its2-tsan      # 8 threads decoding one shard under TSan
 sh ingot/tests/fuzz_its_shard.sh 1800 4    # v2 container libFuzzer, 4 jobs x 30 min
 sh ingot/tests/its_container_mutants.sh       # every container mutant must fail a test
+make -C ingot its-enc-test   # entropy stage: C suite, CLI sequence replay, oracle, golden hashes
+make -C ingot its-enc-fuzz && (cd ingot/build && ITS_FUZZ_DATA=../tests/data ./fuzz_its_enc CORPUS)
+sh ingot/tests/its_enc_mutants.sh             # every entropy-stage mutant must fail a test
 ```
 
 - Round trip (`tests/test_its_zstd.sh`): text, code, a binary, random, zeros, small-delta integers, runs,
@@ -97,3 +121,10 @@ sh ingot/tests/its_container_mutants.sh       # every container mutant must fail
   byte-identical; a major-3 shard is refused; every single-bit flip of header, index and footer and every
   truncation is caught; open shards survive kill -9 during appends and every truncation point, keeping every
   block whose append returned; the sha256 of every level-0 output matches `tests/data/its_v2_golden.sha256`.
+- Entropy stage (`tests/test_its_enc.c`, `test_its_enc.sh`, `fuzz_its_enc.c`): FSE descriptions read back by
+  the decoder's reader; FSE streams against decode tables; Huffman lengths complete, limited, and equal to
+  Huffman's when the limit does not bind; literals sections at every size edge decoded by the decoder; frames
+  from generated parses (every kind, with and without dictionaries) decode in ours and the CLI, sha256 in
+  `tests/data/its_enc_golden.sha256`; every literal type, stream count and sequence mode is chosen somewhere.
+  Sequence replay: CLI frames (levels 1-22, no / raw / formatted dictionary) re-encoded from their own parse
+  decode in both decoders, and our block bytes never exceed the CLI's in total.

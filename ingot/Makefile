@@ -40,17 +40,23 @@ ITS_HDR := ingotts/its_zstd.h ingotts/its_zstd_internal.h
 # IngotTS v2 container + level-0 encoder (ingotts.h).  `make its2-test` runs the C suites, the
 # crash and thread tests and the zstd-CLI oracle (tests/test_its_container.sh); its2-asan,
 # its2-tsan and its2-fuzz as above.  The C suites also run in `make test` (no CLI needed).
+# Encoder entropy stage (its_enc_*.c, E2): `make its-enc-test` runs its C suite and the zstd-CLI
+# sequence replay + oracle (tests/test_its_enc.sh); its-enc-fuzz builds the encoder fuzz harness.
+ITS_ENC_SRC := ingotts/its_enc_fse.c ingotts/its_enc_huf.c ingotts/its_enc_literals.c \
+               ingotts/its_enc_seq.c ingotts/its_enc_block.c
 ITS2_SRC := ingotts/its_sha256.c ingotts/its_container_format.c ingotts/its_dict.c \
-            ingotts/its_enc.c ingotts/its_block.c ingotts/its_shard_read.c ingotts/its_shard_write.c
-ITS2_HDR := ingotts/ingotts.h ingotts/its_container_internal.h tests/its_test_util.h $(ITS_HDR)
-ITS2_TESTS := test_its_container test_its_shard_rw test_its_crash test_its_threads
+            ingotts/its_enc.c ingotts/its_block.c ingotts/its_shard_read.c ingotts/its_shard_write.c \
+            $(ITS_ENC_SRC)
+ITS2_HDR := ingotts/ingotts.h ingotts/its_container_internal.h ingotts/its_enc_internal.h \
+            tests/its_test_util.h tests/its_enc_test_util.h $(ITS_HDR)
+ITS2_TESTS := test_its_container test_its_shard_rw test_its_crash test_its_threads test_its_enc
 ITS2_BINS := $(B)/its_v2_tool $(addprefix $(B)/,$(ITS2_TESTS))
 TSAN := -O1 -g -fsanitize=thread
 SAN := -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer
 FUZZ_CC ?= /opt/homebrew/opt/llvm/bin/clang -isysroot $(shell xcrun --show-sdk-path)
 
 .PHONY: all test clean bench its its-test its-asan its-fuzz
-.PHONY: its2 its2-test its2-asan its2-tsan its2-fuzz
+.PHONY: its2 its2-test its2-asan its2-tsan its2-fuzz its-enc-test its-enc-fuzz
 bench: $(B)/bench_ingot_qtensor
 all: $(B)/ingot $(TESTS)
 
@@ -99,6 +105,20 @@ $(B)/fuzz_its_shard: tests/fuzz_its_shard.c $(ITS2_SRC) $(ITS_SRC) $(ITS2_HDR) |
 	$(FUZZ_CC) $(subst -O2,,$(CFLAGS)) -g -O1 -fsanitize=fuzzer,address,undefined -o $@ \
 	    tests/fuzz_its_shard.c $(ITS2_SRC) $(ITS_SRC)
 
+# The replay tool reads CLI parses with its_zstd_seq.c's static helpers: it includes that file.
+$(B)/its_enc_tool: tests/its_enc_tool.c $(ITS2_SRC) $(ITS_SRC) $(ITS2_HDR) | $(B)
+	$(CC) $(CFLAGS) -o $@ $< $(ITS2_SRC) $(filter-out ingotts/its_zstd_seq.c,$(ITS_SRC)) $(LDLIBS)
+
+$(B)/fuzz_its_enc: tests/fuzz_its_enc.c $(ITS2_SRC) $(ITS_SRC) $(ITS2_HDR) | $(B)
+	$(FUZZ_CC) $(subst -O2,,$(CFLAGS)) -g -O1 -fsanitize=fuzzer,address,undefined -o $@ \
+	    tests/fuzz_its_enc.c $(ITS2_SRC) $(ITS_SRC)
+
+its-enc-test: its its2 $(B)/its_enc_tool
+	./$(B)/test_its_enc tests/data
+	./tests/test_its_enc.sh
+
+its-enc-fuzz: $(B)/fuzz_its_enc
+
 its2-test: its2
 	mkdir -p $(B)/its2_work
 	./$(B)/test_its_container tests/data $(B)/its2_work
@@ -107,8 +127,10 @@ its2-test: its2
 	./$(B)/test_its_crash $(B)/its2_work
 	./tests/test_its_container.sh
 
-its2-asan: $(B)/test_its_container_asan $(B)/test_its_shard_rw_asan $(B)/test_its_crash_asan
+its2-asan: $(B)/test_its_container_asan $(B)/test_its_shard_rw_asan $(B)/test_its_crash_asan \
+           $(B)/test_its_enc_asan
 	mkdir -p $(B)/its2_work
+	./$(B)/test_its_enc_asan tests/data
 	./$(B)/test_its_container_asan tests/data $(B)/its2_work
 	./$(B)/test_its_shard_rw_asan tests/data $(B)/its2_work
 	./$(B)/test_its_crash_asan $(B)/its2_work 4 3
@@ -136,8 +158,10 @@ $(B)/test_ingot_match_O0: tests/test_ingot_match.c tests/ingot_test_files.h $(LI
 $(B)/bench_ingot_qtensor: tests/bench_ingot_qtensor.c $(LIB_SRC) $(HEADERS) | $(B)
 	$(CC) $(CFLAGS) -o $@ $< $(LIB_SRC) $(LDLIBS)
 
-test: $(TESTS) $(B)/ingot $(B)/test_its_zstd $(B)/test_its_container $(B)/test_its_shard_rw
+test: $(TESTS) $(B)/ingot $(B)/test_its_zstd $(B)/test_its_container $(B)/test_its_shard_rw \
+      $(B)/test_its_enc
 	./$(B)/test_its_zstd
+	./$(B)/test_its_enc tests/data
 	mkdir -p $(B)/its2_work
 	./$(B)/test_its_container tests/data $(B)/its2_work
 	./$(B)/test_its_shard_rw tests/data $(B)/its2_work
