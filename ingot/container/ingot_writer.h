@@ -62,8 +62,9 @@ typedef struct {
                                     INGOT_POLICY_PLAIN implies it */
     int exact_v2;                /* also encode a predicted tensor's best other mode (into
                                     nothing) so v2 sizes are exact, not estimates */
-    int max_version;             /* newest format version to write: 0 or 4 = match mode (version
-                                    4) for layer roles; 3 = same-unit predict mode only */
+    int max_version;             /* newest format version to write: 0 or 5 = match mode, 3-D
+                                    tensors included (version 5 when one is used); 4 = match
+                                    mode for 2-D tensors only; 3 = same-unit predict mode only */
     ingot_base_set *refs;        /* earlier files of the same model (match sources outside this
                                     file); must not hold this file's own tensors; NULL: none */
     const int *pool_layers;      /* match pool layer offsets (NULL: 1 and 16) */
@@ -76,6 +77,9 @@ typedef struct {
                                     0: all */
     int match_no_self;           /* no self sources: every match tensor decodes its blocks in
                                     parallel (a self source makes them decode in order) */
+    int match_expert_pool;       /* other roles with an expert index also pool the earlier
+                                    experts' tensors of the same layer (default: only their own
+                                    expert's) */
     ingot_entry_fn entry_done;   /* optional */
     void *entry_ctx;
     ingot_progress_fn progress;  /* optional */

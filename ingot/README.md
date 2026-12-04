@@ -8,7 +8,11 @@ original file (same sha256).
   rows; also up, z, out_proj, o_proj): −0.021 bits per weight on Qwen3.8-27B layers 4–7.
   Version 4 (match mode) codes every layer tensor given up to 8 partner units per unit, found by
   a search over the previous layer, a sibling layer, earlier tensors of the same layer and the
-  tensor's own earlier rows, including tensors in earlier shards (`--refs`).
+  tensor's own earlier rows, including tensors in earlier shards (`--refs`). A layer tensor is
+  any 2-D BF16 tensor named `...layers.N.KEY` (also `blocks`, `h`, `layer`), including per-expert
+  tensors (`...experts.E.gate_proj.weight`); `--expert-pool` also pools the earlier experts of
+  the same layer. Version 5 also takes fused 3-D expert tensors `[experts, rows, cols]` (as the
+  matrix `[experts * rows, cols]`) as targets and sources; a file without one is still version 4.
 - **GGUF Q8_0:** ~7.9 instead of 8.5. The scales are coded as the BF16 values they came from.
 - **GGUF K-quants:** a few percent smaller (the scale and code fields are coded).
 - **Fine-tunes:** a fine-tune of a model you already have can be stored as a delta against it,

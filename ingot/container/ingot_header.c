@@ -20,7 +20,7 @@
 
 size_t ingot_header_size(uint32_t version) {
     return version == 1 ? INGOT_HEADER_BYTES_V1
-           : version >= 2 && version <= 4 ? INGOT_HEADER_BYTES : 0;
+           : version >= 2 && version <= 5 ? INGOT_HEADER_BYTES : 0;
 }
 
 static int check_ranges(const ingot_file_header *h) {
@@ -207,6 +207,10 @@ static int mode_fits(const ingot_entry *e, uint32_t version) {
                e->shape[0] * e->shape[1] * 2 == e->source_size &&
                ingot_partner_list(e->base_hash, idx) > 0;
     case INGOT_MODE_MATCH:
+        if (version >= 5 && e->dtype == INGOT_DTYPE_BF16 && e->ndim == 3) /* [E, R, C] */
+            return e->shape[0] && e->shape[1] && e->shape[2] &&
+                   e->shape[2] <= e->source_size / 2 / e->shape[0] / e->shape[1] &&
+                   e->shape[0] * e->shape[1] * e->shape[2] * 2 == e->source_size;
         return version >= 4 && e->dtype == INGOT_DTYPE_BF16 && e->ndim == 2 && e->shape[0] &&
                e->shape[1] && e->shape[1] <= e->source_size / 2 / e->shape[0] &&
                e->shape[0] * e->shape[1] * 2 == e->source_size;
