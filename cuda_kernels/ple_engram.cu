@@ -129,21 +129,23 @@ __global__ void fc_ple_combine(struct fc_ple_parts parts, int n_shards, float *o
     const int t = blockIdx.x, e = n_heads * head_dim;
     for (int i = threadIdx.x; i < e; i += blockDim.x) {
         const int h = i / head_dim;
-        int owner = -1, n_own = 0;
-        for (int s = 0; s < n_shards; s++)
-            if (parts.mask[s][t] >> h & 1ull) {
-                owner = s;
+        const float *src = FC_PLE_POISON == 2 ? parts.part[0] : 0;
+        int n_own = FC_PLE_POISON == 2 ? 1 : 0;
+        /* constant shard indices only: a runtime index into the by-value struct copies
+         * it to local memory (a 128-byte stack frame on sm_37) */
+        #pragma unroll
+        for (int s = 0; s < FC_PLE_MAX_SHARDS; s++)
+            if (FC_PLE_POISON != 2 && s < n_shards && (parts.mask[s][t] >> h & 1ull)) {
+                src = parts.part[s];
                 n_own++;
             }
-        if (FC_PLE_POISON == 2)
-            owner = 0, n_own = 1;
         if (n_own != 1) {
             out[(size_t)t * e + i] = 0.0f;
             if (i % head_dim == 0)
                 atomicExch(err, 1);
             continue;
         }
-        out[(size_t)t * e + i] = parts.part[owner][(size_t)t * e + i];
+        out[(size_t)t * e + i] = src[(size_t)t * e + i];
     }
 }
 
