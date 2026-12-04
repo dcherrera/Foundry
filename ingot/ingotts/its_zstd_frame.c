@@ -311,19 +311,23 @@ static int dict_parse(its_zstd_dict *d, const uint8_t *buf, size_t len, const ui
     return 0;
 }
 
-int its_zstd_dict_new(const void *buf_, size_t len, its_zstd_dict **out)
+int its_zstd_dict_new_kind(const void *buf_, size_t len, int kind, its_zstd_dict **out)
 {
     const uint8_t *buf = buf_, *content = buf;
     size_t content_len = len;
     its_zstd_dict *d;
+    int magic = 0;
 
-    if (!out || (!buf && len))
+    if (!out || (!buf && len) || kind < ITS_ZSTD_DICT_AUTO || kind > ITS_ZSTD_DICT_RAW)
         return ITS_ZSTD_EARG;
     *out = NULL;
+    magic = len >= 8 && itz_rd32(buf) == ITS_ZSTD_DICT_MAGIC;
+    if (kind == ITS_ZSTD_DICT_FORMATTED && !magic)
+        return ITS_ZSTD_EDICT_BAD;
     d = calloc(1, sizeof(*d));
     if (!d)
         return ITS_ZSTD_ENOMEM;
-    if (len >= 8 && itz_rd32(buf) == ITS_ZSTD_DICT_MAGIC && dict_parse(d, buf, len, &content, &content_len)) {
+    if (magic && kind != ITS_ZSTD_DICT_RAW && dict_parse(d, buf, len, &content, &content_len)) {
         free(d);
         return ITS_ZSTD_EDICT_BAD;
     }
@@ -337,6 +341,11 @@ int its_zstd_dict_new(const void *buf_, size_t len, its_zstd_dict **out)
     d->content_len = content_len;
     *out = d;
     return 0;
+}
+
+int its_zstd_dict_new(const void *buf, size_t len, its_zstd_dict **out)
+{
+    return its_zstd_dict_new_kind(buf, len, ITS_ZSTD_DICT_AUTO, out);
 }
 
 uint32_t its_zstd_dict_id(const its_zstd_dict *dict)

@@ -106,6 +106,18 @@ void its_zstd_ctx_set_window_log(its_zstd_ctx *ctx, unsigned window_log);
  */
 int its_zstd_dict_new(const void *buf, size_t len, its_zstd_dict **out);
 
+/** Dictionary kinds for its_zstd_dict_new_kind. */
+enum { ITS_ZSTD_DICT_AUTO = 0, ITS_ZSTD_DICT_FORMATTED = 1, ITS_ZSTD_DICT_RAW = 2 };
+
+/**
+ * Load a dictionary of a stated kind: AUTO as its_zstd_dict_new; FORMATTED must start with
+ * ITS_ZSTD_DICT_MAGIC and parse; RAW is raw content whatever its first bytes (ID 0).  The bytes
+ * are copied.
+ *
+ * @return 0 with *out set, or ITS_ZSTD_EDICT_BAD / ENOMEM / EARG
+ */
+int its_zstd_dict_new_kind(const void *buf, size_t len, int kind, its_zstd_dict **out);
+
 /** Dictionary ID (0 for raw content). */
 uint32_t its_zstd_dict_id(const its_zstd_dict *dict);
 
