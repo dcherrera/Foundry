@@ -1690,6 +1690,79 @@ void fc_sync_ctx(fc_cuda_ctx *ctx);
 /* Wait for all pending GPU operations on the process-default context. */
 void fc_sync(void);
 
+/* ================================================================
+ * Qwen4 sparse attention (QSA), decode (qsa_decode.cu)
+ *
+ * Per layer and token at position p: fc_qsa_idx_key_append_ctx (raw indexer
+ * key into the ring; the pooled key when p completes a block of cr tokens),
+ * fc_qsa_idx_score_ctx + fc_qsa_select_topk_ctx (top budget_blocks blocks by
+ * indexer score; both no-ops on the exact shortcut n/cr <= budget_blocks), then
+ * fc_qsa_attn_decode(_q4)_ctx (GQA over the selected blocks' tokens plus the
+ * 0..cr-1 tail, or every token on the shortcut, merged and gated by sigmoid(z)).
+ * Every kernel reads p from pos (int32 device buffer, pos[0] = p) and has a
+ * fixed grid, so the sequence can be captured once in a CUDA graph.
+ * State per layer: raw_ring [cr][idx_dim] (slot = position % cr) and pool
+ * [n/cr][idx_dim], both f16 when idx_f16 = 1 (raw keys rounded as they land,
+ * like an f16 indexer cache) else f32; scores f32 [n/cr]; sel int32 [budget_blocks].
+ * rope_freq f32 [rope_dim/2]: the angle of RoPE pair i at position t is
+ * (float)t * rope_freq[i]. idx_dim % 32 == 0 and <= 256, n_idx_head <= 8.
+ * All launchers return 0 when queued on ctx's stream, -1 when refused (bad
+ * arguments or kernels missing from the PTX); nothing is launched on -1.
+ *
+ * Thread-safe: no (ctx's stream)   Reentrant: no   Signal-safe: no
+ * ================================================================ */
+
+/* 1 if every QSA decode kernel and the gated decode combine are loaded. */
+int fc_qsa_decode_available_ctx(fc_cuda_ctx *ctx);
+
+/* Split count of fc_qsa_attn_decode(_q4)_ctx: ceil((budget_blocks * cr + cr - 1)
+ * / split_len). Size m_scr/l_scr to n_head * splits floats and acc_scr to
+ * n_head * splits * head_dim floats. Returns -1 on bad arguments. */
+int fc_qsa_attn_splits(int cr, int budget_blocks, int split_len);
+
+/* ki f32 [idx_dim] = the raw indexer key of p (no norm, no RoPE); k_gamma f32
+ * [idx_dim] the key norm weight. */
+int fc_qsa_idx_key_append_ctx(fc_cuda_ctx *ctx, fc_buffer *ki, fc_buffer *raw_ring,
+                              fc_buffer *pool, int idx_f16, fc_buffer *k_gamma,
+                              fc_buffer *rope_freq, fc_buffer *pos, int idx_dim,
+                              int rope_dim, int cr, float eps);
+
+/* qi f32 [n_idx_head][idx_dim] = the raw indexer query of p (normed and roped
+ * in the kernel with q_gamma); scores written for blocks [0, (p+1)/cr).
+ * n_score_blocks: grid size (the blocks stride over the keys), > 0. */
+int fc_qsa_idx_score_ctx(fc_cuda_ctx *ctx, fc_buffer *qi, fc_buffer *q_gamma,
+                         fc_buffer *rope_freq, fc_buffer *pool, int idx_f16,
+                         fc_buffer *scores, fc_buffer *pos, int n_idx_head, int idx_dim,
+                         int rope_dim, int cr, int budget_blocks, float eps,
+                         int n_score_blocks);
+
+/* sel = the budget_blocks best blocks, ascending; equal scores keep the lower
+ * block index. */
+int fc_qsa_select_topk_ctx(fc_cuda_ctx *ctx, fc_buffer *scores, fc_buffer *sel,
+                           fc_buffer *pos, int cr, int budget_blocks);
+
+/* q f32 [n_head][head_dim] (normed + roped), z f32 [n_head][head_dim] the output
+ * gate, out f32 [n_head][head_dim]. Caches as fc_attn_kv_append_q4_ctx writes
+ * them (sink/win = the live fp16 shadow sizes). head_dim % 32 == 0, <= 256;
+ * G = n_head / n_head_kv <= 8 and 16 * G <= head_dim; split_len % 16 == 0. */
+int fc_qsa_attn_decode_q4_ctx(fc_cuda_ctx *ctx, fc_buffer *q, fc_buffer *z,
+                              fc_buffer *k_cache, fc_buffer *v_cache, fc_buffer *k_sink,
+                              fc_buffer *v_sink, fc_buffer *k_win, fc_buffer *v_win,
+                              fc_buffer *sel, fc_buffer *pos, fc_buffer *m_scr,
+                              fc_buffer *l_scr, fc_buffer *acc_scr, fc_buffer *out,
+                              int n_head, int n_head_kv, int head_dim, int max_seq, int cr,
+                              int budget_blocks, int split_len, int sink, int win,
+                              float scale);
+
+/* As fc_qsa_attn_decode_q4_ctx over fp32 caches [n_head_kv][max_seq][head_dim]
+ * (fc_attn_kv_append_ctx's layout). */
+int fc_qsa_attn_decode_ctx(fc_cuda_ctx *ctx, fc_buffer *q, fc_buffer *z, fc_buffer *k_cache,
+                           fc_buffer *v_cache, fc_buffer *sel, fc_buffer *pos,
+                           fc_buffer *m_scr, fc_buffer *l_scr, fc_buffer *acc_scr,
+                           fc_buffer *out, int n_head, int n_head_kv, int head_dim,
+                           int max_seq, int cr, int budget_blocks, int split_len,
+                           float scale);
+
 #ifdef __cplusplus
 }
 #endif

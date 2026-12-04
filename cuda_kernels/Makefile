@@ -18,7 +18,7 @@ ARCH = sm_37
 # fc_ssm_recurrence, fc_ssm_conv1d_silu, fc_ssm_gated_norm).
 # On-die causal GQA flash attention lives in attention.cu (kernels
 # fc_attn_qz_split, fc_attn_kv_append, fc_attn_flash_prefill).
-KERNELS = elementwise normalization matvec_q8 matvec_q3k matvec_kquants rope moe_routing moe_expert_group ssm_gated_delta fused_layer topk_logits attention
+KERNELS = elementwise normalization matvec_q8 matvec_q3k matvec_kquants rope moe_routing moe_expert_group ssm_gated_delta fused_layer topk_logits attention qsa_decode
 PTX_FILES = $(KERNELS:=.ptx)
 PTX_HEADER = ../cuda/fc_cuda_ptx.h
 
