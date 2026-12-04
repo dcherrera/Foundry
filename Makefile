@@ -609,6 +609,14 @@ test-topk-logits: cuda/tests/test_topk_logits
 cuda/tests/test_topk_logits: cuda/tests/test_topk_logits.c cuda/fc_cuda.c cuda/fc_cuda.h cuda/fc_cuda_ptx.h
 	$(CC) $(CFLAGS) -o $@ cuda/tests/test_topk_logits.c cuda/fc_cuda.c -lm -ldl
 
+# Qwen4 PLE / engram kernels vs a CPU reference: sharded gather + combine bit-exact,
+# the layer to a tolerance over chunked decode/prefill (ONE K80 die).
+test-ple-engram: cuda/tests/test_ple_engram
+	./cuda/tests/test_ple_engram
+
+cuda/tests/test_ple_engram: cuda/tests/test_ple_engram.c cuda/fc_cuda.c cuda/fc_cuda.h cuda/fc_cuda_ptx.h
+	$(CC) $(CFLAGS) -o $@ cuda/tests/test_ple_engram.c cuda/fc_cuda.c -lm -ldl
+
 # Qwen4 QSA decode kernels vs the CPU reference at n = 100 / 3k / 40k and tiny shapes
 # (ONE K80 die). Strict FP: the reference compares ties and checks NaN.
 test-qsa-decode: cuda/tests/test_qsa_decode

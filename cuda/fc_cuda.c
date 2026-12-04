@@ -427,6 +427,7 @@ struct fc_cuda_ctx {
     CUmodule   mod_fused;   /* fused_layer.ptx */
     CUmodule   mod_topk;    /* topk_logits.ptx */
     CUmodule   mod_attn;    /* attention.ptx */
+    CUmodule   mod_ple;     /* ple_engram.ptx */
     CUmodule   mod_qsa;     /* qsa_decode.ptx */
 
     /* Kernel function handles (resolved from this context's modules) */
@@ -549,6 +550,10 @@ struct fc_cuda_ctx {
     CUfunction kern_topk_filter;
     CUfunction kern_topk_rank_select;
     CUfunction kern_topk_select;
+    CUfunction kern_ple_gather_q80;     /* from mod_ple (ple_engram.ptx) */
+    CUfunction kern_ple_combine;
+    CUfunction kern_ple_mix;
+    CUfunction kern_ple_conv;
     CUfunction kern_qsa_idx_key_append; /* from mod_qsa (qsa_decode.ptx) */
     CUfunction kern_qsa_idx_score;
     CUfunction kern_qsa_select_topk;
@@ -1342,6 +1347,16 @@ static void fc_ctx_load_kernels(fc_cuda_ctx *ctx)
         }
     }
     {
+        const char *ple_names[] = { "fc_ple_gather_q80", "fc_ple_combine",
+                                    "fc_ple_mix", "fc_ple_conv" };
+        CUfunction *ple_funcs[] = { &ctx->kern_ple_gather_q80, &ctx->kern_ple_combine,
+                                    &ctx->kern_ple_mix, &ctx->kern_ple_conv };
+        if (fc_load_ptx_module(FC_PTX_PLE_ENGRAM, &ctx->mod_ple,
+                               ple_names, ple_funcs, 4) != 0)
+            fprintf(stderr, "[fc_cuda] PLE engram PTX load failed "
+                    "(kernels unavailable)\n");
+    }
+    {
         const char *qsa_names[] = { "fc_qsa_idx_key_append", "fc_qsa_idx_score",
                                     "fc_qsa_select_topk", "fc_qsa_attn_decode_q4",
                                     "fc_qsa_attn_decode" };
@@ -1468,6 +1483,7 @@ void fc_cuda_ctx_free(fc_cuda_ctx *ctx)
     if (ctx->mod_fused && p_cuModuleUnload) p_cuModuleUnload(ctx->mod_fused);
     if (ctx->mod_topk && p_cuModuleUnload) p_cuModuleUnload(ctx->mod_topk);
     if (ctx->mod_attn && p_cuModuleUnload) p_cuModuleUnload(ctx->mod_attn);
+    if (ctx->mod_ple  && p_cuModuleUnload) p_cuModuleUnload(ctx->mod_ple);
     if (ctx->mod_qsa  && p_cuModuleUnload) p_cuModuleUnload(ctx->mod_qsa);
 
     if (ctx->topk_scratch && p_cuMemFree)
@@ -7607,6 +7623,123 @@ void fc_sync_ctx(fc_cuda_ctx *ctx)
 void fc_sync(void)
 {
     fc_sync_ctx(_fc_default_ctx);
+}
+
+/* ================================================================
+ * Qwen4 PLE / engram (ple_engram.cu)
+ * ================================================================ */
+
+int fc_ple_gather_q80_ctx(fc_cuda_ctx *ctx, fc_buffer *table, fc_buffer *rows,
+                          fc_buffer *partial, fc_buffer *mask, int n, int n_heads,
+                          int head_dim, unsigned long long row_begin,
+                          unsigned long long row_end)
+{
+    if (!fc_cuda_ctx_available(ctx) || !ctx->kern_ple_gather_q80 || !table || !rows ||
+        !partial || !mask || n <= 0 || n_heads <= 0 || n_heads > 32 || head_dim <= 0 ||
+        head_dim % 32 != 0 || row_end < row_begin)
+        return -1;
+    if (fc_ctx_enter(ctx) != 0)
+        return -1;
+    void *args[] = { &table->dptr, &rows->dptr, &partial->dptr, &mask->dptr,
+                     &n_heads, &head_dim, &row_begin, &row_end };
+    CUresult err = fcw_cuLaunchKernel(ctx->kern_ple_gather_q80, (unsigned int)n, 1, 1,
+                                      (unsigned int)(32 * n_heads), 1, 1, 0, ctx->stream,
+                                      args, NULL);
+    fc_ctx_leave();
+    if (err != CUDA_SUCCESS) {
+        fprintf(stderr, "[fc_cuda] ple_gather_q80 launch failed: %d\n", err);
+        return -1;
+    }
+    return 0;
+}
+
+/* Mirrors struct fc_ple_parts in ple_engram.cu (passed to the kernel by value). */
+typedef struct {
+    CUdeviceptr part[FC_PLE_MAX_SHARDS];
+    CUdeviceptr mask[FC_PLE_MAX_SHARDS];
+} fc_ple_parts_arg;
+
+int fc_ple_combine_ctx(fc_cuda_ctx *ctx, fc_buffer *const *partials,
+                       fc_buffer *const *masks, int n_shards, fc_buffer *out,
+                       fc_buffer *err_flag, int n, int n_heads, int head_dim)
+{
+    if (!fc_cuda_ctx_available(ctx) || !ctx->kern_ple_combine || !partials || !masks ||
+        n_shards < 1 || n_shards > FC_PLE_MAX_SHARDS || !out || !err_flag || n <= 0)
+        return -1;
+    fc_ple_parts_arg parts;
+    memset(&parts, 0, sizeof(parts));
+    for (int s = 0; s < n_shards; s++) {
+        if (!partials[s] || !masks[s])
+            return -1;
+        parts.part[s] = partials[s]->dptr;
+        parts.mask[s] = masks[s]->dptr;
+    }
+    if (fc_ctx_enter(ctx) != 0)
+        return -1;
+    void *args[] = { &parts, &n_shards, &out->dptr, &err_flag->dptr, &n_heads, &head_dim };
+    CUresult err = fcw_cuLaunchKernel(ctx->kern_ple_combine, (unsigned int)n, 1, 1, 256, 1, 1,
+                                      0, ctx->stream, args, NULL);
+    fc_ctx_leave();
+    if (err != CUDA_SUCCESS) {
+        fprintf(stderr, "[fc_cuda] ple_combine launch failed: %d\n", err);
+        return -1;
+    }
+    return 0;
+}
+
+size_t fc_ple_scratch_bytes(int hc, int n_embd, int n)
+{
+    const size_t hcd = (size_t)hc * (size_t)n_embd;
+    return sizeof(float) * (size_t)n * (hcd + (size_t)n_embd + hcd + (size_t)hc);
+}
+
+/* A view of bytes [off, off + size) of b, for passing scratch regions to launchers. */
+static fc_buffer fc_buffer_view(const fc_buffer *b, size_t off, size_t size)
+{
+    fc_buffer v = { b->dptr + off, size, b->owner };
+    return v;
+}
+
+int fc_ple_apply_ctx(fc_cuda_ctx *ctx, const fc_ple_weights *w, fc_buffer *e, fc_buffer *x,
+                     fc_buffer *ring, int ring_pos, fc_buffer *scratch, int n)
+{
+    if (!fc_cuda_ctx_available(ctx) || !ctx->kern_ple_mix || !ctx->kern_ple_conv || !w ||
+        !w->kv || !w->norm_key || !w->norm_query || !w->norm_conv || !w->conv || !e || !x ||
+        !ring || !scratch || n <= 0 || ring_pos < 0 || ring_pos >= FC_PLE_RING_TOKENS ||
+        scratch->size < fc_ple_scratch_bytes(w->hc, w->n_embd, n))
+        return -1;
+    int hc = w->hc, ne = w->n_embd, hcd = hc * ne, kv_rows = hcd + ne;
+    const int row_stride = (int)fc_repack_row_bytes(8, ne);
+    if (row_stride <= 0)
+        return -1;
+    fc_buffer kv = fc_buffer_view(scratch, 0, sizeof(float) * (size_t)n * kv_rows);
+    fc_buffer nb = fc_buffer_view(scratch, kv.size, sizeof(float) * (size_t)n * hcd);
+    fc_buffer gate = fc_buffer_view(scratch, kv.size + nb.size, sizeof(float) * (size_t)n * hc);
+    if (n == 1)
+        fc_matvec_q80_ctx(ctx, w->kv, e, &kv, kv_rows, ne, row_stride);
+    else
+        fc_matvec_q80_nx_ctx(ctx, w->kv, e, &kv, kv_rows, ne, row_stride, n);
+    float eps = w->eps;
+    int fuse = n == 1;
+    if (fc_ctx_enter(ctx) != 0)
+        return -1;
+    void *margs[] = { &kv.dptr, &kv_rows, &x->dptr, &w->norm_key->dptr,
+                      &w->norm_query->dptr, &w->norm_conv->dptr, &w->conv->dptr, &ring->dptr,
+                      &ring_pos, &gate.dptr, &nb.dptr, &hc, &ne, &eps, &fuse };
+    CUresult err = fcw_cuLaunchKernel(ctx->kern_ple_mix, (unsigned int)hc, (unsigned int)n, 1,
+                                      256, 1, 1, 0, ctx->stream, margs, NULL);
+    if (err == CUDA_SUCCESS && !fuse) {
+        void *cargs[] = { &kv.dptr, &kv_rows, &x->dptr, &w->conv->dptr, &ring->dptr,
+                          &ring_pos, &gate.dptr, &nb.dptr, &n, &hc, &ne };
+        err = fcw_cuLaunchKernel(ctx->kern_ple_conv, (unsigned int)((hcd + 255) / 256), 1, 1,
+                                 256, 1, 1, 0, ctx->stream, cargs, NULL);
+    }
+    fc_ctx_leave();
+    if (err != CUDA_SUCCESS) {
+        fprintf(stderr, "[fc_cuda] ple_apply launch failed: %d\n", err);
+        return -1;
+    }
+    return 0;
 }
 
 /* ================================================================
