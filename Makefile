@@ -617,6 +617,14 @@ test-ple-engram: cuda/tests/test_ple_engram
 cuda/tests/test_ple_engram: cuda/tests/test_ple_engram.c cuda/fc_cuda.c cuda/fc_cuda.h cuda/fc_cuda_ptx.h
 	$(CC) $(CFLAGS) -o $@ cuda/tests/test_ple_engram.c cuda/fc_cuda.c -lm -ldl
 
+# Qwen4 QSA decode kernels vs the CPU reference at n = 100 / 3k / 40k and tiny shapes
+# (ONE K80 die). Strict FP: the reference compares ties and checks NaN.
+test-qsa-decode: cuda/tests/test_qsa_decode
+	./cuda/tests/test_qsa_decode
+
+cuda/tests/test_qsa_decode: cuda/tests/test_qsa_decode.c cuda/tests/qsa_decode_ref.h cuda/fc_cuda.c cuda/fc_cuda.h cuda/fc_cuda_ptx.h
+	$(CC) $(CFLAGS) -fno-fast-math -ffp-contract=off -o $@ cuda/tests/test_qsa_decode.c cuda/fc_cuda.c -lm -ldl
+
 # Rank-select MoE router bit-exact to the block router, and under a time budget (ONE K80 die).
 test-moe-router-rank: cuda/tests/test_moe_router_rank
 	./cuda/tests/test_moe_router_rank
