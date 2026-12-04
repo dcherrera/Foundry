@@ -73,6 +73,58 @@ static double dot_bf16(const uint16_t *x, const uint16_t *y, uint64_t n) {
     return s;
 }
 
+enum {
+    DOT_WAYS = 8,   /* sums run side by side */
+    DOT_SPAN = 256, /* values converted per block */
+};
+
+static void finite_values(const uint16_t *x, uint64_t len, double *out);
+
+/* Exact dot products, DOT_WAYS at a time: out[k] = sum over h of a[k][h] * b[k][h] for k < n
+ * (n <= DOT_WAYS), each in increasing h like dot_bf16. Operands are finite values (doubles of
+ * floats), so each product is exact and the results equal dot_bf16's bit for bit; the side-by-side
+ * sums only overlap their latencies. Unused ways repeat way 0. */
+static void dot_pairs(const double *const *a, const double *const *b, uint32_t n, uint64_t len,
+                      double *out) {
+    const double *x[DOT_WAYS], *y[DOT_WAYS];
+    for (uint32_t k = 0; k < DOT_WAYS; k++)
+        x[k] = a[k < n ? k : 0], y[k] = b[k < n ? k : 0];
+    double s[DOT_WAYS] = {0};
+    for (uint64_t h = 0; h < len; h++)
+        for (uint32_t k = 0; k < DOT_WAYS; k++)
+            s[k] += x[k][h] * y[k][h];
+    for (uint32_t k = 0; k < n; k++)
+        out[k] = s[k];
+}
+
+/* out[k] = dot_bf16(x[k], y) for k < n (n <= DOT_WAYS), y given as finite values, or
+ * dot_bf16(x[k], x[k]) when y is NULL. x is converted DOT_SPAN values at a time into buf
+ * ([DOT_WAYS][DOT_SPAN]); each sum runs in increasing h as in dot_pairs. */
+static void dot_bf16_many(const uint16_t *const *x, uint32_t n, const double *y, uint64_t len,
+                          double *buf, double *out) {
+    double s[DOT_WAYS] = {0};
+    for (uint64_t h0 = 0; h0 < len; h0 += DOT_SPAN) {
+        uint64_t span = len - h0 < DOT_SPAN ? len - h0 : DOT_SPAN;
+        const double *xs[DOT_WAYS], *ys[DOT_WAYS];
+        for (uint32_t k = 0; k < n; k++)
+            finite_values(x[k] + h0, span, buf + k * DOT_SPAN);
+        for (uint32_t k = 0; k < DOT_WAYS; k++) {
+            xs[k] = buf + (k < n ? k : 0) * DOT_SPAN;
+            ys[k] = y ? y + h0 : xs[k];
+        }
+        for (uint64_t h = 0; h < span; h++)
+            for (uint32_t k = 0; k < DOT_WAYS; k++)
+                s[k] += xs[k][h] * ys[k][h];
+    }
+    for (uint32_t k = 0; k < n; k++)
+        out[k] = s[k];
+}
+
+static void finite_values(const uint16_t *x, uint64_t len, double *out) {
+    for (uint64_t h = 0; h < len; h++)
+        out[h] = finite_value(x[h]);
+}
+
 /* Solve G a = b (k x k, row stride K_MAX) by Cholesky with a tiny ridge; returns RSS = yy - b.a,
  * or yy when singular. */
 static double solve_ls(const double *g, const double *b, uint32_t k, double yy, double *a) {
@@ -119,7 +171,16 @@ typedef struct {
     const ingot_match_input *src;
     const ingot_match_candidates *cand;
     unit_fit *fits;
+    double *norm[INGOT_MATCH_MAX_SOURCES]; /* dot_bf16(x, x) of every unit of each source */
 } select_job;
+
+/* Per-thread buffers of select_unit. */
+typedef struct {
+    double *y;    /* [H] finite values of the target unit */
+    double *b;    /* [per_unit] candidate . target */
+    double *buf;  /* [DOT_WAYS][DOT_SPAN] conversion blocks */
+    double *part; /* [K_MAX][H] finite values of the chosen partners (Gram matrix) */
+} select_scratch;
 
 static unsigned bits_for(uint64_t n) {
     unsigned b = 0;
@@ -138,13 +199,49 @@ static uint16_t max_magnitude(const uint16_t *x, uint64_t n) {
     return m;
 }
 
+/* Candidate j of unit u, or NULL when it cannot be a partner. */
+static const uint16_t *candidate_unit(const select_job *job, uint64_t u, uint32_t j) {
+    const ingot_match_params *p = &job->plan->params;
+    uint32_t m = job->cand->per_unit;
+    uint8_t s = job->cand->source[u * m + j];
+    uint64_t i = job->cand->index[u * m + j];
+    if (s == NO_SOURCE || s >= p->source_count || i >= job->src[s].units ||
+        (job->src[s].self && i >= u))
+        return NULL;
+    return job->src[s].unit_major + i * p->unit_len;
+}
+
+/* b[j] = candidate j . target for every candidate that can be a partner (DOT_WAYS at a time). */
+static void candidate_dots(const select_job *job, uint64_t u, select_scratch *w) {
+    uint32_t m = job->cand->per_unit, n = 0, at[DOT_WAYS];
+    const uint16_t *x[DOT_WAYS];
+    double d[DOT_WAYS];
+    for (uint32_t j = 0; j <= m; j++) {
+        const uint16_t *c = j < m ? candidate_unit(job, u, j) : NULL;
+        if (c) {
+            at[n] = j;
+            x[n++] = c;
+        }
+        if (n == DOT_WAYS || (j == m && n)) {
+            dot_bf16_many(x, n, w->y, job->plan->params.unit_len, w->buf, d);
+            for (uint32_t k = 0; k < n; k++)
+                w->b[at[k]] = d[k];
+            n = 0;
+        }
+    }
+}
+
 /* Unit u: rank candidates by exact |cos|, then choose K by estimated code length. */
-static void select_unit(select_job *job, uint64_t u) {
+static void select_unit(select_job *job, uint64_t u, select_scratch *w) {
     ingot_match_params *p = &job->plan->params;
     uint64_t len = p->unit_len;
     const uint16_t *y = job->target + u * len;
     uint32_t m = job->cand->per_unit;
     double yy = dot_bf16(y, y, len);
+    if (yy > 0) {
+        finite_values(y, len, w->y);
+        candidate_dots(job, u, w);
+    }
     uint8_t cs[K_MAX];
     uint64_t ci[K_MAX];
     const uint16_t *cx[K_MAX];
@@ -163,10 +260,10 @@ static void select_unit(select_job *job, uint64_t u) {
         for (uint32_t t = 0; t < have; t++)
             dup |= cs[t] == s && ci[t] == i;
         const uint16_t *x = job->src[s].unit_major + i * len;
-        double g = dup ? 0 : dot_bf16(x, x, len);
+        double g = dup ? 0 : job->norm[s][i];
         if (!(g > 0))
             continue;
-        double b = dot_bf16(x, y, len), c2 = b * b / (g * yy);
+        double b = w->b[j], c2 = b * b / (g * yy);
         uint32_t at = have < K_MAX ? have++ : K_MAX;
         if (at == K_MAX && c2 <= cos2[K_MAX - 1])
             continue;
@@ -179,10 +276,23 @@ static void select_unit(select_job *job, uint64_t u) {
         cs[at] = s, ci[at] = i, cx[at] = x, cos2[at] = c2, cb[at] = b, cg[at] = g;
     }
     double gram[K_MAX * K_MAX];
+    const double *ga[K_MAX * K_MAX], *gb[K_MAX * K_MAX];
+    uint32_t pairs = 0, gi[K_MAX * K_MAX], gj[K_MAX * K_MAX];
     for (uint32_t i = 0; i < have; i++) {
         gram[i * K_MAX + i] = cg[i];
-        for (uint32_t j = 0; j < i; j++)
-            gram[i * K_MAX + j] = gram[j * K_MAX + i] = dot_bf16(cx[i], cx[j], len);
+        if (have > 1)
+            finite_values(cx[i], len, w->part + (size_t)i * len);
+        for (uint32_t j = 0; j < i; j++) {
+            ga[pairs] = w->part + (size_t)i * len, gb[pairs] = w->part + (size_t)j * len;
+            gi[pairs] = i, gj[pairs++] = j;
+        }
+    }
+    for (uint32_t q = 0; q < pairs; q += DOT_WAYS) {
+        uint32_t n = pairs - q < DOT_WAYS ? pairs - q : DOT_WAYS;
+        double d[DOT_WAYS];
+        dot_pairs(ga + q, gb + q, n, len, d);
+        for (uint32_t k = 0; k < n; k++)
+            gram[gi[q + k] * K_MAX + gj[q + k]] = gram[gj[q + k] * K_MAX + gi[q + k]] = d[k];
     }
     double best_cost = 0, a[K_MAX], best_a[K_MAX], side = K_BITS, best_rss = yy;
     uint32_t best_k = 0;
@@ -223,9 +333,59 @@ static int select_tile(void *ctx, size_t tile) {
     select_job *job = ctx;
     uint64_t u0 = (uint64_t)tile * TILE_UNITS, units = job->plan->params.units;
     uint64_t u1 = u0 + TILE_UNITS < units ? u0 + TILE_UNITS : units;
-    for (uint64_t u = u0; u < u1; u++)
-        select_unit(job, u);
+    size_t len = (size_t)job->plan->params.unit_len;
+    select_scratch w = {malloc(len * sizeof(double)),
+                        malloc((size_t)job->cand->per_unit * sizeof(double)),
+                        malloc((size_t)DOT_WAYS * DOT_SPAN * sizeof(double)),
+                        malloc((size_t)K_MAX * len * sizeof(double))};
+    int rc = w.y && w.b && w.buf && w.part ? 0 : -INGOT_ENOMEM;
+    for (uint64_t u = u0; !rc && u < u1; u++)
+        select_unit(job, u, &w);
+    free(w.y);
+    free(w.b);
+    free(w.buf);
+    free(w.part);
+    return rc;
+}
+
+typedef struct {
+    const ingot_match_input *src;
+    uint32_t source_count;
+    uint64_t unit_len;
+    double *const *norm;
+    size_t chunks_per_source; /* work items per source */
+} norm_job;
+
+static int norm_chunk(void *ctx, size_t chunk) {
+    const norm_job *job = ctx;
+    size_t s = chunk / job->chunks_per_source, c = chunk % job->chunks_per_source;
+    uint64_t units = job->src[s].units;
+    uint64_t lo = units * c / job->chunks_per_source, hi = units * (c + 1) / job->chunks_per_source;
+    double *buf = malloc((size_t)DOT_WAYS * DOT_SPAN * sizeof(double));
+    if (!buf)
+        return -INGOT_ENOMEM;
+    for (uint64_t i = lo; i < hi; i += DOT_WAYS) {
+        uint32_t n = (uint32_t)(hi - i < DOT_WAYS ? hi - i : DOT_WAYS);
+        const uint16_t *x[DOT_WAYS];
+        for (uint32_t k = 0; k < n; k++)
+            x[k] = job->src[s].unit_major + (i + k) * job->unit_len;
+        dot_bf16_many(x, n, NULL, job->unit_len, buf, job->norm[s] + i);
+    }
+    free(buf);
     return 0;
+}
+
+/* Squared norm of every source unit, computed once instead of once per candidate use. */
+static int source_norms(select_job *job, int threads) {
+    const ingot_match_params *p = &job->plan->params;
+    for (uint32_t s = 0; s < p->source_count; s++) {
+        job->norm[s] = malloc((size_t)(job->src[s].units ? job->src[s].units : 1) * sizeof(double));
+        if (!job->norm[s])
+            return -INGOT_ENOMEM;
+    }
+    size_t per = (size_t)(threads > 1 ? threads : 1) * 4;
+    norm_job nj = {job->src, p->source_count, p->unit_len, job->norm, per};
+    return ingot_parallel_for(per * p->source_count, threads, norm_chunk, &nj);
 }
 
 /* Estimated bits of a step-coded coefficient. */
@@ -530,9 +690,13 @@ static int plan_fit(ingot_match_plan *p, const uint16_t *unit_major, const ingot
     unit_fit *fits = calloc((size_t)p->params.units, sizeof(*fits));
     if (!fits)
         return -INGOT_ENOMEM;
-    select_job job = {p, unit_major, src, cand, fits};
-    int rc = ingot_parallel_for((size_t)((p->params.units + TILE_UNITS - 1) / TILE_UNITS),
+    select_job job = {p, unit_major, src, cand, fits, {NULL}};
+    int rc = source_norms(&job, threads);
+    if (!rc)
+        rc = ingot_parallel_for((size_t)((p->params.units + TILE_UNITS - 1) / TILE_UNITS),
                                 threads, select_tile, &job);
+    for (uint32_t s = 0; s < p->params.source_count; s++)
+        free(job.norm[s]);
     uint64_t k_fit = 0;
     for (uint64_t u = 0; !rc && u < p->params.units; u++)
         k_fit += p->params.k[u];
