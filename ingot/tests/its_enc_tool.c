@@ -11,6 +11,11 @@
  *                                                line: blocks and block bytes, the CLI's and ours.
  *   its_enc_tool synth KIND SIZE SEED OUT [DICT KIND]   generated data with its parse (KIND 0-5,
  *                                                -1 mixed per block) to OUT.orig, its frame to OUT
+ *   its_enc_tool enc LEVEL IN OUT BLOCK [DICT KIND]   IN cut into BLOCK-byte blocks, one frame each,
+ *                                                frames back to back in OUT
+ *   its_enc_tool bench LEVEL IN BLOCK [N] [DICT KIND]   encode IN in memory N times (default 5);
+ *                                                best MB/s of input, one thread, and the ratio
+ *   its_enc_tool cut IN BLOCK PREFIX             IN cut into PREFIX.000000, PREFIX.000001, ...
  *
  * KIND of a dictionary: 1 formatted, 2 raw content.
  *
@@ -21,6 +26,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #define ITS_TEST_NO_CHECK
 #include "ingot/ingotts/its_enc_internal.h"
@@ -294,15 +300,111 @@ out:
     return r;
 }
 
+/* Every block of in[0..n) encoded at level into out (frames back to back).  Returns bytes or < 0. */
+static int64_t encode_all(its_enc *e, const uint8_t *in, size_t n, size_t block, const its_dict *d,
+                          int level, uint8_t *out)
+{
+    size_t p = 0, at = 0;
+
+    do {
+        size_t len = n - at < block ? n - at : block;
+        int64_t r = its_enc_block(e, in + at, len, d, level, out + p, its_enc_bound(len));
+
+        if (r < 0)
+            return r;
+        p += (size_t)r;
+        at += len;
+    } while (at < n);
+    return (int64_t)p;
+}
+
+static int cmd_enc(int argc, char **argv, int bench)
+{
+    int level = atoi(argv[2]), reps = 1, r = 1;
+    size_t n = 0, block = (size_t)strtoull(argv[bench ? 4 : 5], NULL, 10);
+    const char *dpath = NULL, *dkind = NULL;
+    uint8_t *in = its_test_read(argv[3], &n), *out = NULL;
+    its_dict *dict = NULL;
+    its_enc *e = NULL;
+
+    if (bench && argc >= 6)
+        reps = atoi(argv[5]);
+    if (argc == (bench ? 8 : 8)) {
+        dpath = argv[6];
+        dkind = argv[7];
+    }
+    if (block == 0 || block > ITS_BLOCK_MAX)
+        block = ITS_BLOCK_MAX;
+    size_t nb = n ? (n + block - 1) / block : 1;
+
+    out = malloc(its_enc_bound(block) * nb);
+    e = its_enc_new(level, block);
+    if (!in || !out || !e || (dpath && load_dict(dpath, dkind, &dict))) {
+        fprintf(stderr, "enc: cannot read %s, its dictionary, or allocate\n", argv[3]);
+        goto out;
+    }
+    double best = 0;
+    int64_t len = 0;
+
+    for (int k = 0; k < (reps > 0 ? reps : 1); k++) {
+        struct timespec t0, t1;
+
+        clock_gettime(CLOCK_MONOTONIC, &t0);
+        len = encode_all(e, in, n, block, dict, level, out);
+        clock_gettime(CLOCK_MONOTONIC, &t1);
+        double s = (double)(t1.tv_sec - t0.tv_sec) + (double)(t1.tv_nsec - t0.tv_nsec) * 1e-9;
+        if (s > 0 && (double)n / s / 1e6 > best)
+            best = (double)n / s / 1e6;
+    }
+    if (len < 0) {
+        fprintf(stderr, "enc: %s\n", its_error_name((int)len));
+        goto out;
+    }
+    if (bench)
+        printf("bench level %d %s: %zu -> %lld bytes (ratio %.4f), %.1f MB/s best of %d\n", level,
+               argv[3], n, (long long)len, len ? (double)n / (double)len : 0.0, best, reps);
+    else if (its_test_write(argv[4], out, (size_t)len))
+        goto out;
+    r = 0;
+out:
+    free(in);
+    free(out);
+    its_dict_free(dict);
+    its_enc_free(e);
+    return r;
+}
+
+static int cmd_cut(const char *in_path, size_t block, const char *prefix)
+{
+    size_t n = 0;
+    uint8_t *in = its_test_read(in_path, &n);
+    char path[1024];
+    int r = in && block ? 0 : 1;
+
+    for (size_t at = 0, k = 0; r == 0 && at < n; at += block, k++) {
+        snprintf(path, sizeof(path), "%s.%06zu", prefix, k);
+        r = its_test_write(path, in + at, n - at < block ? n - at : block) ? 1 : 0;
+    }
+    free(in);
+    return r;
+}
+
 int main(int argc, char **argv)
 {
+    if ((argc == 6 || argc == 8) && !strcmp(argv[1], "enc"))
+        return cmd_enc(argc, argv, 0);
+    if ((argc >= 5 && argc <= 8 && argc != 7) && !strcmp(argv[1], "bench"))
+        return cmd_enc(argc, argv, 1);
+    if (argc == 5 && !strcmp(argv[1], "cut"))
+        return cmd_cut(argv[2], (size_t)strtoull(argv[3], NULL, 10), argv[4]);
     if ((argc == 4 || argc == 6) && !strcmp(argv[1], "replay"))
         return cmd_replay(argv[2], argv[3], argc == 6 ? argv[4] : NULL, argc == 6 ? argv[5] : NULL);
     if ((argc == 6 || argc == 8) && !strcmp(argv[1], "synth"))
         return cmd_synth(atoi(argv[2]), (size_t)strtoull(argv[3], NULL, 10),
                          strtoull(argv[4], NULL, 10), argv[5], argc == 8 ? argv[6] : NULL,
                          argc == 8 ? argv[7] : NULL);
-    fprintf(stderr, "usage: its_enc_tool replay IN.zst OUT [DICT KIND] | "
-                    "synth KIND SIZE SEED OUT [DICT KIND]\n");
+    fprintf(stderr, "usage: its_enc_tool replay IN.zst OUT [DICT KIND] | synth KIND SIZE SEED OUT "
+                    "[DICT KIND] | enc LEVEL IN OUT BLOCK [DICT KIND] | bench LEVEL IN BLOCK [N] "
+                    "[DICT KIND] | cut IN BLOCK PREFIX\n");
     return 2;
 }

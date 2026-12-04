@@ -27,8 +27,22 @@ open:   header (80 B) | frame 0 ... frame k-1
   After a crash, `its_shard_reopen` decodes every frame and truncates at the first torn or failing one.
 - Dictionaries are named by the sha256 of the file: formatted (kind 1, with its zstd ID) or raw content (kind
   2, up to 8 MiB).
-- Encoder: level 0 writes raw blocks (valid frames, ratio about 1.0). Levels 1 (fast) and 2 (high) are not
-  built yet; their entropy stage is (below).
+- Encoder: level 0 writes raw blocks (valid frames, ratio about 1.0). Level 1 (fast): per 128 KiB format
+  block a hash + lazy match parse over the block so far, then the entropy stage (below). Level 2 (high) is
+  not built yet. No encoder dictionary search yet (a dictionary still names the frame and, if formatted,
+  seeds the entropy state).
+
+## Level 1 (`its_enc_fast.c`)
+
+- Hash table of 5-byte prefixes (2^17 heads up to 1 MiB blocks, 2^18 above; multiplicative hash of bytes
+  assembled little-endian) with depth-4 chains (4 B per position); positions carry a per-frame base, so
+  stale entries are skipped instead of clearing the table every frame.
+- rep0 tried first at the next position (4 bytes); else the longest chain match (>= 5 bytes, ties to the
+  nearest), then one lazy step: the next position's match wins if 4 x length - log2(offset) beats the
+  current one's by more than 4 (one literal). Matches extend backward over pending literals.
+- Literal runs speed up the scan: the step grows by one per 256 literals since the last match.
+- Mac M4, one thread, 1 MiB blocks: 130-180 MB/s; ratio vs `zstd -3` on the same blocks 0.98 (generated
+  documents) to 1.06 (repository code).
 
 ## Encoder entropy stage (`its_enc_internal.h`)
 
@@ -100,9 +114,9 @@ make -C ingot its2-asan      # v2 suites under ASan + UBSan
 make -C ingot its2-tsan      # 8 threads decoding one shard under TSan
 sh ingot/tests/fuzz_its_shard.sh 1800 4    # v2 container libFuzzer, 4 jobs x 30 min
 sh ingot/tests/its_container_mutants.sh       # every container mutant must fail a test
-make -C ingot its-enc-test   # entropy stage: C suite, CLI sequence replay, oracle, golden hashes
+make -C ingot its-enc-test   # entropy stage + level 1: C suites, CLI replay, oracle, ratio floor, golden
 make -C ingot its-enc-fuzz && (cd ingot/build && ITS_FUZZ_DATA=../tests/data ./fuzz_its_enc CORPUS)
-sh ingot/tests/its_enc_mutants.sh             # every entropy-stage mutant must fail a test
+sh ingot/tests/its_enc_mutants.sh             # every encoder mutant must fail a test
 ```
 
 - Round trip (`tests/test_its_zstd.sh`): text, code, a binary, random, zeros, small-delta integers, runs,
@@ -128,3 +142,8 @@ sh ingot/tests/its_enc_mutants.sh             # every entropy-stage mutant must 
   `tests/data/its_enc_golden.sha256`; every literal type, stream count and sequence mode is chosen somewhere.
   Sequence replay: CLI frames (levels 1-22, no / raw / formatted dictionary) re-encoded from their own parse
   decode in both decoders, and our block bytes never exceed the CLI's in total.
+- Level 1 (`tests/test_its_enc_fast.c`, `test_its_enc_fast.sh`): frames of generated, repository and edge
+  inputs (empty to 16 MiB; 128 KiB, 1 and 4 MiB blocks; no / raw / formatted dictionary) decode in ours
+  (through `its_block_decode`) and in the CLI; ratio at least 0.9 x `zstd -3` on text, code and documents;
+  the same bytes from a fresh, a reused and a wrapped context, from 1 and 8 threads, and at -O0 and -O2;
+  sha256 in `tests/data/its_enc_fast_golden.sha256`.
