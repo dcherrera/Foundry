@@ -727,6 +727,13 @@ test-kvq4-scale: cuda/tests/test_kvq4_scale
 cuda/tests/test_kvq4_scale: cuda/tests/test_kvq4_scale.c cuda/fc_cuda.c cuda/fc_cuda.h cuda/fc_cuda_ptx.h
 	$(CC) $(CFLAGS) -o $@ cuda/tests/test_kvq4_scale.c cuda/fc_cuda.c -lm -ldl
 
+# Hyper-connection mixer + combine vs a host reference, launch count, timing (ONE K80 die).
+test-hyper-conn: cuda/tests/test_hyper_conn
+	./cuda/tests/test_hyper_conn
+
+cuda/tests/test_hyper_conn: cuda/tests/test_hyper_conn.c cuda/fc_cuda.c cuda/fc_cuda.h cuda/fc_cuda_ptx.h
+	$(CC) $(CFLAGS) -o $@ cuda/tests/test_hyper_conn.c cuda/fc_cuda.c -lm -ldl
+
 # The micro-bench / bit-exact verifier the parity method above is taken from.
 cuda/tests/bench_matvec: cuda/tests/bench_matvec.c cuda/fc_cuda.c cuda/fc_cuda.h cuda/fc_cuda_ptx.h
 	$(CC) $(CFLAGS) -o $@ cuda/tests/bench_matvec.c cuda/fc_cuda.c -lm -ldl
@@ -758,6 +765,8 @@ test-cuda-multi:
 test-moe-expert-quants:
 	@echo "CUDA disabled. Build with USE_CUDA=1 to enable."
 test-kvq4-scale:
+	@echo "CUDA disabled. Build with USE_CUDA=1 to enable."
+test-hyper-conn:
 	@echo "CUDA disabled. Build with USE_CUDA=1 to enable."
 endif
 
