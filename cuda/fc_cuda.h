@@ -1765,6 +1765,84 @@ void fc_call_census_enable(int on);
 void fc_call_census_read(fc_call_census *out);
 
 /* ================================================================
+ * Hyper-connection residual (hyper_conn.cu)
+ *
+ * The residual is hc streams of n_embd floats per token, X [n][hc][n_embd]. One gated mixer:
+ *   Xn = per-stream RMS norm of X * gamma;  lo = silu(D Xn / hc);  inject = J Xn / hc;
+ *   m  = mean over streams of sigmoid(U lo)_s * Xn_s
+ * and combine(X, y, inject): X_s += 2 * sigmoid(inject_s) * y. The head mixer has no J.
+ * ================================================================ */
+
+/** Shape of one mixer. hc is 1..4; eps is the RMS norm epsilon. */
+typedef struct {
+    int n_embd, hc, low_rank;
+    float eps;
+} fc_hc_dims;
+
+/** One mixer's weights, GGUF rows as stored (not repacked). wtype is the GGUF type id of
+ * down, inject and up: 30 (BF16) or 0 (F32). The merged [D ; J] tensor is passed as two
+ * views of one buffer (fc_buffer_offset_view): down = its first low_rank rows, inject = the
+ * rest. Strides are bytes per row. */
+typedef struct {
+    fc_buffer *gamma;   /* [hc * n_embd] f32 */
+    fc_buffer *down;    /* [low_rank][hc * n_embd] */
+    fc_buffer *inject;  /* [hc][hc * n_embd], or NULL for the head mixer */
+    fc_buffer *up;      /* [hc * n_embd][low_rank] */
+    int wtype;
+    int down_stride;    /* down and inject */
+    int up_stride;
+} fc_hc_weights;
+
+/** Activations of one mixer call over n tokens (all f32, token-major). */
+typedef struct {
+    fc_buffer *X;            /* [n][hc * n_embd] residual in */
+    fc_buffer *y;            /* [n][n_embd] previous block output to combine first, or NULL */
+    fc_buffer *inject_prev;  /* [n][hc] that block's inject logits; required with y */
+    fc_buffer *X_out;        /* [n][hc * n_embd] combined residual (with y), or NULL to drop;
+                                must not alias X */
+    fc_buffer *m;            /* [n][n_embd] out: the block input */
+    fc_buffer *inject;       /* [n][hc] out: inject logits; NULL iff weights have no inject */
+    fc_buffer *xn;           /* [n][hc * n_embd] scratch (Xn) */
+    fc_buffer *lo;           /* [n][low_rank] scratch */
+} fc_hc_io;
+
+/**
+ * Are the hyper-connection kernels loaded on ctx? Probe before routing a model here.
+ *
+ * Thread-safe: yes. Reentrant: yes. Signal-safe: no
+ */
+int fc_hc_available_ctx(fc_cuda_ctx *ctx);
+
+/**
+ * One gated mixer over n tokens on ctx's stream, optionally preceded by the previous block's
+ * combine (io->y != NULL), fused into the first launch: X_out = combine(X, y, inject_prev),
+ * then the mixer runs on X_out. One token takes exactly two launches, so a decode layer's
+ * mixers are four: mix(attn, combining the previous MoE output), block, mix(ffn, combining
+ * the block output), MoE. A batch (n > 1, hc * n_embd a multiple of 1024, 16-byte rows)
+ * takes three, reading each weight once per 8 tokens. Each token's results are
+ * bit-identical whatever n is.
+ *
+ * @param n  tokens, 1..65535
+ * @return   0 when launched; -1 (stderr) on a missing kernel, bad shape, weight type,
+ *           undersized buffer or launch error
+ *
+ * Thread-safe: no (ctx's stream). Reentrant: no. Signal-safe: no
+ */
+int fc_hc_mix_ctx(fc_cuda_ctx *ctx, const fc_hc_dims *dims, const fc_hc_weights *w,
+                  const fc_hc_io *io, int n);
+
+/**
+ * Standalone combine, one launch: X[t][s] += 2 * sigmoid(inject[t][s]) * y[t] in place.
+ * For a residual that changes between a combine and the next mixer (the PLE layer).
+ *
+ * @return 0 when launched; -1 (stderr) as fc_hc_mix_ctx
+ *
+ * Thread-safe: no (ctx's stream). Reentrant: no. Signal-safe: no
+ */
+int fc_hc_combine_ctx(fc_cuda_ctx *ctx, const fc_hc_dims *dims, fc_buffer *X, fc_buffer *y,
+                      fc_buffer *inject, int n);
+
+/* ================================================================
  * Synchronization
  *
  * CUDA operations are asynchronous by default. Call fc_sync()
