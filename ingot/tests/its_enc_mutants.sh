@@ -2,12 +2,14 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright (C) 2026 David (Corey) Herrera
 #
-# Prove the IngotTS encoder tests can fail: build each mutant of the entropy stage or the level-1
-# match finder in a scratch copy (ingot/build/mut_enc/), then run the C suites (test_its_enc,
-# test_its_enc_fast) and the CLI scripts (test_its_enc.sh: replay / oracle / golden;
-# test_its_enc_fast.sh: oracle / ratio floor / golden / -O0).  Every mutant must be caught: a broken stream fails a round trip, a
-# changed tie rule fails the golden hashes, a mutant that only loses ratio fails the ratio floor.
-#   Usage: sh ingot/tests/its_enc_mutants.sh       (ITS_MUT_ONLY=its_enc_fast.c: only that file's mutants)
+# Prove the IngotTS encoder tests can fail: build each mutant of the entropy stage, the level-1
+# match finder or the dictionary index in a scratch copy (ingot/build/mut_enc/), then run the C
+# suites (test_its_enc, test_its_enc_fast, test_its_enc_dict) and the CLI scripts (test_its_enc.sh:
+# replay / oracle / golden; test_its_enc_fast.sh and test_its_enc_dict.sh: oracle / ratio floor /
+# golden / -O0).  Every mutant must be caught: a broken stream fails a round trip, a changed tie
+# rule fails the golden hashes, a mutant that only loses ratio fails the ratio floor.
+#   Usage: sh ingot/tests/its_enc_mutants.sh   (ITS_MUT_ONLY="its_enc_fast.c its_enc_dict.c": only
+#          those files' mutants; space-separated globs)
 set -u
 cd "$(dirname "$0")/.." || exit 2
 M=build/mut_enc
@@ -42,19 +44,37 @@ its_enc_fast.c@    f->base = f->next;@    f->base = 1;
 its_enc_fast.c@gain(n2.len, n2.off) > gain(m.len, m.off) + 4@gain(n2.len, n2.off) > gain(m.len, m.off)
 its_enc_fast.c@        itse_rep_update(rep, m.off, (uint32_t)(at - anchor));@
 its_enc_fast.c@for (size_t p = pos + 1; p < at + m.len && p <= last; p++)@for (size_t p = at + 2; p < at + m.len && p <= last; p++)
-its_enc_fast.c@    return (uint32_t)((v << 24) * FAST_PRIME >> (64 - log));@    return (uint32_t)((v << 16) * FAST_PRIME >> (64 - log));
-its_enc_fast.c@    if (rep0 > pos || room < FAST_REP_MIN)@    if (room < FAST_REP_MIN)
+its_enc_internal.h@    return (uint32_t)((v << 24) * ITSE_HASH_PRIME >> (64 - log));@    return (uint32_t)((v << 16) * ITSE_HASH_PRIME >> (64 - log));
 its_enc_fast.c@    if ((uint64_t)f->next + (uint64_t)len + 1 >= UINT32_MAX) {@    if (0) {
 its_enc_fast.c@        if (n > m.len) {@        if (n >= m.len) {
 its_enc_fast.c@            pos += 1 + ((pos - anchor) >> FAST_SKIP);@            pos += 2 + ((pos - anchor) >> FAST_SKIP);
-its_enc.c@    itse_fast_frame(e->fast, len);@'
+its_enc.c@    itse_fast_frame(e->fast, len);@
+its_enc_fast.c@#define FAST_DICT_BELOW 8 @#define FAST_DICT_BELOW 5 
+its_enc_fast.c@gain(dm[i].len, dm[i].off) > gain(m.len, m.off)@dm[i].len > m.len
+its_enc_fast.c@            m = (fast_match){dm[i].len, dm[i].off};@            m = (fast_match){dm[i].len, dm[i].off + 1};
+its_enc_fast.c@    f->hash_log = len <= (1u << 20) ? 17 : 18;@
+its_enc_dict.c@    return key[k] < x->content[dp + k] ? -1 : 1;@    return key[k] < x->content[dp + k] ? 1 : -1;
+its_enc_dict.c@        out[k++] = (itse_match){top, (uint32_t)(pos + x->len - near)};@        out[k++] = (itse_match){top, (uint32_t)(pos + x->len - near + 1)};
+its_enc_dict.c@if (len_at[i] >= top && dp_at[i] >= near)@if (len_at[i] >= top && near == 0)
+its_enc_dict.c@    for (size_t i = lo; i > first && lo - i < scan; i--)@    for (size_t i = lo; i > first && lo - i < 0; i--)
+its_enc_sais.c@    sa[bkt[chr(t, cs, n - 1)]++] = n - 1;@
+its_enc_sais.c@        if (prev == EMPTY || !lms_equal(t, cs, ty, n, prev, pos)) {@        if (prev == EMPTY) {
+its_enc_sais.c@    if (names < n1) {@    if (0) {
+its_enc_internal.h@    return k == n && n < room ? k + itse_common(src + pos + k, src, room - k) : k;@    return k;
+its_enc_internal.h@k + itse_common(src + pos + k, src, room - k)@k + itse_common(src + pos + k, src + 1, room - k)
+its_enc_internal.h@    return itse_dict_common(src, pos, x, x->len - (off - pos), room);@    return itse_dict_common(src, pos, x, x->len - (off - pos) + 1, room);
+its_enc_internal.h@src[p] == x->content[x->len - (off - p)]@src[p] == x->content[x->len - (off - p) - 1]
+its_dict.c@    if (max_level >= ITS_LEVEL_FAST) {@    if (max_level > ITS_LEVEL_FAST) {
+its_enc.c@ ||\n        (dict && level >= ITS_LEVEL_FAST && level > dict->max_level))@)'
 
 SRC="$M/root/ingot/ingotts/its_sha256.c $M/root/ingot/ingotts/its_container_format.c
      $M/root/ingot/ingotts/its_dict.c $M/root/ingot/ingotts/its_enc.c $M/root/ingot/ingotts/its_block.c
      $M/root/ingot/ingotts/its_enc_fse.c $M/root/ingot/ingotts/its_enc_huf.c
      $M/root/ingot/ingotts/its_enc_literals.c $M/root/ingot/ingotts/its_enc_seq.c
      $M/root/ingot/ingotts/its_enc_block.c $M/root/ingot/ingotts/its_enc_fast.c
-     $M/root/ingot/ingotts/its_zstd_frame.c $M/root/ingot/ingotts/its_zstd_entropy.c
+     $M/root/ingot/ingotts/its_enc_dict.c $M/root/ingot/ingotts/its_enc_sais.c
+     $M/root/ingot/ingotts/its_shard_read.c
+     $M/root/ingot/ingotts/its_shard_write.c $M/root/ingot/ingotts/its_zstd_frame.c $M/root/ingot/ingotts/its_zstd_entropy.c
      $M/root/ingot/ingotts/its_zstd_literals.c $M/root/ingot/ingotts/its_xxh64.c"
 SEQ="$M/root/ingot/ingotts/its_zstd_seq.c"
 
@@ -69,6 +89,7 @@ build() {
     rm -f "$M"/bin_*
     $CC $CFLAGS -o "$M/bin_test_its_enc" tests/test_its_enc.c $SRC $SEQ 2>/dev/null &&
         $CC $CFLAGS -o "$M/bin_test_its_enc_fast" tests/test_its_enc_fast.c $SRC $SEQ -lpthread 2>/dev/null &&
+        $CC $CFLAGS -o "$M/bin_test_its_enc_dict" tests/test_its_enc_dict.c $SRC $SEQ -lpthread 2>/dev/null &&
         $CC $CFLAGS -o "$M/bin_its_enc_tool" tests/its_enc_tool.c $SRC 2>/dev/null &&
         $CC $(echo "$CFLAGS" | sed 's/-O2/-O0/') -o "$M/bin_its_enc_tool_O0" tests/its_enc_tool.c $SRC 2>/dev/null
 }
@@ -78,10 +99,14 @@ suites() {
     n=0
     "$M/bin_test_its_enc" tests/data >/dev/null 2>&1 || n=$((n + 1))
     "$M/bin_test_its_enc_fast" tests/data >/dev/null 2>&1 || n=$((n + 1))
+    mkdir -p "$M/work"
+    "$M/bin_test_its_enc_dict" tests/data "$M/work" >/dev/null 2>&1 || n=$((n + 1))
     ITS_ENC_TOOL="$M/bin_its_enc_tool" ITS_ENC_CORPUS="$M/corpus" sh tests/test_its_enc.sh \
         > "$M/last.log" 2>&1 || n=$((n + 1))
     ITS_ENC_TOOL="$M/bin_its_enc_tool" ITS_ENC_TOOL_O0="$M/bin_its_enc_tool_O0" \
         ITS_FAST_CORPUS="$M/fcorpus" sh tests/test_its_enc_fast.sh >> "$M/last.log" 2>&1 || n=$((n + 1))
+    ITS_ENC_TOOL="$M/bin_its_enc_tool" ITS_ENC_TOOL_O0="$M/bin_its_enc_tool_O0" \
+        ITS_DICT_CORPUS="$M/dcorpus" sh tests/test_its_enc_dict.sh >> "$M/last.log" 2>&1 || n=$((n + 1))
     echo $n
 }
 
@@ -95,7 +120,11 @@ base=$(suites)
 printf '%s\n' "$MUTANTS" > "$M/list"
 while IFS='@' read -r file old new; do
     total=$((total + 1))
-    case "$file" in ${ITS_MUT_ONLY:-*}) ;; *) total=$((total - 1)); continue ;; esac
+    keep=0
+    set -f
+    for g in ${ITS_MUT_ONLY:-*}; do case "$file" in $g) keep=1 ;; esac; done
+    set +f
+    [ $keep = 1 ] || { total=$((total - 1)); continue; }
     fresh
     OLD=$old NEW=$new perl -0pi -e '$o = $ENV{OLD}; $o =~ s/\\n/\n/g; $w = $ENV{NEW}; $w =~ s/\\n/\n/g;
         $n = s/\Q$o\E/$w/; die "pattern not found\n" unless $n' "$M/root/ingot/ingotts/$file" ||

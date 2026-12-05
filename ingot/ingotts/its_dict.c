@@ -3,13 +3,14 @@
 /**
  * @file   its_dict.c
  * @brief  IngotTS dictionaries: formatted (kind 1, zstd ID) or raw content (kind 2), named by the
- *         sha256 of the dictionary file.  One object serves decode (and, later, encode).
+ *         sha256 of the dictionary file.  One object serves decode and, prepared for level 1 or
+ *         higher, encode (its content index, its_enc_dict.c).
  *
  * @status Active
  * @issues None
- * @todo   Encoder indexes for levels 1-2 (built here once those levels exist).
+ * @todo   None
  */
-#include "ingot/ingotts/its_container_internal.h"
+#include "ingot/ingotts/its_enc_internal.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -40,6 +41,14 @@ int its_dict_new(const void *buf, size_t len, int kind, int max_level, its_dict 
         free(d);
         return rc == ITS_ZSTD_ENOMEM ? ITS_ENOMEM : rc;
     }
+    if (max_level >= ITS_LEVEL_FAST) {
+        d->index = itse_dindex_new(d->zd->content, d->zd->content_len);
+        if (!d->index) {
+            its_zstd_dict_free(d->zd);
+            free(d);
+            return ITS_ENOMEM;
+        }
+    }
     d->kind = kind;
     d->max_level = max_level;
     d->id = its_zstd_dict_id(d->zd);
@@ -68,6 +77,7 @@ void its_dict_free(its_dict *d)
 {
     if (!d)
         return;
+    itse_dindex_free(d->index);
     its_zstd_dict_free(d->zd);
     free(d);
 }

@@ -40,18 +40,20 @@ ITS_HDR := ingotts/its_zstd.h ingotts/its_zstd_internal.h
 # IngotTS v2 container + level-0 encoder (ingotts.h).  `make its2-test` runs the C suites, the
 # crash and thread tests and the zstd-CLI oracle (tests/test_its_container.sh); its2-asan,
 # its2-tsan and its2-fuzz as above.  The C suites also run in `make test` (no CLI needed).
-# Encoder (its_enc_*.c: entropy stage, level 1): `make its-enc-test` runs the C suites, the zstd-CLI
-# sequence replay + oracle (tests/test_its_enc.sh) and the level-1 oracle, ratio floor and golden
-# hashes (tests/test_its_enc_fast.sh); its-enc-fuzz builds the encoder fuzz harness.
+# Encoder (its_enc_*.c: entropy stage, level 1, dictionary index): `make its-enc-test` runs the C
+# suites, the zstd-CLI sequence replay + oracle (tests/test_its_enc.sh), the level-1 oracle, ratio
+# floor and golden hashes (tests/test_its_enc_fast.sh) and the dictionary oracle
+# (tests/test_its_enc_dict.sh); its-enc-fuzz builds the encoder fuzz harness.
 ITS_ENC_SRC := ingotts/its_enc_fse.c ingotts/its_enc_huf.c ingotts/its_enc_literals.c \
-               ingotts/its_enc_seq.c ingotts/its_enc_block.c ingotts/its_enc_fast.c
+               ingotts/its_enc_seq.c ingotts/its_enc_block.c ingotts/its_enc_fast.c \
+               ingotts/its_enc_dict.c ingotts/its_enc_sais.c
 ITS2_SRC := ingotts/its_sha256.c ingotts/its_container_format.c ingotts/its_dict.c \
             ingotts/its_enc.c ingotts/its_block.c ingotts/its_shard_read.c ingotts/its_shard_write.c \
             $(ITS_ENC_SRC)
 ITS2_HDR := ingotts/ingotts.h ingotts/its_container_internal.h ingotts/its_enc_internal.h \
             tests/its_test_util.h tests/its_enc_test_util.h $(ITS_HDR)
 ITS2_TESTS := test_its_container test_its_shard_rw test_its_crash test_its_threads test_its_enc \
-              test_its_enc_fast
+              test_its_enc_fast test_its_enc_dict
 ITS2_BINS := $(B)/its_v2_tool $(addprefix $(B)/,$(ITS2_TESTS))
 TSAN := -O1 -g -fsanitize=thread
 SAN := -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer
@@ -100,7 +102,7 @@ $(ITS2_BINS): $(B)/%: tests/%.c $(ITS2_SRC) $(ITS_SRC) $(ITS2_HDR) | $(B)
 $(B)/%_asan: tests/%.c $(ITS2_SRC) $(ITS_SRC) $(ITS2_HDR) | $(B)
 	$(CC) $(subst -O2,,$(CFLAGS)) $(SAN) -o $@ $< $(ITS2_SRC) $(ITS_SRC) $(LDLIBS)
 
-$(B)/test_its_threads_tsan: tests/test_its_threads.c $(ITS2_SRC) $(ITS_SRC) $(ITS2_HDR) | $(B)
+$(B)/%_tsan: tests/%.c $(ITS2_SRC) $(ITS_SRC) $(ITS2_HDR) | $(B)
 	$(CC) $(subst -O2,,$(CFLAGS)) $(TSAN) -o $@ $< $(ITS2_SRC) $(ITS_SRC) $(LDLIBS)
 
 $(B)/fuzz_its_shard: tests/fuzz_its_shard.c $(ITS2_SRC) $(ITS_SRC) $(ITS2_HDR) | $(B)
@@ -123,8 +125,11 @@ $(B)/fuzz_its_enc: tests/fuzz_its_enc.c $(ITS2_SRC) $(ITS_SRC) $(ITS2_HDR) | $(B
 its-enc-test: its its2 $(B)/its_enc_tool $(B)/its_enc_tool_O0
 	./$(B)/test_its_enc tests/data
 	./$(B)/test_its_enc_fast tests/data
+	mkdir -p $(B)/its2_work
+	./$(B)/test_its_enc_dict tests/data $(B)/its2_work
 	./tests/test_its_enc.sh
 	./tests/test_its_enc_fast.sh
+	./tests/test_its_enc_dict.sh
 
 its-enc-fuzz: $(B)/fuzz_its_enc
 
@@ -137,17 +142,19 @@ its2-test: its2
 	./tests/test_its_container.sh
 
 its2-asan: $(B)/test_its_container_asan $(B)/test_its_shard_rw_asan $(B)/test_its_crash_asan \
-           $(B)/test_its_enc_asan $(B)/test_its_enc_fast_asan
+           $(B)/test_its_enc_asan $(B)/test_its_enc_fast_asan $(B)/test_its_enc_dict_asan
 	mkdir -p $(B)/its2_work
 	./$(B)/test_its_enc_asan tests/data
 	./$(B)/test_its_enc_fast_asan tests/data
+	./$(B)/test_its_enc_dict_asan tests/data $(B)/its2_work
 	./$(B)/test_its_container_asan tests/data $(B)/its2_work
 	./$(B)/test_its_shard_rw_asan tests/data $(B)/its2_work
 	./$(B)/test_its_crash_asan $(B)/its2_work 4 3
 
-its2-tsan: $(B)/test_its_threads_tsan
+its2-tsan: $(B)/test_its_threads_tsan $(B)/test_its_enc_dict_tsan
 	mkdir -p $(B)/its2_work
 	./$(B)/test_its_threads_tsan $(B)/its2_work
+	./$(B)/test_its_enc_dict_tsan tests/data $(B)/its2_work
 
 its2-fuzz: $(B)/fuzz_its_shard
 
@@ -173,11 +180,12 @@ $(B)/bench_ingot_plain_blocks: tests/bench_ingot_plain_blocks.c $(LIB_SRC) $(HEA
 	$(CC) $(CFLAGS) -o $@ $< $(LIB_SRC) $(LDLIBS)
 
 test: $(TESTS) $(B)/ingot $(B)/test_its_zstd $(B)/test_its_container $(B)/test_its_shard_rw \
-      $(B)/test_its_enc $(B)/test_its_enc_fast
+      $(B)/test_its_enc $(B)/test_its_enc_fast $(B)/test_its_enc_dict
 	./$(B)/test_its_zstd
 	./$(B)/test_its_enc tests/data
 	./$(B)/test_its_enc_fast tests/data
 	mkdir -p $(B)/its2_work
+	./$(B)/test_its_enc_dict tests/data $(B)/its2_work
 	./$(B)/test_its_container tests/data $(B)/its2_work
 	./$(B)/test_its_shard_rw tests/data $(B)/its2_work
 	./$(B)/test_ingot_rans

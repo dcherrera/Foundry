@@ -10,7 +10,9 @@
  *         which must be no bigger than raw blocks with the same cuts and decode, in our decoder,
  *         back to the content.  The first byte picks no dictionary, the golden raw one, or the
  *         golden formatted one; with its top bit set the rest of the input is instead one block
- *         for level 1 (its_enc_block), checked the same way through its_block_decode.
+ *         for level 1 (its_enc_block), checked the same way through its_block_decode (bit 6 with a
+ *         dictionary: the block splices in slices of the dictionary's content, so level 1 matches
+ *         into it).
  *
  *   ITS_FUZZ_DATA=ingot/tests/data ingot/build/fuzz_its_enc CORPUS_DIR -max_total_time=N
  *
@@ -50,7 +52,7 @@ static its_dict *load(const char *dir, const char *name, int kind)
         return NULL;
     n = fread(buf, 1, sizeof(buf), f);
     fclose(f);
-    return its_dict_new(buf, n, kind, 0, &d) == 0 ? d : NULL;
+    return its_dict_new(buf, n, kind, ITS_LEVEL_FAST, &d) == 0 ? d : NULL;
 }
 
 int LLVMFuzzerInitialize(int *argc, char ***argv)
@@ -82,15 +84,42 @@ static uint32_t take(const uint8_t *d, size_t size, size_t *at, unsigned bytes)
     return v;
 }
 
-/* The input after two bytes as one level-1 block. */
+/* Content from the input after two bytes and slices of the dictionary's content: per step a control
+ * byte, up to 32 input bytes, then 5-132 bytes of the content from an offset the input picks.
+ * @return the content length */
+static size_t splice(const uint8_t *data, size_t size, const its_dict *dict)
+{
+    const uint8_t *dc = dict->zd->content;
+    size_t dlen = dict->zd->content_len, at = 2, n = 0;
+
+    while (at < size && n < CONTENT_MAX - 200) {
+        uint32_t c = take(data, size, &at, 1), off = take(data, size, &at, 2);
+        size_t len = 5 + (c >> 1 & 127);
+
+        for (uint32_t i = 0; i < (c & 1) * 32 && at < size; i++)
+            content[n++] = data[at++];
+        for (size_t i = 0; i < len && dlen; i++)
+            content[n++] = dc[(off + i) % dlen];
+    }
+    return n;
+}
+
+/* The input after two bytes as one level-1 block, or (data[0] bit 6, with a dictionary) spliced
+ * with dictionary slices. */
 static int level1(const uint8_t *data, size_t size)
 {
     const its_dict *dict = data[0] % 3 ? dicts[data[0] % 3 - 1] : NULL;
+    const uint8_t *src = data + 2;
     size_t n = size - 2 < CONTENT_MAX ? size - 2 : CONTENT_MAX;
-    int64_t flen = its_enc_block(enc1, data + 2, n, dict, ITS_LEVEL_FAST, frame, its_enc_bound(n));
+
+    if ((data[0] & 0x40) && dict) {
+        n = splice(data, size, dict);
+        src = content;
+    }
+    int64_t flen = its_enc_block(enc1, src, n, dict, ITS_LEVEL_FAST, frame, its_enc_bound(n));
     int r = flen > 0 ? its_block_decode(dctx, frame, (size_t)flen, dict, back, n) : (int)flen;
 
-    if (flen <= 0 || (size_t)flen > its_enc_bound(n) || r || memcmp(back, data + 2, n)) {
+    if (flen <= 0 || (size_t)flen > its_enc_bound(n) || r || memcmp(back, src, n)) {
         fprintf(stderr, "fuzz_its_enc: level 1, %zu bytes: frame %lld, decode %s\n", n,
                 (long long)flen, its_error_name(r));
         abort();
