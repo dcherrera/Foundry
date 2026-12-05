@@ -3,6 +3,9 @@
 /**
  * @file   hyper_conn.cu
  * @brief  Hyper-connection residual: gated stream mixer and combine, two launches per mixer.
+ * @status None
+ * @issues None
+ * @todo   None
  *
  * The residual is hc streams of n_embd (X, [hc][e], fp32). One mixer is
  *     Xn  = groupRMS(X) * gamma              per-stream RMS norm, then the hc*e gamma
@@ -35,10 +38,6 @@
  *
  * Target sm_37: __shfl_down (no _sync forms), dynamic shared memory, no local arrays (the
  * stream/token/chunk loops are unrolled to compile-time bounds and predicated).
- *
- * @status None
- * @issues None
- * @todo   None
  */
 
 #define FC_HC_MAX_STREAMS 4
