@@ -215,7 +215,7 @@ static __device__ __forceinline__ uint64_t live_or_last(uint64_t w, uint64_t lau
 /* One warp per block, the block's table in shared memory (one copy per thread block when its
  * warps share a group, else one per warp). Matvec: cols % 32 == 0 and blocks start at multiples
  * of 32, so a step lies in one row; the warp tracks that row and column (no division per step). */
-extern "C" __global__ void ingot_cuda_plain(const ingot_cuda_params *__restrict__ p) {
+static __device__ __forceinline__ void plain_body(const ingot_cuda_params *__restrict__ p) {
     extern __shared__ unsigned long long shared_tables[];
     const uint32_t lane = threadIdx.x & 31, wi = threadIdx.x >> 5, warps = blockDim.x >> 5;
     const uint64_t warp = (uint64_t)blockIdx.x * warps + wi;
@@ -283,6 +283,17 @@ extern "C" __global__ void ingot_cuda_plain(const ingot_cuda_params *__restrict_
     status = group_or(status, 32);
     if (lane == 0)
         ((uint32_t *)(uintptr_t)p->status)[b] = status;
+}
+
+extern "C" __global__ void ingot_cuda_plain(const ingot_cuda_params *__restrict__ p) {
+    plain_body(p);
+}
+
+/* gridDim.y plain decodes in one launch, params block blockIdx.y of p[] (an MoE layer's gate, up
+ * and down experts: one launch pays the per-block chain latency once instead of three times).
+ * Warps past a params block's launch_blocks exit, so the blocks may differ in size. */
+extern "C" __global__ void ingot_cuda_plain_y(const ingot_cuda_params *__restrict__ p) {
+    plain_body(p + blockIdx.y);
 }
 
 /* Expert residency route (ingot_cuda_expert_route) on the device: one thread, so a step's

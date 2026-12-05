@@ -21,11 +21,10 @@ struct ingot_fc {
     fc_module *mod;
 };
 
-/** One matrix: its image and status on the device, and one params block per routed-id count. */
+/** One matrix: its image and status on the device. */
 typedef struct {
     fc_buffer *image;
     fc_buffer *status;
-    fc_buffer *params;  /* [ring_slots] ingot_cuda_params: entry n - 1 launches n pairs */
     uint64_t block_count;
     uint32_t blocks_per_group;
     uint32_t shared;
@@ -37,6 +36,8 @@ struct ingot_fc_experts {
     fc_buffer *map;
     fc_buffer *list;    /* [ring_slots] (group, slot) pairs, written by the route */
     fc_buffer *count;   /* u32: the last step's distinct coded experts */
+    fc_buffer *params;  /* [ring_slots][3] ingot_cuda_params: row n - 1 decodes n pairs of
+                           gate, up and down in one ingot_cuda_plain_y launch */
     uint32_t n_expert, ring, ring_slots;
     uint64_t device_bytes;
 };
@@ -47,7 +48,7 @@ int ingot_fc_open(fc_cuda_ctx *ctx, const char *ptx, ingot_fc **out) {
         return -INGOT_ENOMEM;
     k->ctx = ctx;
     k->mod = fc_module_load_ctx(ctx, ptx);
-    if (!k->mod || !fc_module_has(k->mod, "ingot_cuda_plain") ||
+    if (!k->mod || !fc_module_has(k->mod, "ingot_cuda_plain_y") ||
         !fc_module_has(k->mod, "ingot_cuda_route")) {
         ingot_fc_close(k);
         return -INGOT_EIO;
@@ -83,8 +84,9 @@ static fc_buffer *device_copy(fc_cuda_ctx *ctx, const void *src, size_t bytes, u
     return b;
 }
 
-static int matrix_create(ingot_fc_experts *x, const ingot_fc_matrix *in, uint64_t coded,
-                         fc_matrix *m) {
+/* Upload matrix mi's image; fill its column of the params table all[ring_slots][3]. */
+static int matrix_create(ingot_fc_experts *x, const ingot_fc_matrix *in, uint64_t coded, int mi,
+                         ingot_cuda_params *all, fc_matrix *m) {
     fc_cuda_ctx *ctx = x->k->ctx;
     const ingot_entry *e = in->entry;
     if (!e || e->mode != INGOT_MODE_PLAIN || e->ndim != 3 || e->shape[0] != coded || !in->out)
@@ -101,24 +103,21 @@ static int matrix_create(ingot_fc_experts *x, const ingot_fc_matrix *in, uint64_
     m->image = device_copy(ctx, img.image, img.image_bytes, &x->device_bytes);
     m->block_count = img.params.block_count;
     m->status = device_copy(ctx, NULL, m->block_count * sizeof(uint32_t), &x->device_bytes);
-    ingot_cuda_params *all = calloc(x->ring_slots, sizeof(*all));
-    rc = m->image && m->status && all ? 0 : -INGOT_ENOMEM;
+    rc = m->image && m->status ? 0 : -INGOT_ENOMEM;
     for (uint32_t i = 0; !rc && i < x->ring_slots; i++) {
-        ingot_cuda_image_params(&img, fc_buffer_device_address(m->image), &all[i]);
-        all[i].flags = INGOT_CUDA_STORE;
-        all[i].out = fc_buffer_device_address(in->out);
-        all[i].status = fc_buffer_device_address(m->status);
-        all[i].group_list = fc_buffer_device_address(x->list);
-        all[i].launch_blocks = (uint64_t)(i + 1) * all[i].blocks_per_group;
+        ingot_cuda_params *p = &all[(size_t)i * INGOT_FC_MATRICES + mi];
+        ingot_cuda_image_params(&img, fc_buffer_device_address(m->image), p);
+        p->flags = INGOT_CUDA_STORE;
+        p->out = fc_buffer_device_address(in->out);
+        p->status = fc_buffer_device_address(m->status);
+        p->group_list = fc_buffer_device_address(x->list);
+        p->launch_blocks = (uint64_t)(i + 1) * p->blocks_per_group;
     }
     if (!rc) {
-        m->blocks_per_group = (uint32_t)all[0].blocks_per_group;
-        m->shared = ingot_cuda_table_slots(&all[0], INGOT_CUDA_PLAIN_WARPS) *
-                    all[0].table_slot_bytes;
-        m->params = device_copy(ctx, all, x->ring_slots * sizeof(*all), &x->device_bytes);
-        rc = m->params ? 0 : -INGOT_ENOMEM;
+        m->blocks_per_group = (uint32_t)all[mi].blocks_per_group;
+        m->shared = ingot_cuda_table_slots(&all[mi], INGOT_CUDA_PLAIN_WARPS) *
+                    all[mi].table_slot_bytes;
     }
-    free(all);
     ingot_cuda_image_free(&img);
     return rc;
 }
@@ -146,8 +145,18 @@ int ingot_fc_experts_create(ingot_fc *k, const ingot_fc_matrix m[INGOT_FC_MATRIC
     x->list = device_copy(k->ctx, NULL, 2 * ring_slots * sizeof(uint32_t), &x->device_bytes);
     x->count = device_copy(k->ctx, NULL, sizeof(uint32_t), &x->device_bytes);
     int rc = x->map && x->list && x->count ? 0 : -INGOT_ENOMEM;
+    ingot_cuda_params *all =
+        coded ? calloc((size_t)ring_slots * INGOT_FC_MATRICES, sizeof(*all)) : NULL;
+    if (!rc && coded && !all)
+        rc = -INGOT_ENOMEM;
     for (int i = 0; !rc && coded && i < INGOT_FC_MATRICES; i++)
-        rc = matrix_create(x, &m[i], coded, &x->m[i]);
+        rc = matrix_create(x, &m[i], coded, i, all, &x->m[i]);
+    if (!rc && coded) {
+        x->params = device_copy(k->ctx, all, (size_t)ring_slots * INGOT_FC_MATRICES * sizeof(*all),
+                                &x->device_bytes);
+        rc = x->params ? 0 : -INGOT_ENOMEM;
+    }
+    free(all);
     if (rc) {
         ingot_fc_experts_free(x);
         return rc;
@@ -165,22 +174,25 @@ int ingot_fc_experts_step(ingot_fc_experts *x, fc_buffer *ids, uint32_t n, fc_bu
     uint32_t n_expert = x->n_expert, ring = x->ring;
     uint32_t pairs = n < x->ring_slots ? n : x->ring_slots;
     void *route[] = {&a_ids, &n, &a_map, &n_expert, &ring, &pairs, &a_list, &a_slot, &a_count};
-    if (fc_module_launch(x->k->mod, "ingot_cuda_route", 1, 32, 0, route))
+    if (fc_module_launch(x->k->mod, "ingot_cuda_route", 1, 1, 32, 0, route))
         return -INGOT_EIO;
+    if (!x->params)
+        return 0; /* every expert resident */
+    uint64_t blocks = 0;
+    uint32_t shared = 0;
     for (int i = 0; i < INGOT_FC_MATRICES; i++) {
-        const fc_matrix *m = &x->m[i];
-        if (!m->params)
-            continue; /* every expert resident */
-        uint64_t p = fc_buffer_device_address(m->params) +
-                     (uint64_t)(pairs - 1) * sizeof(ingot_cuda_params);
-        uint64_t blocks = (uint64_t)pairs * m->blocks_per_group;
-        unsigned grid = (unsigned)((blocks + INGOT_CUDA_PLAIN_WARPS - 1) / INGOT_CUDA_PLAIN_WARPS);
-        void *args[] = {&p};
-        if (fc_module_launch(x->k->mod, "ingot_cuda_plain", grid, INGOT_CUDA_THREADS, m->shared,
-                             args))
-            return -INGOT_EIO;
+        uint64_t b = (uint64_t)pairs * x->m[i].blocks_per_group;
+        blocks = b > blocks ? b : blocks;
+        shared = x->m[i].shared > shared ? x->m[i].shared : shared;
     }
-    return 0;
+    uint64_t p = fc_buffer_device_address(x->params) +
+                 (uint64_t)(pairs - 1) * INGOT_FC_MATRICES * sizeof(ingot_cuda_params);
+    unsigned gx = (unsigned)((blocks + INGOT_CUDA_PLAIN_WARPS - 1) / INGOT_CUDA_PLAIN_WARPS);
+    void *args[] = {&p};
+    return fc_module_launch(x->k->mod, "ingot_cuda_plain_y", gx, INGOT_FC_MATRICES,
+                            INGOT_CUDA_THREADS, shared, args)
+               ? -INGOT_EIO
+               : 0;
 }
 
 uint32_t ingot_fc_experts_last_count(ingot_fc_experts *x) {
@@ -218,8 +230,8 @@ void ingot_fc_experts_free(ingot_fc_experts *x) {
     for (int i = 0; i < INGOT_FC_MATRICES; i++) {
         fc_buffer_free(x->m[i].image);
         fc_buffer_free(x->m[i].status);
-        fc_buffer_free(x->m[i].params);
     }
+    fc_buffer_free(x->params);
     fc_buffer_free(x->map);
     fc_buffer_free(x->list);
     fc_buffer_free(x->count);
