@@ -95,9 +95,11 @@ two bits. Alphabet 119.
 ## Mode 1: plain (BF16)
 
 Symbol = BF16 bits 14..5 (exponent + top 2 mantissa bits, 0..1023). Raw = 6 bits per weight,
-`(sign << 5) | (mantissa & 31)`. Blocks of 2^18 weights.
+`(sign << 5) | (mantissa & 31)`. Blocks of 2^block_log2 weights, block_log2 10..18 (the
+encoder writes 18 unless `--expert-block-log2` sets it for per-expert tensors; decoders before
+this change accept only 18).
 
-Prefix: `u32 group_count, u32 block_log2 (18), u64 group_weights, u64 block_count`,
+Prefix: `u32 group_count, u32 block_log2 (10..18), u64 group_weights, u64 block_count`,
 group_count tables, pad to 8. Groups are consecutive slices with their own table: the leading
 dimension of a 3-D tensor (MoE experts) when each slice holds ≥ 2^18 weights, else one group.
 Blocks run group by group; the last block of a group may be short.

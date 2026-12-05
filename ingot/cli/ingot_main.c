@@ -23,6 +23,7 @@
 #include <unistd.h>
 
 #include "ingot/cli/ingot_cli.h"
+#include "ingot/codec/ingot_plain.h"
 #include "ingot/container/ingot_base.h"
 #include "ingot/container/ingot_reader.h"
 #include "ingot/container/ingot_stream.h"
@@ -45,6 +46,7 @@ typedef struct {
     int no_self;
     int expert_pool;
     long search_layers;
+    int expert_block_log2;
     uint8_t base_sha256[32];
     int has_base_sha256;
     int check_base;
@@ -118,6 +120,11 @@ static int parse_options(int argc, char **argv, cli_options *o) {
             o->no_self = 1;
         } else if (!strcmp(a, "--expert-pool")) {
             o->expert_pool = 1;
+        } else if (!strcmp(a, "--expert-block-log2") && has_value) {
+            o->expert_block_log2 = atoi(argv[++i]);
+            if (o->expert_block_log2 < INGOT_PLAIN_BLOCK_LOG2_MIN ||
+                o->expert_block_log2 > INGOT_BLOCK_LOG2)
+                return -1;
         } else if (!strcmp(a, "--twin-offset") && has_value) {
             o->twin_offset = atol(argv[++i]);
             if (o->twin_offset < 0)
@@ -267,6 +274,7 @@ static int cmd_encode(const cli_options *o) {
                                 .match_no_self = o->no_self,
                                 .match_expert_pool = o->expert_pool,
                                 .match_search_layers = o->search_layers,
+                                .expert_block_log2 = o->expert_block_log2,
                                 .exact_v2 = o->measure || o->tensor_log != NULL,
                                 .progress = o->quiet ? NULL : ingot_cli_progress,
                                 .progress_ctx = (void *)"encode"};
@@ -462,6 +470,8 @@ static void usage(void) {
             "                            lineage: 12288)\n"
             "       --search-layers N    encode: sketch-search only pool layers up to offset N\n"
             "                            (farther ones: same-index and twin candidates only)\n"
+            "       --expert-block-log2 N  encode: plain blocks of 2^N weights in per-expert\n"
+            "                            tensors (10..18, default 18; device decode profile)\n"
             "       --no-self-partners   encode: no partners from the tensor's own rows (every\n"
             "                            tensor decodes in parallel; slightly larger)\n"
             "       --expert-pool        encode: per-expert tensors also pool the earlier experts\n"

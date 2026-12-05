@@ -110,8 +110,10 @@ static int choose_bf16(const ingot_encode_options *opt, ingot_entry *e, const ui
                        coding_choice *c) {
     uint64_t count = e->source_size / 2, rows = 0, cols = 0;
     const uint16_t *w = (const uint16_t *)(const void *)data;
-    int rc = ingot_plain_plan_create(w, count, group_count_for(e, count), opt->threads,
-                                     &c->plain);
+    uint32_t groups = group_count_for(e, count);
+    uint32_t block_log2 = groups > 1 && opt->expert_block_log2 ? (uint32_t)opt->expert_block_log2
+                                                               : INGOT_BLOCK_LOG2;
+    int rc = ingot_plain_plan_create(w, count, groups, block_log2, opt->threads, &c->plain);
     if (!rc) {
         c->plain_bytes = INGOT_PAYLOAD_FRAME_BYTES + ingot_plain_plan_bytes(c->plain);
         consider(c, INGOT_MODE_PLAIN, c->plain_bytes, 0);

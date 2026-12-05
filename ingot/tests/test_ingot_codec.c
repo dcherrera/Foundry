@@ -38,23 +38,104 @@ static uint16_t *gauss_bf16(size_t n, double sigma) {
 }
 
 /* Encode to memory with the plain coder. */
-static ingot_sink plain_encode_mem(const uint16_t *w, size_t n, uint32_t groups, int threads) {
+static ingot_sink plain_encode_log2(const uint16_t *w, size_t n, uint32_t groups,
+                                    uint32_t block_log2, int threads) {
     ingot_sink s = {.fd = -1};
     ingot_plain_plan *plan = NULL;
-    if (ingot_plain_plan_create(w, n, groups, threads, &plan) == 0)
+    if (ingot_plain_plan_create(w, n, groups, block_log2, threads, &plan) == 0)
         ingot_plain_encode(plan, threads, &s);
     ingot_plain_plan_free(plan);
     return s;
 }
 
-static int plain_roundtrip_ok(const uint16_t *w, size_t n, uint32_t groups, int threads) {
-    ingot_sink s = plain_encode_mem(w, n, groups, threads);
+static ingot_sink plain_encode_mem(const uint16_t *w, size_t n, uint32_t groups, int threads) {
+    return plain_encode_log2(w, n, groups, INGOT_BLOCK_LOG2, threads);
+}
+
+static int plain_roundtrip_log2_ok(const uint16_t *w, size_t n, uint32_t groups,
+                                   uint32_t block_log2, int threads) {
+    ingot_sink s = plain_encode_log2(w, n, groups, block_log2, threads);
     uint16_t *out = calloc(n, sizeof(*out));
     int rc = ingot_plain_decode(s.mem, s.pos, n, threads, out);
     int ok = rc == 0 && memcmp(out, w, n * sizeof(*w)) == 0;
     free(out);
     free(s.mem);
     return ok;
+}
+
+static int plain_roundtrip_ok(const uint16_t *w, size_t n, uint32_t groups, int threads) {
+    return plain_roundtrip_log2_ok(w, n, groups, INGOT_BLOCK_LOG2, threads);
+}
+
+/* Every block size 2^10..2^18 round trips (groups not a multiple of the block, short last
+ * blocks), writes its block_log2 and the block count it implies. */
+static void test_plain_roundtrip_block_sizes(void) {
+    size_t n = 4 * 70001;
+    uint16_t *w = gauss_bf16(n, 0.03);
+    for (uint32_t b = INGOT_PLAIN_BLOCK_LOG2_MIN; b <= INGOT_BLOCK_LOG2; b++) {
+        ASSERT_TRUE(plain_roundtrip_log2_ok(w, n, 4, b, 3));
+        ingot_sink s = plain_encode_log2(w, n, 4, b, 3);
+        ASSERT_NOT_NULL(s.mem);
+        ASSERT_INT_EQ((int)b, (int)ingot_load_u32(s.mem + 4));
+        uint64_t per_group = (70001 + ((uint64_t)1 << b) - 1) >> b;
+        ASSERT_INT_EQ((int)(4 * per_group), (int)ingot_load_u64(s.mem + 16));
+        free(s.mem);
+    }
+    free(w);
+}
+
+/* Red: a block size outside 10..18 is refused by the encoder and, written into a payload, by
+ * the decoder; a decoder holding the wrong (but legal) size fails the block checks. */
+static void test_plain_block_size_out_of_range(void) {
+    size_t n = 5000;
+    uint16_t *w = gauss_bf16(n, 0.03);
+    ingot_plain_plan *plan = NULL;
+    ASSERT_INT_EQ(-INGOT_EINVAL, ingot_plain_plan_create(w, n, 1, 9, 1, &plan));
+    ASSERT_INT_EQ(-INGOT_EINVAL, ingot_plain_plan_create(w, n, 1, 19, 1, &plan));
+    ingot_sink s = plain_encode_log2(w, n, 1, 11, 1);
+    uint16_t *out = calloc(n, sizeof(*out));
+    ASSERT_INT_EQ(0, ingot_plain_decode(s.mem, s.pos, n, 1, out));
+    ingot_store_u32(s.mem + 4, 9);
+    ASSERT_INT_EQ(-INGOT_EFORMAT, ingot_plain_decode(s.mem, s.pos, n, 1, out));
+    ingot_store_u32(s.mem + 4, 19);
+    ASSERT_INT_EQ(-INGOT_EFORMAT, ingot_plain_decode(s.mem, s.pos, n, 1, out));
+    ingot_store_u32(s.mem + 4, 12); /* 2 blocks implied, 3 stored */
+    ASSERT_TRUE(ingot_plain_decode(s.mem, s.pos, n, 1, out) != 0);
+    free(out);
+    free(s.mem);
+    free(w);
+}
+
+/* A subset of the groups decodes to exactly those groups' weights, in the listed order (a
+ * repeat included); a group past the end is refused. Groups get different scales so a wrong
+ * table or block shows. */
+static void test_plain_subset_decodes_listed_groups(void) {
+    const uint32_t groups = 6;
+    const size_t gw = 9000, n = groups * gw;
+    uint16_t *w = gauss_bf16(n, 0.02);
+    for (size_t i = 0; i < n; i++)
+        w[i] = ingot_f32_to_bf16(ingot_bf16_to_f32(w[i]) * (float)(1 + i / gw));
+    for (uint32_t b = 11; b <= INGOT_BLOCK_LOG2; b += 7) {
+        ingot_sink full = plain_encode_log2(w, n, groups, b, 2);
+        const uint32_t pick[4] = {4, 1, 4, 5};
+        ingot_sink sub = {.fd = INGOT_SINK_MEMORY};
+        ASSERT_INT_EQ(0, ingot_plain_subset(full.mem, full.pos, n, pick, 4, &sub));
+        uint16_t *out = calloc(4 * gw, sizeof(*out));
+        ASSERT_INT_EQ(0, ingot_plain_decode(sub.mem, sub.pos, 4 * gw, 2, out));
+        int same = 1;
+        for (int k = 0; k < 4; k++)
+            same &= !memcmp(out + k * gw, w + pick[k] * gw, gw * sizeof(*w));
+        ASSERT_TRUE(same);
+        ASSERT_TRUE(sub.pos < full.pos);
+        const uint32_t bad[1] = {groups};
+        ingot_sink none = {.fd = INGOT_SINK_MEMORY};
+        ASSERT_INT_EQ(-INGOT_EINVAL, ingot_plain_subset(full.mem, full.pos, n, bad, 1, &none));
+        free(none.mem);
+        free(out);
+        free(sub.mem);
+        free(full.mem);
+    }
+    free(w);
 }
 
 static void test_plain_roundtrip_gauss_multiblock(void) {
@@ -90,7 +171,7 @@ static void test_plain_size_near_entropy(void) {
     size_t n = 1u << 20;
     uint16_t *w = gauss_bf16(n, 0.02);
     ingot_plain_plan *plan = NULL;
-    ASSERT_INT_EQ(0, ingot_plain_plan_create(w, n, 1, 2, &plan));
+    ASSERT_INT_EQ(0, ingot_plain_plan_create(w, n, 1, INGOT_BLOCK_LOG2, 2, &plan));
     ingot_sink s = {.fd = -1};
     ASSERT_INT_EQ(0, ingot_plain_encode(plan, 2, &s));
     double bpw = 8.0 * (double)s.pos / (double)n;
@@ -260,6 +341,9 @@ int main(void) {
     RUN_TEST(plain_roundtrip_gauss_multiblock);
     RUN_TEST(plain_roundtrip_every_bit_pattern);
     RUN_TEST(plain_roundtrip_groups_and_tiny);
+    RUN_TEST(plain_roundtrip_block_sizes);
+    RUN_TEST(plain_block_size_out_of_range);
+    RUN_TEST(plain_subset_decodes_listed_groups);
     RUN_TEST(plain_size_near_entropy);
     RUN_TEST(plain_corrupt_block_fails);
     RUN_TEST(plain_corrupt_table_fails);

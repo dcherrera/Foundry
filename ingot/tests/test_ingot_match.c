@@ -271,7 +271,7 @@ static int decode_planted(const planted *pl, const ingot_match_params *p, const 
 
 static uint64_t plain_bytes(const uint16_t *w, uint64_t n) {
     ingot_plain_plan *pp = NULL;
-    ingot_plain_plan_create(w, n, 1, 2, &pp);
+    ingot_plain_plan_create(w, n, 1, INGOT_BLOCK_LOG2, 2, &pp);
     uint64_t b = ingot_plain_plan_bytes(pp) + 16;
     ingot_plain_plan_free(pp);
     return b;

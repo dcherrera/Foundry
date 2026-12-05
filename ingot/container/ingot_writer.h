@@ -80,6 +80,8 @@ typedef struct {
     int match_expert_pool;       /* other roles with an expert index also pool the earlier
                                     experts' tensors of the same layer (default: only their own
                                     expert's) */
+    int expert_block_log2;       /* plain block size of per-expert (grouped) tensors, 10..18
+                                    (0: 18); small blocks = short device decode chains */
     ingot_entry_fn entry_done;   /* optional */
     void *entry_ctx;
     ingot_progress_fn progress;  /* optional */

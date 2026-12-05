@@ -14,7 +14,9 @@
  *   u32 group_count, u32 block_log2, u64 group_weights, u64 block_count,
  *   group_count rANS tables, pad to 8, block area (ingot_block.h).
  * Blocks run group by group, 2^block_log2 weights each (the last block of a group may be short);
- * a block's raw stream is the 6-bit fields of its weights in order.
+ * a block's raw stream is the 6-bit fields of its weights in order. block_log2 is
+ * INGOT_PLAIN_BLOCK_LOG2_MIN..INGOT_BLOCK_LOG2; smaller blocks cost framing bits but shorten the
+ * serial rANS chain a device decoder walks per block (K80 per-token expert decode).
  */
 #ifndef FOUNDRY_INGOT_PLAIN_H
 #define FOUNDRY_INGOT_PLAIN_H
@@ -27,6 +29,9 @@
 extern "C" {
 #endif
 
+/** Smallest plain block, 2^10 weights (32 rANS steps); the largest and default is INGOT_BLOCK_LOG2. */
+enum { INGOT_PLAIN_BLOCK_LOG2_MIN = 10 };
+
 /** Histograms and tables for one tensor, ready to size or encode. Opaque. */
 typedef struct ingot_plain_plan ingot_plain_plan;
 
@@ -36,6 +41,7 @@ typedef struct ingot_plain_plan ingot_plain_plan;
  * @param weights      BF16 bit patterns; must outlive the plan
  * @param count        Weight count (> 0)
  * @param group_count  Groups (>= 1, divides count)
+ * @param block_log2   Block size, INGOT_PLAIN_BLOCK_LOG2_MIN..INGOT_BLOCK_LOG2
  * @param threads      Worker threads
  * @param out          Out: plan, freed with ingot_plain_plan_free
  * @return             0, -INGOT_EINVAL or -INGOT_ENOMEM
@@ -43,7 +49,7 @@ typedef struct ingot_plain_plan ingot_plain_plan;
  * Thread-safe: yes   Reentrant: yes   Signal-safe: no
  */
 int ingot_plain_plan_create(const uint16_t *weights, uint64_t count, uint32_t group_count,
-                            int threads, ingot_plain_plan **out);
+                            uint32_t block_log2, int threads, ingot_plain_plan **out);
 
 /**
  * Payload size the plan will encode to, within a few bytes per block.
@@ -134,6 +140,26 @@ void ingot_plain_decoder_close(ingot_plain_decoder *d);
  */
 int ingot_plain_decode(const uint8_t *payload, uint64_t size, uint64_t count, int threads,
                        uint16_t *out);
+
+/**
+ * Cut a plain payload down to some of its groups (MoE experts): a valid plain payload for the
+ * tensor made of groups[0..n) in that order (repeats allowed), holding only their tables and
+ * blocks, copied verbatim. A device keeps such a subset resident and decodes an expert from it
+ * on demand; decoding the subset gives the listed groups' weights exactly.
+ *
+ * @param payload  Plain payload (as for ingot_plain_decode)
+ * @param size     Payload size
+ * @param count    The full tensor's weight count
+ * @param groups   Group indices, each < the payload's group count
+ * @param n        Number of groups (>= 1)
+ * @param sink     Output (position must be 8-aligned)
+ * @return         0, -INGOT_EINVAL (bad group or sink), -INGOT_EFORMAT, -INGOT_EIO or
+ *                 -INGOT_ENOMEM
+ *
+ * Thread-safe: no (one sink)   Reentrant: yes   Signal-safe: no
+ */
+int ingot_plain_subset(const uint8_t *payload, uint64_t size, uint64_t count,
+                       const uint32_t *groups, uint32_t n, ingot_sink *sink);
 
 #ifdef __cplusplus
 }
