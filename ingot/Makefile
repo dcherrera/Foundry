@@ -231,7 +231,7 @@ $(B)/test_ingot_cuda_gpu: tests/test_ingot_cuda_gpu.c tests/ingot_cuda_cases.h \
 
 # foundry's dense matvecs (the baseline), built with foundry's own flags
 $(B)/fc_cuda.o: $(ROOT)/cuda/fc_cuda.c $(ROOT)/cuda/fc_cuda.h $(ROOT)/cuda/fc_cuda_ptx.h | $(B)
-	$(CC) -std=c11 -O2 -Wall -Wextra -I$(ROOT) -c -o $@ $<
+	$(CC) -std=c11 -O2 -Wall -Wextra -D_DEFAULT_SOURCE -D_POSIX_C_SOURCE=200809L -I$(ROOT) -c -o $@ $<
 
 $(B)/test_ingot_cuda_file: tests/test_ingot_cuda_file.c tests/ingot_cuda_baseline.c \
                            tests/ingot_cuda_baseline.h cuda/ingot_cuda_runtime.c $(B)/fc_cuda.o \
