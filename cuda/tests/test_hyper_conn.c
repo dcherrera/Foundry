@@ -1,0 +1,632 @@
+/* SPDX-License-Identifier: AGPL-3.0-or-later */
+/* Copyright (C) 2026 David (Corey) Herrera */
+/*
+ * test_hyper_conn.c — hyper-connection mixer + combine vs a host reference (ONE K80 die)
+ *
+ * Reference: the mixer math written out plainly (per-stream RMS norm, [D;J] rows, silu,
+ * U rows, sigmoid, stream mean, combine), dot products accumulated in double so the
+ * measured error is the kernel's. Every array a call writes (combined X, Xn, lo, inject,
+ * m) must sit within HC_TOL of it, as max |gpu - ref| / max |ref|; the worst error per case
+ * is printed so the tolerance can be read against it.
+ *
+ * Shapes: Qwen4 (n_embd 2048, 4 streams, rank 256; BF16 and F32 weights; the merged
+ * [D;J] tensor as two views), the tiny test model (64, 4, 8), and the CPU reference's
+ * worked example (4, 4, 2; F32), whose expected values were computed independently in
+ * float64. Batched calls must give each token the bits of a one-token call. The launch
+ * census must show 2 launches per one-token mixer (combine fused), 3 per batched mixer and
+ * 1 per standalone combine.
+ *
+ * Red proof: build the PTX with NVCCFLAGS_EXTRA=-DFC_HC_RED=1, 2 or 3 (hyper_conn.cu);
+ * each mutation must fail this test.
+ *
+ * Build: make USE_CUDA=1 test-hyper-conn. `test_hyper_conn --timing N` runs only the timing
+ * at n = N (1, 8, 64 or 256), for a profiler.
+ */
+
+#include "lib/test.h"
+#include "cuda/fc_cuda.h"
+
+#include <math.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+
+#define HC_TOL 1e-4f
+#define HC_EPS 1e-6f
+#define HC_GGUF_F32 0
+#define HC_GGUF_BF16 30
+#define HC_FAIL 1e30f   /* finite: the build uses -ffast-math */
+
+static fc_cuda_ctx *g_ctx;
+static int g_timing_only;   /* --timing N: only the timing at n = N (for a profiler) */
+static uint32_t g_rng = 0x9E3779B9u;
+
+static float rnd(void) {
+    g_rng ^= g_rng << 13;
+    g_rng ^= g_rng >> 17;
+    g_rng ^= g_rng << 5;
+    return (float)(g_rng >> 8) / 8388608.0f - 1.0f;   /* [-1, 1) */
+}
+
+static uint16_t bf16_bits(float f) {
+    uint32_t u;
+    memcpy(&u, &f, 4);
+    u += 0x7FFFu + ((u >> 16) & 1u);
+    return (uint16_t)(u >> 16);
+}
+
+static float bf16_value(uint16_t b) {
+    const uint32_t u = (uint32_t)b << 16;
+    float f;
+    memcpy(&f, &u, 4);
+    return f;
+}
+
+static float sigm(float x) { return 1.0f / (1.0f + expf(-x)); }
+
+typedef struct {
+    int e, hc, lr, wtype, inject;
+} hc_shape;
+
+/* Weights as the floats the device decodes (BF16-rounded when wtype is BF16) and on the device. */
+typedef struct {
+    hc_shape sh;
+    float *gamma, *dj, *up;   /* dj [lr (+ hc)][hc * e], inject rows last; up [hc * e][lr] */
+    fc_buffer *d_gamma, *d_dj, *d_up, *v_inj;
+    fc_hc_weights w;
+} hc_model;
+
+static fc_buffer *upload_rows(const float *v, size_t count, int wtype) {
+    if (wtype == HC_GGUF_F32)
+        return fc_buffer_from_ptr_ctx(g_ctx, v, count * sizeof(float));
+    uint16_t *b = malloc(count * sizeof(*b));
+    for (size_t i = 0; i < count; i++)
+        b[i] = bf16_bits(v[i]);
+    fc_buffer *buf = fc_buffer_from_ptr_ctx(g_ctx, b, count * sizeof(*b));
+    free(b);
+    return buf;
+}
+
+static void fill_rows(float *v, size_t count, float scale, int wtype) {
+    for (size_t i = 0; i < count; i++) {
+        v[i] = rnd() * scale;
+        if (wtype == HC_GGUF_BF16)
+            v[i] = bf16_value(bf16_bits(v[i]));
+    }
+}
+
+static void model_upload(hc_model *md) {
+    const hc_shape *s = &md->sh;
+    const size_t hcd = (size_t)s->hc * s->e, rows = (size_t)s->lr + (s->inject ? s->hc : 0);
+    const int elt = s->wtype == HC_GGUF_F32 ? 4 : 2;
+    md->d_gamma = fc_buffer_from_ptr_ctx(g_ctx, md->gamma, hcd * sizeof(float));
+    md->d_dj = upload_rows(md->dj, rows * hcd, s->wtype);
+    md->d_up = upload_rows(md->up, hcd * s->lr, s->wtype);
+    md->v_inj = s->inject ? fc_buffer_offset_view(md->d_dj, (size_t)s->lr * hcd * elt) : NULL;
+    md->w = (fc_hc_weights){ md->d_gamma, md->d_dj, md->v_inj, md->d_up, s->wtype,
+                             (int)hcd * elt, s->lr * elt };
+}
+
+static void model_init(hc_model *md, const hc_shape *s) {
+    const size_t hcd = (size_t)s->hc * s->e, rows = (size_t)s->lr + (s->inject ? s->hc : 0);
+    memset(md, 0, sizeof(*md));
+    md->sh = *s;
+    md->gamma = malloc(hcd * sizeof(float));
+    md->dj = malloc(rows * hcd * sizeof(float));
+    md->up = malloc(hcd * s->lr * sizeof(float));
+    for (size_t i = 0; i < hcd; i++)
+        md->gamma[i] = 1.0f + 0.5f * rnd();
+    fill_rows(md->dj, rows * hcd, 2.0f / sqrtf((float)hcd), s->wtype);
+    fill_rows(md->up, hcd * s->lr, 3.0f / sqrtf((float)s->lr), s->wtype);
+    model_upload(md);
+}
+
+static void model_free(hc_model *md) {
+    fc_buffer_free_view(md->v_inj);
+    fc_buffer_free(md->d_gamma);
+    fc_buffer_free(md->d_dj);
+    fc_buffer_free(md->d_up);
+    free(md->gamma);
+    free(md->dj);
+    free(md->up);
+}
+
+/* One token: Xc = combine(X, y, injp) (or X), then the mixer on Xc. */
+static void ref_mix(const hc_model *md, const float *X, const float *y, const float *injp,
+                    float *Xc, float *m, float *inj, float *xn, float *lo) {
+    const int e = md->sh.e, hc = md->sh.hc, lr = md->sh.lr, hcd = hc * e;
+    const float inv_hc = 1.0f / (float)hc;
+    memcpy(Xc, X, (size_t)hcd * sizeof(float));
+    for (int s = 0; y && s < hc; s++) {
+        const float w = 2.0f * sigm(injp[s]);
+        for (int i = 0; i < e; i++)
+            Xc[s * e + i] += w * y[i];
+    }
+    for (int s = 0; s < hc; s++) {
+        double ss = 0.0;
+        for (int i = 0; i < e; i++)
+            ss += (double)Xc[s * e + i] * Xc[s * e + i];
+        const float inv = 1.0f / sqrtf((float)ss / (float)e + HC_EPS);
+        for (int i = 0; i < e; i++)
+            xn[s * e + i] = Xc[s * e + i] * inv * md->gamma[s * e + i];
+    }
+    for (int r = 0; r < lr + (md->sh.inject ? hc : 0); r++) {
+        double acc = 0.0;
+        for (int k = 0; k < hcd; k++)
+            acc += (double)md->dj[(size_t)r * hcd + k] * xn[k];
+        const float v = (float)acc * inv_hc;
+        if (r < lr)
+            lo[r] = v * sigm(v);
+        else
+            inj[r - lr] = v;
+    }
+    for (int i = 0; i < e; i++) {
+        float acc = 0.0f;
+        for (int s = 0; s < hc; s++) {
+            double g = 0.0;
+            for (int c = 0; c < lr; c++)
+                g += (double)md->up[(size_t)(s * e + i) * lr + c] * lo[c];
+            acc += xn[s * e + i] * sigm((float)g);
+        }
+        m[i] = acc * inv_hc;
+    }
+}
+
+/* NaN or inf by its bits: -ffast-math folds x != x away. */
+static int bad_float(float f) {
+    uint32_t u;
+    memcpy(&u, &f, 4);
+    return (u & 0x7F800000u) == 0x7F800000u;
+}
+
+static float rel_err(const float *got, const float *want, size_t n) {
+    float diff = 0.0f, mag = 1e-30f;
+    for (size_t i = 0; i < n; i++) {
+        if (bad_float(got[i]))
+            return HC_FAIL;
+        const float d = fabsf(got[i] - want[i]);
+        diff = d > diff ? d : diff;
+        mag = fabsf(want[i]) > mag ? fabsf(want[i]) : mag;
+    }
+    return diff / mag;
+}
+
+/* Device side of one mixer call over n tokens; host copies of the outputs after run. */
+typedef struct {
+    int n;
+    float *X, *y, *injp;                     /* inputs (y, injp NULL: no combine) */
+    float *Xc, *m, *inj, *xn, *lo;           /* outputs read back */
+    fc_buffer *dX, *dy, *dinjp, *dXo, *dm, *dinj, *dxn, *dlo;
+} hc_call;
+
+static void call_init(hc_call *c, const hc_shape *s, int n, int with_y) {
+    const size_t hcd = (size_t)s->hc * s->e;
+    memset(c, 0, sizeof(*c));
+    c->n = n;
+    c->X = malloc(n * hcd * sizeof(float));
+    for (size_t i = 0; i < n * hcd; i++)
+        c->X[i] = 2.0f * rnd() + 0.3f;
+    c->dX = fc_buffer_from_ptr_ctx(g_ctx, c->X, n * hcd * sizeof(float));
+    if (with_y) {
+        c->y = malloc((size_t)n * s->e * sizeof(float));
+        c->injp = malloc((size_t)n * s->hc * sizeof(float));
+        for (size_t i = 0; i < (size_t)n * s->e; i++)
+            c->y[i] = rnd();
+        for (size_t i = 0; i < (size_t)n * s->hc; i++)
+            c->injp[i] = 2.0f * rnd();
+        c->dy = fc_buffer_from_ptr_ctx(g_ctx, c->y, (size_t)n * s->e * sizeof(float));
+        c->dinjp = fc_buffer_from_ptr_ctx(g_ctx, c->injp, (size_t)n * s->hc * sizeof(float));
+        c->dXo = fc_buffer_alloc_ctx(g_ctx, n * hcd * sizeof(float));
+    }
+    c->Xc = calloc(n * hcd, sizeof(float));
+    c->m = calloc((size_t)n * s->e, sizeof(float));
+    c->inj = calloc((size_t)n * s->hc, sizeof(float));
+    c->xn = calloc(n * hcd, sizeof(float));
+    c->lo = calloc((size_t)n * s->lr, sizeof(float));
+    c->dm = fc_buffer_alloc_ctx(g_ctx, (size_t)n * s->e * sizeof(float));
+    c->dinj = s->inject ? fc_buffer_alloc_ctx(g_ctx, (size_t)n * s->hc * sizeof(float)) : NULL;
+    c->dxn = fc_buffer_alloc_ctx(g_ctx, n * hcd * sizeof(float));
+    c->dlo = fc_buffer_alloc_ctx(g_ctx, (size_t)n * s->lr * sizeof(float));
+}
+
+static fc_hc_io call_io(const hc_call *c) {
+    return (fc_hc_io){ c->dX, c->dy, c->dinjp, c->dXo, c->dm, c->dinj, c->dxn, c->dlo };
+}
+
+static int call_run(hc_call *c, const hc_model *md) {
+    const fc_hc_dims d = { md->sh.e, md->sh.hc, md->sh.lr, HC_EPS };
+    const fc_hc_io io = call_io(c);
+    if (fc_hc_mix_ctx(g_ctx, &d, &md->w, &io, c->n) != 0)
+        return -1;
+    fc_sync_ctx(g_ctx);
+    fc_buffer_to_cpu(c->y ? c->dXo : c->dX, c->Xc);
+    fc_buffer_to_cpu(c->dm, c->m);
+    if (c->dinj)
+        fc_buffer_to_cpu(c->dinj, c->inj);
+    fc_buffer_to_cpu(c->dxn, c->xn);
+    fc_buffer_to_cpu(c->dlo, c->lo);
+    return 0;
+}
+
+static void call_free(hc_call *c) {
+    fc_buffer *bufs[] = { c->dX, c->dy, c->dinjp, c->dXo, c->dm, c->dinj, c->dxn, c->dlo };
+    for (size_t i = 0; i < sizeof(bufs) / sizeof(bufs[0]); i++)
+        fc_buffer_free(bufs[i]);
+    free(c->X);
+    free(c->y);
+    free(c->injp);
+    free(c->Xc);
+    free(c->m);
+    free(c->inj);
+    free(c->xn);
+    free(c->lo);
+}
+
+/* Worst error over the n tokens of every array the call writes, against ref_mix. */
+static float call_check(const hc_call *c, const hc_model *md, const char *name) {
+    const hc_shape *s = &md->sh;
+    const size_t hcd = (size_t)s->hc * s->e;
+    float *Xc = malloc(hcd * sizeof(float)), *m = malloc(s->e * sizeof(float));
+    float *xn = malloc(hcd * sizeof(float)), *lo = malloc(s->lr * sizeof(float));
+    float inj[4] = { 0 }, err[5] = { 0 };
+    for (int t = 0; t < c->n; t++) {
+        ref_mix(md, c->X + t * hcd, c->y ? c->y + (size_t)t * s->e : NULL,
+                c->injp ? c->injp + (size_t)t * s->hc : NULL, Xc, m, inj, xn, lo);
+        const float e5[5] = { rel_err(c->Xc + t * hcd, Xc, hcd), rel_err(c->xn + t * hcd, xn, hcd),
+                              rel_err(c->lo + (size_t)t * s->lr, lo, s->lr),
+                              s->inject ? rel_err(c->inj + (size_t)t * s->hc, inj, s->hc) : 0.0f,
+                              rel_err(c->m + (size_t)t * s->e, m, s->e) };
+        for (int k = 0; k < 5; k++)
+            err[k] = e5[k] > err[k] ? e5[k] : err[k];
+    }
+    float worst = 0.0f;
+    for (int k = 0; k < 5; k++)
+        worst = err[k] > worst ? err[k] : worst;
+    printf("    %-28s n=%-3d X %.2e  xn %.2e  lo %.2e  inj %.2e  m %.2e\n", name, c->n, err[0],
+           err[1], err[2], err[3], err[4]);
+    free(Xc);
+    free(m);
+    free(xn);
+    free(lo);
+    return worst;
+}
+
+/* Run and check one case; with check_tokens, each token alone must give the batched bits. */
+static float run_case(const hc_shape *s, int n, int with_y, int check_tokens, const char *name) {
+    hc_model md;
+    hc_call c;
+    model_init(&md, s);
+    call_init(&c, s, n, with_y);
+    float worst = call_run(&c, &md) == 0 ? call_check(&c, &md, name) : HC_FAIL;
+    for (int t = 0; check_tokens && t < n && worst <= HC_TOL; t++) {
+        const size_t hcd = (size_t)s->hc * s->e;
+        hc_call one;
+        call_init(&one, s, 1, with_y);
+        memcpy(one.X, c.X + t * hcd, hcd * sizeof(float));
+        fc_buffer_from_cpu(one.dX, one.X);
+        if (with_y) {
+            fc_buffer_from_cpu(one.dy, c.y + (size_t)t * s->e);
+            fc_buffer_from_cpu(one.dinjp, c.injp + (size_t)t * s->hc);
+        }
+        if (call_run(&one, &md) != 0 ||
+            memcmp(one.m, c.m + (size_t)t * s->e, s->e * sizeof(float)) ||
+            memcmp(one.Xc, c.Xc + t * hcd, hcd * sizeof(float)) ||
+            (s->inject && memcmp(one.inj, c.inj + (size_t)t * s->hc, s->hc * sizeof(float)))) {
+            printf("    %s: token %d alone differs from the batched call\n", name, t);
+            worst = HC_FAIL;
+        }
+        call_free(&one);
+    }
+    call_free(&c);
+    model_free(&md);
+    return worst;
+}
+
+static void test_qwen4_bf16_decode(void) {
+    const hc_shape s = { 2048, 4, 256, HC_GGUF_BF16, 1 };
+    ASSERT_TRUE(run_case(&s, 1, 1, 0, "qwen4 bf16 combine+mix") <= HC_TOL);
+    ASSERT_TRUE(run_case(&s, 1, 0, 0, "qwen4 bf16 mix only") <= HC_TOL);
+}
+
+static void test_qwen4_bf16_batch_bits(void) {
+    const hc_shape s = { 2048, 4, 256, HC_GGUF_BF16, 1 };
+    ASSERT_TRUE(run_case(&s, 7, 1, 1, "qwen4 bf16 batch") <= HC_TOL);
+    ASSERT_TRUE(run_case(&s, 3, 0, 1, "qwen4 bf16 batch < tile") <= HC_TOL);
+}
+
+static void test_qwen4_head_mixer(void) {
+    const hc_shape s = { 2048, 4, 256, HC_GGUF_BF16, 0 };
+    ASSERT_TRUE(run_case(&s, 1, 1, 0, "qwen4 head mixer") <= HC_TOL);
+    ASSERT_TRUE(run_case(&s, 5, 1, 1, "qwen4 head mixer batch") <= HC_TOL);
+}
+
+static void test_qwen4_f32(void) {
+    const hc_shape s = { 2048, 4, 256, HC_GGUF_F32, 1 };
+    ASSERT_TRUE(run_case(&s, 6, 1, 1, "qwen4 f32") <= HC_TOL);
+}
+
+static void test_tiny_model_shape(void) {
+    const hc_shape s = { 64, 4, 8, HC_GGUF_BF16, 1 }, h = { 64, 4, 8, HC_GGUF_BF16, 0 };
+    ASSERT_TRUE(run_case(&s, 5, 1, 1, "tiny bf16") <= HC_TOL);
+    ASSERT_TRUE(run_case(&h, 2, 0, 1, "tiny head mixer") <= HC_TOL);
+}
+
+/* The CPU reference's worked example (4 streams of 4, rank 2, F32), expected values from
+ * float64: the mixer outputs and combine(X0, Y, INJ_WANT). */
+static const float X0[16] = { -0.705f, -1.397f, 0.604f, -1.71f, 0.144f, -0.537f, -1.768f, 0.03f,
+    -1.85f, -0.265f, -1.721f, -1.637f, -0.302f, 1.307f, -1.505f, -1.107f };
+static const float G0[16] = { 1.051f, 1.179f, 1.031f, 0.959f, 1.191f, 0.819f, 1.143f, 0.916f,
+    0.858f, 0.847f, 0.923f, 1.126f, 0.872f, 1.033f, 1.056f, 0.949f };
+static const float DJ[96] = { 0.095f, -0.874f, -0.881f, -0.588f, 0.361f, -0.145f, -0.372f, 0.171f,
+    -0.094f, -0.4f, 0.589f, 0.398f, -0.512f, 0.149f, 0.05f, 0.75f, 0.459f, -0.424f, 0.96f,
+    -0.764f, -0.164f, 0.514f, -0.696f, -0.022f, -0.922f, 0.336f, 0.529f, 0.146f, 0.751f, -0.373f,
+    0.391f, 0.189f, 0.16f, -0.088f, 0.68f, 0.889f, -0.052f, 0.328f, -0.879f, 0.403f, 0.294f,
+    0.986f, 0.644f, -0.431f, -0.228f, 0.337f, -0.955f, -0.077f, -0.664f, -0.766f, -0.882f,
+    0.536f, -0.741f, -0.505f, -0.218f, 0.743f, -0.839f, -0.102f, 0.099f, 0.767f, 0.639f, 0.728f,
+    -0.443f, -0.169f, -0.282f, 0.768f, 0.915f, -0.698f, -0.648f, -0.536f, -0.533f, -0.03f, 0.178f,
+    -0.475f, -0.992f, -0.162f, -0.261f, 0.133f, 0.906f, 0.381f, 0.031f, 0.235f, 0.352f, -0.892f,
+    0.799f, 0.56f, 0.749f, 0.596f, -0.215f, -0.202f, -0.793f, 0.269f, -0.876f, -0.865f, -0.582f,
+    -0.675f };
+static const float UP[32] = { -0.32f, -0.895f, -1.0f, -0.697f, -0.797f, -0.273f, -0.949f, 0.749f,
+    0.228f, -0.703f, -0.495f, -0.305f, -0.272f, -0.754f, 0.698f, 0.986f, -0.068f, -0.032f,
+    -0.828f, -0.796f, -0.315f, -0.47f, 0.658f, -0.677f, -0.954f, 0.902f, 0.057f, -0.707f, 0.086f,
+    -0.946f, 0.056f, 0.957f };
+static const float Y[4] = { 0.727f, 0.392f, -0.478f, -0.267f };
+static const float M_WANT[4] = { -0.20466159f, -0.0795639076f, -0.446217121f, -0.449455204f };
+static const float INJ_WANT[4] = { 0.538280231f, 0.550842798f, 0.39630556f, 0.173994345f };
+static const float XC_WANT[16] = { 0.213073434f, -0.901972784f, 0.000369874528f, -2.04717415f,
+    1.06631743f, -0.0396844141f, -2.37442054f, -0.30873281f, -0.980799224f, 0.203674971f,
+    -2.29249652f, -1.95622504f, 0.488087864f, 1.73301712f, -2.02448005f, -1.39716982f };
+
+static void test_worked_example(void) {
+    hc_model md;
+    memset(&md, 0, sizeof(md));
+    md.sh = (hc_shape){ 4, 4, 2, HC_GGUF_F32, 1 };
+    md.gamma = malloc(sizeof(G0));
+    md.dj = malloc(sizeof(DJ));
+    md.up = malloc(sizeof(UP));
+    memcpy(md.gamma, G0, sizeof(G0));
+    memcpy(md.dj, DJ, sizeof(DJ));
+    memcpy(md.up, UP, sizeof(UP));
+    model_upload(&md);
+    hc_call c;
+    call_init(&c, &md.sh, 1, 0);
+    memcpy(c.X, X0, sizeof(X0));
+    fc_buffer_from_cpu(c.dX, c.X);
+    const int rc = call_run(&c, &md);
+    fc_buffer *dy = fc_buffer_from_ptr_ctx(g_ctx, Y, sizeof(Y));
+    fc_buffer *dj = fc_buffer_from_ptr_ctx(g_ctx, INJ_WANT, sizeof(INJ_WANT));
+    const fc_hc_dims d = { 4, 4, 2, HC_EPS };
+    float xc[16] = { 0 };
+    const int rc2 = fc_hc_combine_ctx(g_ctx, &d, c.dX, dy, dj, 1);
+    fc_sync_ctx(g_ctx);
+    fc_buffer_to_cpu(c.dX, xc);
+    float worst = 0.0f;
+    for (int i = 0; i < 4; i++) {
+        worst = fmaxf(worst, fabsf(c.m[i] - M_WANT[i]));
+        worst = fmaxf(worst, fabsf(c.inj[i] - INJ_WANT[i]));
+    }
+    for (int i = 0; i < 16; i++)
+        worst = fmaxf(worst, fabsf(xc[i] - XC_WANT[i]));
+    printf("    worked example (float64 values): max abs err %.2e\n", worst);
+    fc_buffer_free(dy);
+    fc_buffer_free(dj);
+    call_free(&c);
+    model_free(&md);
+    ASSERT_INT_EQ(rc, 0);
+    ASSERT_INT_EQ(rc2, 0);
+    ASSERT_TRUE(worst <= 2e-6f);
+}
+
+static void test_standalone_combine(void) {
+    const int e = 2048, hc = 4, n = 3;
+    const size_t total = (size_t)n * hc * e;
+    float *X = malloc(total * sizeof(float)), *want = malloc(total * sizeof(float));
+    float *got = malloc(total * sizeof(float)), y[3 * 2048], inj[12];
+    for (size_t i = 0; i < total; i++)
+        X[i] = 3.0f * rnd();
+    for (int i = 0; i < n * e; i++)
+        y[i] = rnd();
+    for (int i = 0; i < n * hc; i++)
+        inj[i] = 2.0f * rnd();
+    for (size_t k = 0; k < total; k++) {
+        const int t = (int)(k / ((size_t)hc * e)), s = (int)(k / e) % hc, i = (int)(k % e);
+        want[k] = X[k] + 2.0f * sigm(inj[t * hc + s]) * y[t * e + i];
+    }
+    fc_buffer *dX = fc_buffer_from_ptr_ctx(g_ctx, X, total * sizeof(float));
+    fc_buffer *dy = fc_buffer_from_ptr_ctx(g_ctx, y, sizeof(y));
+    fc_buffer *dj = fc_buffer_from_ptr_ctx(g_ctx, inj, sizeof(inj));
+    const fc_hc_dims d = { e, hc, 256, HC_EPS };
+    const int rc = fc_hc_combine_ctx(g_ctx, &d, dX, dy, dj, n);
+    fc_sync_ctx(g_ctx);
+    fc_buffer_to_cpu(dX, got);
+    const float err = rel_err(got, want, total);
+    printf("    standalone combine n=%d: %.2e\n", n, err);
+    fc_buffer_free(dX);
+    fc_buffer_free(dy);
+    fc_buffer_free(dj);
+    free(X);
+    free(want);
+    free(got);
+    ASSERT_INT_EQ(rc, 0);
+    ASSERT_TRUE(err <= HC_TOL);
+}
+
+static unsigned long long launches_now(void) {
+    fc_call_census cs;
+    fc_call_census_read(&cs);
+    return cs.launches;
+}
+
+/* A decoder layer is mix(attn) + block + mix(ffn) + MoE; a one-token mixer must cost 2
+ * launches with the combine inside, a batched one 3, and the standalone combine 1. */
+static void test_launch_count(void) {
+    const hc_shape s = { 2048, 4, 256, HC_GGUF_BF16, 1 };
+    hc_model md;
+    hc_call c, b;
+    model_init(&md, &s);
+    call_init(&c, &s, 1, 1);
+    call_init(&b, &s, 8, 1);
+    const fc_hc_dims d = { s.e, s.hc, s.lr, HC_EPS };
+    const fc_hc_io io = call_io(&c), iob = call_io(&b);
+    fc_call_census_enable(1);
+    const unsigned long long l0 = launches_now();
+    const int rc = fc_hc_mix_ctx(g_ctx, &d, &md.w, &io, 1);
+    const unsigned long long l1 = launches_now();
+    const int rc2 = fc_hc_combine_ctx(g_ctx, &d, c.dX, c.dy, c.dinjp, 1);
+    const unsigned long long l2 = launches_now();
+    const int rc3 = fc_hc_mix_ctx(g_ctx, &d, &md.w, &iob, 8);
+    const unsigned long long l3 = launches_now();
+    fc_call_census_enable(0);
+    fc_sync_ctx(g_ctx);
+    printf("    launches: mixer (combine fused) %llu, per layer %llu; standalone combine %llu; "
+           "8-token mixer %llu\n", l1 - l0, 2 * (l1 - l0), l2 - l1, l3 - l2);
+    call_free(&c);
+    call_free(&b);
+    model_free(&md);
+    ASSERT_INT_EQ(rc, 0);
+    ASSERT_INT_EQ(rc2, 0);
+    ASSERT_INT_EQ((long)(l1 - l0), 2);
+    ASSERT_INT_EQ(rc3, 0);
+    ASSERT_INT_EQ((long)(l2 - l1), 1);
+    ASSERT_INT_EQ((long)(l3 - l2), 3);
+}
+
+/* Bad shapes, types and buffers are refused before anything launches. */
+static void test_refusals(void) {
+    const hc_shape s = { 64, 4, 8, HC_GGUF_BF16, 1 };
+    hc_model md;
+    hc_call c;
+    model_init(&md, &s);
+    call_init(&c, &s, 1, 1);
+    fc_hc_dims d = { s.e, s.hc, s.lr, HC_EPS };
+    fc_hc_io io = call_io(&c);
+    fc_hc_weights w = md.w;
+    fc_call_census_enable(1);
+    const unsigned long long l0 = launches_now();
+    w.wtype = 1;                                   /* F16: not supported */
+    ASSERT_INT_EQ(fc_hc_mix_ctx(g_ctx, &d, &w, &io, 1), -1);
+    w = md.w;
+    io.X_out = io.X;                               /* aliasing */
+    ASSERT_INT_EQ(fc_hc_mix_ctx(g_ctx, &d, &w, &io, 1), -1);
+    io = call_io(&c);
+    io.inject = NULL;                              /* inject weights without an output */
+    ASSERT_INT_EQ(fc_hc_mix_ctx(g_ctx, &d, &w, &io, 1), -1);
+    io = call_io(&c);
+    ASSERT_INT_EQ(fc_hc_mix_ctx(g_ctx, &d, &w, &io, 2), -1);   /* buffers hold 1 token */
+    d.hc = 5;
+    ASSERT_INT_EQ(fc_hc_mix_ctx(g_ctx, &d, &w, &io, 1), -1);
+    ASSERT_INT_EQ(fc_hc_combine_ctx(g_ctx, &d, c.dX, c.dy, c.dinjp, 1), -1);
+    const unsigned long long l1 = launches_now();
+    fc_call_census_enable(0);
+    call_free(&c);
+    model_free(&md);
+    ASSERT_INT_EQ((long)(l1 - l0), 0);
+}
+
+static double now_us(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec * 1e6 + (double)ts.tv_nsec / 1e3;
+}
+
+/* GPU time per call: k calls captured into one graph, replayed reps times between two timing
+ * events, so the host's launch cost is out of the number. op 0 = mixer, 1 = standalone
+ * combine (a one-kernel floor). -1 when graphs or timing events are unavailable. */
+static double graph_us_per_call(int op, const fc_hc_dims *d, const fc_hc_weights *w,
+                                const fc_hc_io *io, int n) {
+    const int k = 20, reps = 10;
+    if (fc_graph_begin_ctx(g_ctx) != 0)
+        return -1.0;
+    int rc = 0;
+    for (int i = 0; i < k; i++)
+        rc |= op ? fc_hc_combine_ctx(g_ctx, d, io->X, io->y, io->inject_prev, n)
+                 : fc_hc_mix_ctx(g_ctx, d, w, io, n);
+    fc_graph *g = fc_graph_end_ctx(g_ctx);
+    fc_event *a = fc_tevent_create_ctx(g_ctx), *b = fc_tevent_create_ctx(g_ctx);
+    float ms = -1.0f;
+    if (g && rc == 0 && a && b && fc_graph_launch(g) == 0) {
+        fc_sync_ctx(g_ctx);
+        fc_tevent_record_ctx(g_ctx, a);
+        for (int r = 0; r < reps; r++)
+            fc_graph_launch(g);
+        fc_tevent_record_ctx(g_ctx, b);
+        fc_sync_ctx(g_ctx);
+        if (fc_tevent_elapsed_ms(a, b, &ms) != 0)
+            ms = -1.0f;
+    }
+    fc_event_free(a);
+    fc_event_free(b);
+    fc_graph_free(g);
+    return ms < 0.0f ? -1.0 : (double)ms * 1e3 / (k * reps);
+}
+
+/* Not a gate: time per mixer at the Qwen4 shape, decode (n = 1) and prefill chunks. "gpu"
+ * is the device time with launches back to back (a graph, as a captured forward runs);
+ * "host" is one direct call after another, which on the bank host is bound by the
+ * driver's launch cost, not the die. */
+static void test_report_timing(void) {
+    const hc_shape s = { 2048, 4, 256, HC_GGUF_BF16, 1 };
+    const int ns[4] = { 1, 8, 64, 256 }, iters = 400;   /* host calls at n = 1 */
+    hc_model md;
+    model_init(&md, &s);
+    const double wbytes = (double)(2 * s.lr + s.hc) * s.hc * s.e * 2.0;
+    for (int k = 0; k < 4; k++) {
+        if (g_timing_only && ns[k] != g_timing_only)
+            continue;
+        hc_call c;
+        call_init(&c, &s, ns[k], 1);
+        const fc_hc_dims d = { s.e, s.hc, s.lr, HC_EPS };
+        const fc_hc_io io = call_io(&c);
+        const int calls = iters / ns[k] > 20 ? iters / ns[k] : 20;
+        int rc = 0;
+        for (int i = 0; i < calls && rc == 0; i++)   /* warm-up: let the clocks ramp */
+            rc = fc_hc_mix_ctx(g_ctx, &d, &md.w, &io, ns[k]);
+        fc_sync_ctx(g_ctx);
+        const double t0 = now_us();
+        for (int i = 0; i < calls && rc == 0; i++)
+            rc = fc_hc_mix_ctx(g_ctx, &d, &md.w, &io, ns[k]);
+        fc_sync_ctx(g_ctx);
+        const double host = (now_us() - t0) / calls;
+        const double gpu = graph_us_per_call(0, &d, &md.w, &io, ns[k]);
+        const double floor = graph_us_per_call(1, &d, &md.w, &io, ns[k]);
+        printf("    timing n=%-3d gpu %7.1f us per mixer (%6.1f us/token, weights %.0f GB/s, "
+               "x80 = %.2f ms/token) | host %7.1f us per call | combine node %.1f us\n",
+               ns[k], gpu, gpu / ns[k], wbytes / gpu / 1e3, 80.0 * gpu / ns[k] / 1e3, host,
+               floor);
+        call_free(&c);
+        ASSERT_INT_EQ(rc, 0);
+        ASSERT_TRUE(gpu > 0.0);
+    }
+    model_free(&md);
+}
+
+int main(int argc, char **argv) {
+    g_ctx = fc_cuda_init_device(0);
+    if (!g_ctx || !fc_hc_available_ctx(g_ctx)) {
+        printf("test_hyper_conn: hyper-connection kernels not available on device 0 -- FAIL\n");
+        return 1;
+    }
+    if (argc == 3 && strcmp(argv[1], "--timing") == 0) {
+        g_timing_only = atoi(argv[2]);
+        RUN_TEST(report_timing);
+        fc_cuda_ctx_free(g_ctx);
+        return __ft_failed > 0 ? 1 : 0;
+    }
+    printf("test_hyper_conn: tolerance %.0e (max |gpu - ref| / max |ref| per array)\n",
+           (double)HC_TOL);
+    RUN_TEST(worked_example);
+    RUN_TEST(qwen4_bf16_decode);
+    RUN_TEST(qwen4_bf16_batch_bits);
+    RUN_TEST(qwen4_head_mixer);
+    RUN_TEST(qwen4_f32);
+    RUN_TEST(tiny_model_shape);
+    RUN_TEST(standalone_combine);
+    RUN_TEST(launch_count);
+    RUN_TEST(refusals);
+    RUN_TEST(report_timing);
+    TEST_REPORT();
+    fc_cuda_ctx_free(g_ctx);
+    return __ft_failed > 0 ? 1 : 0;
+}
