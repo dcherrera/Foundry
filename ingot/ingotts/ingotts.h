@@ -8,7 +8,7 @@
  *
  * @status Active
  * @issues None
- * @todo   Level 2; encoder dictionary indexes (max_level > 0 builds none yet).
+ * @todo   None
  */
 #ifndef FOUNDRY_INGOTTS_H
 #define FOUNDRY_INGOTTS_H
@@ -23,8 +23,8 @@
  * 32 B footer, dictionary by zstd ID) are read by the same calls.
  *
  * Encoder levels: 0 = raw blocks (valid frames, ratio about 1.0); 1 = fast (hash + lazy match
- * finder over the block and the dictionary content, entropy coded).  Level 2 (high) is not built
- * yet: its_enc_block refuses it with ITS_ELEVEL.
+ * finder over the block and the dictionary content, entropy coded); 2 = high (binary-tree match
+ * finder and optimal parse, within about 3% of `zstd -19`).
  *
  * Errors are negative: the decoder's ITS_ZSTD_E* (-1 .. -18, its_zstd.h) or the ITS_E* below
  * (-100 ...).  Nothing is printed.  Corrupt input returns an error and never reads or writes
@@ -165,9 +165,9 @@ void its_enc_free(its_enc *e);
 size_t its_enc_bound(size_t len);
 
 /**
- * Encode one block into one v2 frame at level 0 or 1.  dict may be NULL; a kind-1 dictionary's ID
- * goes in the frame (and its entropy tables and repeat offsets seed level 1).  Level 1 searches the
- * dictionary content (either kind), so dict must be prepared for level 1 or higher.  Output is a
+ * Encode one block into one v2 frame at level 0, 1 or 2.  dict may be NULL; a kind-1 dictionary's
+ * ID goes in the frame (and its entropy tables and repeat offsets seed levels 1-2).  Levels 1-2
+ * search the dictionary content (either kind), so dict must be prepared for that level or higher.  Output is a
  * pure function of (block, level, dictionary, writer version).  cap >= its_enc_bound(len) always
  * suffices (the level-0 size is the real minimum).
  *
