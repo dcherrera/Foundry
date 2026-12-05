@@ -8,7 +8,7 @@
  *
  * @status Active
  * @issues None
- * @todo   Levels 1 and 2; encoder dictionary indexes (max_level > 0 builds none yet).
+ * @todo   Level 2; encoder dictionary indexes (max_level > 0 builds none yet).
  */
 #ifndef FOUNDRY_INGOTTS_H
 #define FOUNDRY_INGOTTS_H
@@ -22,8 +22,9 @@
  * history, so any block decodes alone and a shard grows by appending.  v1 shards (16 B header,
  * 32 B footer, dictionary by zstd ID) are read by the same calls.
  *
- * Encoder levels: 0 = raw blocks (valid frames, ratio about 1.0).  Levels 1 (fast) and 2 (high)
- * are not built yet: its_enc_block refuses them with ITS_ELEVEL.
+ * Encoder levels: 0 = raw blocks (valid frames, ratio about 1.0); 1 = fast (hash + lazy match
+ * finder over the block, entropy coded; no dictionary search yet).  Level 2 (high) is not built
+ * yet: its_enc_block refuses it with ITS_ELEVEL.
  *
  * Errors are negative: the decoder's ITS_ZSTD_E* (-1 .. -18, its_zstd.h) or the ITS_E* below
  * (-100 ...).  Nothing is printed.  Corrupt input returns an error and never reads or writes
@@ -162,8 +163,10 @@ void its_enc_free(its_enc *e);
 size_t its_enc_bound(size_t len);
 
 /**
- * Encode one block into one v2 frame.  dict may be NULL; a kind-1 dictionary's ID goes in the
- * frame.
+ * Encode one block into one v2 frame at level 0 or 1.  dict may be NULL; a kind-1 dictionary's ID
+ * goes in the frame (and its entropy tables and repeat offsets seed level 1).  Output is a pure
+ * function of (block, level, dictionary, writer version).  cap >= its_enc_bound(len) always
+ * suffices (the level-0 size is the real minimum).
  *
  * @return frame bytes (> 0), or ITS_EARG / ETOOBIG / ELEVEL / EDST
  *

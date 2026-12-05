@@ -14,9 +14,7 @@
 
 static const unsigned MAX_LOG[3] = {ITZ_LL_LOG_MAX, ITZ_OF_LOG_MAX, ITZ_ML_LOG_MAX};
 
-/* Offset_Value for a match at off after ll literals, and the repeat-offset update, exactly as the
- * decoder resolves it (§3.1.1.5): the repeat codes are preferred when they name off. */
-static uint32_t offset_value(uint32_t *rep, uint32_t off, uint32_t ll)
+uint32_t itse_rep_update(uint32_t *rep, uint32_t off, uint32_t ll)
 {
     uint32_t ofv = off + 3;
 
@@ -60,7 +58,7 @@ static void sequence_codes(itse_ctx *c, const its_seq *seq, size_t nseq, uint32_
     nsym[0] = nsym[1] = nsym[2] = 0;
     for (size_t i = 0; i < nseq; i++) {
         uint32_t ll = seq[i].lit_len, mlb = seq[i].match_len - 3;
-        uint32_t ofv = offset_value(rep, seq[i].offset, ll);
+        uint32_t ofv = itse_rep_update(rep, seq[i].offset, ll);
         unsigned code[3];
 
         code[ITSE_LL] = ll < 64 ? c->ll_small[ll] : itz_highbit32(ll) + 19;

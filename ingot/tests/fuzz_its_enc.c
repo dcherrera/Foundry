@@ -7,8 +7,10 @@
  *         a literal count (literal bytes come from the input) and whether a match follows; a match
  *         takes a length and an offset into the history (frame so far + dictionary), or a recent
  *         offset.  The entropy stage writes the frame (format blocks at a cut chosen by the input),
- *         which must be no bigger than raw blocks with the same cuts and decode, in our decoder, back to the content.  The first
- *         byte picks no dictionary, the golden raw one, or the golden formatted one.
+ *         which must be no bigger than raw blocks with the same cuts and decode, in our decoder,
+ *         back to the content.  The first byte picks no dictionary, the golden raw one, or the
+ *         golden formatted one; with its top bit set the rest of the input is instead one block
+ *         for level 1 (its_enc_block), checked the same way through its_block_decode.
  *
  *   ITS_FUZZ_DATA=ingot/tests/data ingot/build/fuzz_its_enc CORPUS_DIR -max_total_time=N
  *
@@ -30,6 +32,7 @@ int LLVMFuzzerInitialize(int *argc, char ***argv);
 
 static its_zstd_ctx *dctx;
 static itse_ctx *ectx;
+static its_enc *enc1;
 static its_dict *dicts[2];
 static uint8_t *content, *back, *frame;
 static its_seq *seqs;
@@ -58,6 +61,7 @@ int LLVMFuzzerInitialize(int *argc, char ***argv)
     (void)argv;
     dctx = its_zstd_ctx_new();
     ectx = itse_ctx_new();
+    enc1 = its_enc_new(ITS_LEVEL_FAST, CONTENT_MAX);
     content = malloc(CONTENT_MAX);
     back = malloc(CONTENT_MAX);
     frame = malloc(its_enc_bound(CONTENT_MAX) + 64);
@@ -78,6 +82,22 @@ static uint32_t take(const uint8_t *d, size_t size, size_t *at, unsigned bytes)
     return v;
 }
 
+/* The input after two bytes as one level-1 block. */
+static int level1(const uint8_t *data, size_t size)
+{
+    const its_dict *dict = data[0] % 3 ? dicts[data[0] % 3 - 1] : NULL;
+    size_t n = size - 2 < CONTENT_MAX ? size - 2 : CONTENT_MAX;
+    int64_t flen = its_enc_block(enc1, data + 2, n, dict, ITS_LEVEL_FAST, frame, its_enc_bound(n));
+    int r = flen > 0 ? its_block_decode(dctx, frame, (size_t)flen, dict, back, n) : (int)flen;
+
+    if (flen <= 0 || (size_t)flen > its_enc_bound(n) || r || memcmp(back, data + 2, n)) {
+        fprintf(stderr, "fuzz_its_enc: level 1, %zu bytes: frame %lld, decode %s\n", n,
+                (long long)flen, its_error_name(r));
+        abort();
+    }
+    return 0;
+}
+
 int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
 {
     itse_parse_block blocks[8];
@@ -87,6 +107,8 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
 
     if (size < 2)
         return 0;
+    if (data[0] & 0x80)
+        return level1(data, size);
     const its_dict *dict = data[0] % 3 ? dicts[data[0] % 3 - 1] : NULL;
     size_t dlen = dict ? dict->zd->content_len : 0, cut = 1 + (size_t)data[1] * 997;
 

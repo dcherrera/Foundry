@@ -2,11 +2,12 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright (C) 2026 David (Corey) Herrera
 #
-# Prove the IngotTS encoder tests can fail: build each mutant of the entropy stage in a scratch copy
-# (ingot/build/mut_enc/), then run the C suite (test_its_enc) and the CLI replay / oracle / golden
-# script (test_its_enc.sh).  Every mutant must be caught: a broken stream fails a round trip, a
+# Prove the IngotTS encoder tests can fail: build each mutant of the entropy stage or the level-1
+# match finder in a scratch copy (ingot/build/mut_enc/), then run the C suites (test_its_enc,
+# test_its_enc_fast) and the CLI scripts (test_its_enc.sh: replay / oracle / golden;
+# test_its_enc_fast.sh: oracle / ratio floor / golden / -O0).  Every mutant must be caught: a broken stream fails a round trip, a
 # changed tie rule fails the golden hashes, a mutant that only loses ratio fails the ratio floor.
-#   Usage: sh ingot/tests/its_enc_mutants.sh
+#   Usage: sh ingot/tests/its_enc_mutants.sh       (ITS_MUT_ONLY=its_enc_fast.c: only that file's mutants)
 set -u
 cd "$(dirname "$0")/.." || exit 2
 M=build/mut_enc
@@ -35,13 +36,24 @@ its_enc_seq.c@    uint64_t bits = (uint64_t)desc_len * 8 * 256;@    uint64_t bit
 its_enc_seq.c@        if (y >= 2u << 16) {@        if (y >= 3u << 16) {
 its_enc_block.c@        if (c->fresh.valid)\n            memcpy(&c->trial.huf, &c->fresh, sizeof(c->trial.huf));@
 its_enc_block.c@itse_sequences(c, seq, nseq, &c->trial, c->body + nl, blen - 1 - nl)@itse_sequences(c, seq, nseq, &c->ent, c->body + nl, blen - 1 - nl)
-its_enc_block.c@    if (all_equal(blk, blen)) {@    if (0) {'
+its_enc_block.c@    if (all_equal(blk, blen)) {@    if (0) {
+its_enc_fast.c@#define FAST_DEPTH   4@#define FAST_DEPTH   1
+its_enc_fast.c@    f->base = f->next;@    f->base = 1;
+its_enc_fast.c@gain(n2.len, n2.off) > gain(m.len, m.off) + 4@gain(n2.len, n2.off) > gain(m.len, m.off)
+its_enc_fast.c@        itse_rep_update(rep, m.off, (uint32_t)(at - anchor));@
+its_enc_fast.c@for (size_t p = pos + 1; p < at + m.len && p <= last; p++)@for (size_t p = at + 2; p < at + m.len && p <= last; p++)
+its_enc_fast.c@    return (uint32_t)((v << 24) * FAST_PRIME >> (64 - log));@    return (uint32_t)((v << 16) * FAST_PRIME >> (64 - log));
+its_enc_fast.c@    if (rep0 > pos || room < FAST_REP_MIN)@    if (room < FAST_REP_MIN)
+its_enc_fast.c@    if ((uint64_t)f->next + (uint64_t)len + 1 >= UINT32_MAX) {@    if (0) {
+its_enc_fast.c@        if (n > m.len) {@        if (n >= m.len) {
+its_enc_fast.c@            pos += 1 + ((pos - anchor) >> FAST_SKIP);@            pos += 2 + ((pos - anchor) >> FAST_SKIP);
+its_enc.c@    itse_fast_frame(e->fast, len);@'
 
 SRC="$M/root/ingot/ingotts/its_sha256.c $M/root/ingot/ingotts/its_container_format.c
-     $M/root/ingot/ingotts/its_dict.c $M/root/ingot/ingotts/its_enc.c
+     $M/root/ingot/ingotts/its_dict.c $M/root/ingot/ingotts/its_enc.c $M/root/ingot/ingotts/its_block.c
      $M/root/ingot/ingotts/its_enc_fse.c $M/root/ingot/ingotts/its_enc_huf.c
      $M/root/ingot/ingotts/its_enc_literals.c $M/root/ingot/ingotts/its_enc_seq.c
-     $M/root/ingot/ingotts/its_enc_block.c
+     $M/root/ingot/ingotts/its_enc_block.c $M/root/ingot/ingotts/its_enc_fast.c
      $M/root/ingot/ingotts/its_zstd_frame.c $M/root/ingot/ingotts/its_zstd_entropy.c
      $M/root/ingot/ingotts/its_zstd_literals.c $M/root/ingot/ingotts/its_xxh64.c"
 SEQ="$M/root/ingot/ingotts/its_zstd_seq.c"
@@ -56,15 +68,20 @@ fresh() {
 build() {
     rm -f "$M"/bin_*
     $CC $CFLAGS -o "$M/bin_test_its_enc" tests/test_its_enc.c $SRC $SEQ 2>/dev/null &&
-        $CC $CFLAGS -o "$M/bin_its_enc_tool" tests/its_enc_tool.c $SRC 2>/dev/null
+        $CC $CFLAGS -o "$M/bin_test_its_enc_fast" tests/test_its_enc_fast.c $SRC $SEQ -lpthread 2>/dev/null &&
+        $CC $CFLAGS -o "$M/bin_its_enc_tool" tests/its_enc_tool.c $SRC 2>/dev/null &&
+        $CC $(echo "$CFLAGS" | sed 's/-O2/-O0/') -o "$M/bin_its_enc_tool_O0" tests/its_enc_tool.c $SRC 2>/dev/null
 }
 
 # Prints the number of suites that failed (0 = mutant survived).
 suites() {
     n=0
     "$M/bin_test_its_enc" tests/data >/dev/null 2>&1 || n=$((n + 1))
+    "$M/bin_test_its_enc_fast" tests/data >/dev/null 2>&1 || n=$((n + 1))
     ITS_ENC_TOOL="$M/bin_its_enc_tool" ITS_ENC_CORPUS="$M/corpus" sh tests/test_its_enc.sh \
         > "$M/last.log" 2>&1 || n=$((n + 1))
+    ITS_ENC_TOOL="$M/bin_its_enc_tool" ITS_ENC_TOOL_O0="$M/bin_its_enc_tool_O0" \
+        ITS_FAST_CORPUS="$M/fcorpus" sh tests/test_its_enc_fast.sh >> "$M/last.log" 2>&1 || n=$((n + 1))
     echo $n
 }
 
@@ -78,12 +95,14 @@ base=$(suites)
 printf '%s\n' "$MUTANTS" > "$M/list"
 while IFS='@' read -r file old new; do
     total=$((total + 1))
+    case "$file" in ${ITS_MUT_ONLY:-*}) ;; *) total=$((total - 1)); continue ;; esac
     fresh
     OLD=$old NEW=$new perl -0pi -e '$o = $ENV{OLD}; $o =~ s/\\n/\n/g; $w = $ENV{NEW}; $w =~ s/\\n/\n/g;
         $n = s/\Q$o\E/$w/; die "pattern not found\n" unless $n' "$M/root/ingot/ingotts/$file" ||
         { echo "mutant $total: pattern not found in $file"; continue; }
     if ! build; then echo "mutant $total ($file): does not build"; continue; fi
     f=$(suites)
+    cp "$M/last.log" "$M/log.$total"
     why=$(grep -m1 -oE 'FAIL: (golden|replay total|replay [^:]*: ours|ours|cli|synth|our decoder)' "$M/last.log")
     if [ "$f" -gt 0 ]; then caught=$((caught + 1)); v=caught; else v=MISSED; fi
     echo "mutant $total ($file): $v ($f suites failed${why:+; first script failure: $why})"

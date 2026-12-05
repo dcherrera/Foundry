@@ -235,6 +235,12 @@ size_t itse_literals(const uint8_t *lit, size_t n, const itz_huf_table *prev, it
                      uint8_t *dst, size_t cap);
 
 /**
+ * Offset_Value for a match at off after ll literals, and the repeat-offset update of rep, exactly
+ * as the decoder resolves it (§3.1.1.5); the repeat codes are preferred when they name off.
+ */
+uint32_t itse_rep_update(uint32_t *rep, uint32_t off, uint32_t ll);
+
+/**
  * Sequences section for seq[0..nseq) into dst: codes from the RFC tables (offsets through the
  * repeat offsets rep, updated), per symbol type Predefined / RLE / FSE_Compressed / Repeat by
  * exact cost (description + coded bits; ties to the lower mode), backward bitstream.  The
@@ -266,9 +272,39 @@ int64_t itse_frame(itse_ctx *c, const uint8_t *src, size_t len, const its_dict *
     predefined tables with their encode tables. */
 void itse_seq_tables(itse_ctx *c);
 
+/* ---- level 1 match finder (its_enc_fast.c) ---- */
+
+/** Hash heads and chains over one frame's positions (white-box tests read next). */
+typedef struct itse_fast {
+    unsigned  hash_log;         /* 17 for blocks up to 1 MiB, else 18 */
+    uint32_t  base;             /* positions of the current frame are base + i */
+    uint32_t  next;             /* the next frame's base */
+    uint32_t *head;
+    uint32_t *chain;            /* one per position of the largest block */
+    size_t    chain_len;
+} itse_fast;
+
+/** Tables for blocks of at most block_max bytes.  NULL on out of memory. */
+itse_fast *itse_fast_new(size_t block_max);
+void       itse_fast_free(itse_fast *f);
+
+/** Start a frame of len bytes: older positions become stale (cleared only on counter wrap). */
+void itse_fast_frame(itse_fast *f, size_t len);
+
+/**
+ * Parse format block [bs, be) of the frame src[0..len) (bs is where the previous call ended, or
+ * 0): matches reach back to the frame start.  rep: the repeat offsets in force at bs.  Writes at
+ * most ITSE_SEQ_MAX sequences; the bytes after the last are literals.  @return their count
+ */
+size_t itse_fast_parse(itse_fast *f, const uint8_t *src, size_t len, size_t bs, size_t be,
+                       const uint32_t *rep, its_seq *seq);
+
 /* ---- frames (its_enc.c) ---- */
 
 /** Magic + frame header for a len-byte block (§17.7).  @return its length (<= 13) */
 size_t its_enc_frame_header(uint8_t *dst, size_t len, const its_dict *dict);
+
+/** The level 1 tables of e (NULL below level 1), for white-box tests. */
+itse_fast *itse_enc_fast_state(its_enc *e);
 
 #endif /* FOUNDRY_INGOTTS_ENC_INTERNAL_H */
