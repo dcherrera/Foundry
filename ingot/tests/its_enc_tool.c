@@ -14,7 +14,8 @@
  *   its_enc_tool enc LEVEL IN OUT BLOCK [DICT KIND]   IN cut into BLOCK-byte blocks, one frame each,
  *                                                frames back to back in OUT
  *   its_enc_tool bench LEVEL IN BLOCK [N] [DICT KIND]   encode IN in memory N times (default 5);
- *                                                best MB/s of input, one thread, and the ratio
+ *                                                best MB/s of input, one thread, the ratio, the
+ *                                                dictionary's preparation time and peak RSS
  *   its_enc_tool cut IN BLOCK PREFIX             IN cut into PREFIX.000000, PREFIX.000001, ...
  *   its_enc_tool dictblock DICT SIZE SEED OUT    SIZE bytes that copy from DICT (far end, end
  *                                                into the frame, anywhere): syn_dict_block
@@ -29,6 +30,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+
+#include <sys/resource.h>
 
 #define ITS_TEST_NO_CHECK
 #include "ingot/ingotts/its_enc_internal.h"
@@ -178,6 +181,20 @@ out:
     return r;
 }
 
+/* Peak resident set of this process in KiB (ru_maxrss: bytes on macOS, KiB elsewhere). */
+static long peak_rss_kib(void)
+{
+    struct rusage u;
+
+    if (getrusage(RUSAGE_SELF, &u) != 0)
+        return -1;
+#ifdef __APPLE__
+    return (long)(u.ru_maxrss / 1024);
+#else
+    return (long)u.ru_maxrss;
+#endif
+}
+
 static double now_s(void)
 {
     struct timespec t;
@@ -186,13 +203,13 @@ static double now_s(void)
     return (double)t.tv_sec + (double)t.tv_nsec * 1e-9;
 }
 
-/* Load and prepare a dictionary for level 1; *prep_s gets the its_dict_new time when not NULL. */
+/* Load and prepare a dictionary for levels 1-2; *prep_s gets the its_dict_new time if not NULL. */
 static int load_dict(const char *path, const char *kind, its_dict **d, double *prep_s)
 {
     size_t n = 0;
     uint8_t *buf = its_test_read(path, &n);
     double t0 = now_s();
-    int r = buf ? its_dict_new(buf, n, atoi(kind), ITS_LEVEL_FAST, d) : ITS_EIO;
+    int r = buf ? its_dict_new(buf, n, atoi(kind), ITS_LEVEL_HIGH, d) : ITS_EIO;
 
     if (prep_s)
         *prep_s = now_s() - t0;
@@ -378,6 +395,8 @@ static int cmd_enc(int argc, char **argv, int bench)
                argv[3], n, (long long)len, len ? (double)n / (double)len : 0.0, best, reps);
     if (bench && dict)
         printf("bench dictionary %s: prepared in %.1f ms\n", dpath, prep_s * 1e3);
+    if (bench)
+        printf("bench peak RSS %ld KiB\n", peak_rss_kib());
     else if (its_test_write(argv[4], out, (size_t)len))
         goto out;
     r = 0;

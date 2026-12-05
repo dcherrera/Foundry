@@ -57,12 +57,35 @@ itse_fast *itse_fast_new(size_t block_max)
     return f;
 }
 
+itse_fast *itse_fast_new_shared(size_t block_max, uint32_t *head, uint32_t *chain)
+{
+    itse_fast *f = calloc(1, sizeof(*f));
+
+    if (!f)
+        return NULL;
+    f->head_log = f->hash_log = block_max <= (1u << 20) ? 17 : 18;
+    f->chain_len = block_max ? block_max : 1;
+    f->head = head;
+    f->chain = chain;
+    f->shared = 1;
+    itse_fast_reset(f);
+    return f;
+}
+
+void itse_fast_reset(itse_fast *f)
+{
+    memset(f->head, 0, ((size_t)1 << f->head_log) * sizeof(*f->head));
+    f->base = f->next = 1;
+}
+
 void itse_fast_free(itse_fast *f)
 {
     if (!f)
         return;
-    free(f->head);
-    free(f->chain);
+    if (!f->shared) {
+        free(f->head);
+        free(f->chain);
+    }
     free(f);
 }
 

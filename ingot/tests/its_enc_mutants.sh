@@ -3,10 +3,10 @@
 # Copyright (C) 2026 David (Corey) Herrera
 #
 # Prove the IngotTS encoder tests can fail: build each mutant of the entropy stage, the level-1
-# match finder or the dictionary index in a scratch copy (ingot/build/mut_enc/), then run the C
-# suites (test_its_enc, test_its_enc_fast, test_its_enc_dict) and the CLI scripts (test_its_enc.sh:
-# replay / oracle / golden; test_its_enc_fast.sh and test_its_enc_dict.sh: oracle / ratio floor /
-# golden / -O0).  Every mutant must be caught: a broken stream fails a round trip, a changed tie
+# match finder, the dictionary index or level 2 in a scratch copy (ingot/build/mut_enc/), then run
+# the C suites (test_its_enc, test_its_enc_fast, test_its_enc_dict, test_its_enc_high) and the CLI
+# scripts (test_its_enc.sh: replay / oracle / golden; test_its_enc_{fast,dict,high}.sh: oracle /
+# ratio floor / golden / -O0).  Every mutant must be caught: a broken stream fails a round trip, a changed tie
 # rule fails the golden hashes, a mutant that only loses ratio fails the ratio floor.
 #   Usage: sh ingot/tests/its_enc_mutants.sh   (ITS_MUT_ONLY="its_enc_fast.c its_enc_dict.c": only
 #          those files' mutants; space-separated globs)
@@ -65,6 +65,19 @@ its_enc_internal.h@k + itse_common(src + pos + k, src, room - k)@k + itse_common
 its_enc_internal.h@    return itse_dict_common(src, pos, x, x->len - (off - pos), room);@    return itse_dict_common(src, pos, x, x->len - (off - pos) + 1, room);
 its_enc_internal.h@src[p] == x->content[x->len - (off - p)]@src[p] == x->content[x->len - (off - p) - 1]
 its_dict.c@    if (max_level >= ITS_LEVEL_FAST) {@    if (max_level > ITS_LEVEL_FAST) {
+its_enc_high.c@    if (price < nd[j].price) {@    if (price <= nd[j].price) {
+its_enc_high.c@                    itse_ll_price(pr, 0);@                    0;
+its_enc_high.c@    offs[2] = at->litlen ? at->rep[2] : at->rep[0] - 1;@    offs[2] = at->litlen ? at->rep[2] : at->rep[0];
+its_enc_high.c@            m = next[1];@            m = next[0];
+its_enc_high.c@(uint32_t)(pos + j - nd[j].mlen), nd[j].mlen@(uint32_t)(pos + j - nd[j].mlen + 1), nd[j].mlen
+its_enc_high.c@#define HIGH_COMPARES   64@#define HIGH_COMPARES   8
+its_enc_high.c@        p += 1 + (top > HIGH_SKIP_FROM@        p += 2 + (top > HIGH_SKIP_FROM
+its_enc_high.c@    h->base = h->next;@    h->base = 1;
+its_enc_price.c@        prices[s] = lt - itse_log2_q8(count[s] + 1);@        prices[s] = lt;
+its_enc_price.c@        if (y >= 2u << 16) {@        if (y > 2u << 16) {
+its_enc_price.c@        s->lit[i] >>= 1;@
+its_enc_price.c@        p->ml_small[v] = p->ml[c] + 256u * itz_ml_bits[c];@        p->ml_small[v] = p->ml[c];
+its_enc.c@    if (bs == 0) {@    if (0) {
 its_enc.c@ ||\n        (dict && level >= ITS_LEVEL_FAST && level > dict->max_level))@)'
 
 SRC="$M/root/ingot/ingotts/its_sha256.c $M/root/ingot/ingotts/its_container_format.c
@@ -73,6 +86,7 @@ SRC="$M/root/ingot/ingotts/its_sha256.c $M/root/ingot/ingotts/its_container_form
      $M/root/ingot/ingotts/its_enc_literals.c $M/root/ingot/ingotts/its_enc_seq.c
      $M/root/ingot/ingotts/its_enc_block.c $M/root/ingot/ingotts/its_enc_fast.c
      $M/root/ingot/ingotts/its_enc_dict.c $M/root/ingot/ingotts/its_enc_sais.c
+     $M/root/ingot/ingotts/its_enc_price.c $M/root/ingot/ingotts/its_enc_high.c
      $M/root/ingot/ingotts/its_shard_read.c
      $M/root/ingot/ingotts/its_shard_write.c $M/root/ingot/ingotts/its_zstd_frame.c $M/root/ingot/ingotts/its_zstd_entropy.c
      $M/root/ingot/ingotts/its_zstd_literals.c $M/root/ingot/ingotts/its_xxh64.c"
@@ -90,6 +104,7 @@ build() {
     $CC $CFLAGS -o "$M/bin_test_its_enc" tests/test_its_enc.c $SRC $SEQ 2>/dev/null &&
         $CC $CFLAGS -o "$M/bin_test_its_enc_fast" tests/test_its_enc_fast.c $SRC $SEQ -lpthread 2>/dev/null &&
         $CC $CFLAGS -o "$M/bin_test_its_enc_dict" tests/test_its_enc_dict.c $SRC $SEQ -lpthread 2>/dev/null &&
+        $CC $CFLAGS -o "$M/bin_test_its_enc_high" tests/test_its_enc_high.c $SRC $SEQ -lpthread 2>/dev/null &&
         $CC $CFLAGS -o "$M/bin_its_enc_tool" tests/its_enc_tool.c $SRC 2>/dev/null &&
         $CC $(echo "$CFLAGS" | sed 's/-O2/-O0/') -o "$M/bin_its_enc_tool_O0" tests/its_enc_tool.c $SRC 2>/dev/null
 }
@@ -101,12 +116,15 @@ suites() {
     "$M/bin_test_its_enc_fast" tests/data >/dev/null 2>&1 || n=$((n + 1))
     mkdir -p "$M/work"
     "$M/bin_test_its_enc_dict" tests/data "$M/work" >/dev/null 2>&1 || n=$((n + 1))
+    "$M/bin_test_its_enc_high" tests/data >/dev/null 2>&1 || n=$((n + 1))
     ITS_ENC_TOOL="$M/bin_its_enc_tool" ITS_ENC_CORPUS="$M/corpus" sh tests/test_its_enc.sh \
         > "$M/last.log" 2>&1 || n=$((n + 1))
     ITS_ENC_TOOL="$M/bin_its_enc_tool" ITS_ENC_TOOL_O0="$M/bin_its_enc_tool_O0" \
         ITS_FAST_CORPUS="$M/fcorpus" sh tests/test_its_enc_fast.sh >> "$M/last.log" 2>&1 || n=$((n + 1))
     ITS_ENC_TOOL="$M/bin_its_enc_tool" ITS_ENC_TOOL_O0="$M/bin_its_enc_tool_O0" \
         ITS_DICT_CORPUS="$M/dcorpus" sh tests/test_its_enc_dict.sh >> "$M/last.log" 2>&1 || n=$((n + 1))
+    ITS_ENC_TOOL="$M/bin_its_enc_tool" ITS_ENC_TOOL_O0="$M/bin_its_enc_tool_O0" \
+        ITS_HIGH_CORPUS="$M/hcorpus" sh tests/test_its_enc_high.sh >> "$M/last.log" 2>&1 || n=$((n + 1))
     echo $n
 }
 

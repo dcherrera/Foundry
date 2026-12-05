@@ -10,9 +10,9 @@
  *         which must be no bigger than raw blocks with the same cuts and decode, in our decoder,
  *         back to the content.  The first byte picks no dictionary, the golden raw one, or the
  *         golden formatted one; with its top bit set the rest of the input is instead one block
- *         for level 1 (its_enc_block), checked the same way through its_block_decode (bit 6 with a
- *         dictionary: the block splices in slices of the dictionary's content, so level 1 matches
- *         into it).
+ *         for level 1 or (bit 5) level 2 (its_enc_block, one context for both), checked the same
+ *         way through its_block_decode (bit 6 with a dictionary: the block splices in slices of the
+ *         dictionary's content, so the encoder matches into it).
  *
  *   ITS_FUZZ_DATA=ingot/tests/data ingot/build/fuzz_its_enc CORPUS_DIR -max_total_time=N
  *
@@ -52,7 +52,7 @@ static its_dict *load(const char *dir, const char *name, int kind)
         return NULL;
     n = fread(buf, 1, sizeof(buf), f);
     fclose(f);
-    return its_dict_new(buf, n, kind, ITS_LEVEL_FAST, &d) == 0 ? d : NULL;
+    return its_dict_new(buf, n, kind, ITS_LEVEL_HIGH, &d) == 0 ? d : NULL;
 }
 
 int LLVMFuzzerInitialize(int *argc, char ***argv)
@@ -63,7 +63,7 @@ int LLVMFuzzerInitialize(int *argc, char ***argv)
     (void)argv;
     dctx = its_zstd_ctx_new();
     ectx = itse_ctx_new();
-    enc1 = its_enc_new(ITS_LEVEL_FAST, CONTENT_MAX);
+    enc1 = its_enc_new(ITS_LEVEL_HIGH, CONTENT_MAX);
     content = malloc(CONTENT_MAX);
     back = malloc(CONTENT_MAX);
     frame = malloc(its_enc_bound(CONTENT_MAX) + 64);
@@ -104,10 +104,12 @@ static size_t splice(const uint8_t *data, size_t size, const its_dict *dict)
     return n;
 }
 
-/* The input after two bytes as one level-1 block, or (data[0] bit 6, with a dictionary) spliced
- * with dictionary slices. */
+/* The input after two bytes as one level-1 block (level 2 with data[0] bit 5; one context serves
+ * both, so levels alternate on it), or (bit 6, with a dictionary) spliced with dictionary
+ * slices. */
 static int level1(const uint8_t *data, size_t size)
 {
+    int level = data[0] & 0x20 ? ITS_LEVEL_HIGH : ITS_LEVEL_FAST;
     const its_dict *dict = data[0] % 3 ? dicts[data[0] % 3 - 1] : NULL;
     const uint8_t *src = data + 2;
     size_t n = size - 2 < CONTENT_MAX ? size - 2 : CONTENT_MAX;
@@ -116,11 +118,11 @@ static int level1(const uint8_t *data, size_t size)
         n = splice(data, size, dict);
         src = content;
     }
-    int64_t flen = its_enc_block(enc1, src, n, dict, ITS_LEVEL_FAST, frame, its_enc_bound(n));
+    int64_t flen = its_enc_block(enc1, src, n, dict, level, frame, its_enc_bound(n));
     int r = flen > 0 ? its_block_decode(dctx, frame, (size_t)flen, dict, back, n) : (int)flen;
 
     if (flen <= 0 || (size_t)flen > its_enc_bound(n) || r || memcmp(back, src, n)) {
-        fprintf(stderr, "fuzz_its_enc: level 1, %zu bytes: frame %lld, decode %s\n", n,
+        fprintf(stderr, "fuzz_its_enc: level %d, %zu bytes: frame %lld, decode %s\n", level, n,
                 (long long)flen, its_error_name(r));
         abort();
     }

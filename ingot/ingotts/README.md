@@ -28,8 +28,8 @@ open:   header (80 B) | frame 0 ... frame k-1
 - Dictionaries are named by the sha256 of the file: formatted (kind 1, with its zstd ID) or raw content (kind
   2, up to 8 MiB).
 - Encoder: level 0 writes raw blocks (valid frames, ratio about 1.0). Level 1 (fast): per 128 KiB format
-  block a hash + lazy match parse over the block so far, then the entropy stage (below). Level 2 (high) is
-  not built yet. A dictionary names the frame (kind 1), seeds the entropy state (if formatted) and its
+  block a hash + lazy match parse over the block so far, then the entropy stage (below). Level 2 (high):
+  an optimal parse over a binary-tree match finder (below). A dictionary names the frame (kind 1), seeds the entropy state (if formatted) and its
   content is searched (either kind).
 
 ## Level 1 (`its_enc_fast.c`)
@@ -50,6 +50,22 @@ open:   header (80 B) | frame 0 ... frame k-1
   content were tried first: fast at level 1 but far short of `zstd -19` at level 2 (§17.17 E4).
 - Mac M4, one thread, 1 MiB blocks: 130-180 MB/s; ratio vs `zstd -3` on the same blocks 0.98 (generated
   documents) to 1.06 (repository code).
+
+## Level 2 (`its_enc_high.c`, `its_enc_price.c`)
+
+- Match finder: the repeat offsets, a 3-entry check; then a binary tree per 4-byte hash bucket (2^20 roots,
+  8 B per position, 64 nodes visited, suffixes ordered on up to 4 KiB); then the dictionary's suffix array
+  (8 neighbours each side). Candidates of strictly increasing length.
+- Parser: forward shortest path in windows of up to 4,096 positions (literal edges and a match edge per
+  length), repeat offsets tracked along each path; a match of 256 bytes or more is committed at once.
+- Prices (1/256 bit, integer log2) from running statistics of the parse itself: halved per format block,
+  updated after each window; a frame's first block is parsed twice (pass 1 from flat literal and
+  predefined code prices).
+- A level-2 context lends its tables to level 1; switching levels clears them (same bytes as a fresh
+  context). Memory: 8 x block + ~5.3 MiB.
+- Hash chains (the spec's first choice) stayed 5% over `zstd -19` even 1,024 deep; the binary tree is the
+  spec's fallback (§17.17 E5). Mac M4 (loaded), 1 MiB blocks: 1.8-3.0 MB/s, 1.003-1.025 x the bytes of
+  `zstd -19` on the same blocks, without and with a 4 MiB dictionary.
 
 ## Encoder entropy stage (`its_enc_internal.h`)
 
@@ -107,6 +123,9 @@ Huffman tables), `its_zstd_literals.c`, `its_zstd_seq.c` (sequences, repeat offs
 Container: `ingotts.h` (API), `its_container_internal.h`, `its_container_format.c` (layouts, frame rules),
 `its_dict.c`, `its_enc.c`, `its_block.c` (block decode, crash-recovery walk), `its_shard_read.c`,
 `its_shard_write.c`, `its_sha256.c` (FIPS 180-4, so this directory depends on nothing else).
+Encoder: `its_enc_internal.h`, `its_enc_{fse,huf,literals,seq,block}.c` (entropy stage), `its_enc_fast.c`
+(level 1), `its_enc_high.c` + `its_enc_price.c` (level 2), `its_enc_dict.c` + `its_enc_sais.c` (dictionary
+index).
 
 ## Tests
 
@@ -121,7 +140,8 @@ make -C ingot its2-asan      # v2 suites under ASan + UBSan
 make -C ingot its2-tsan      # 8 threads decoding one shard under TSan
 sh ingot/tests/fuzz_its_shard.sh 1800 4    # v2 container libFuzzer, 4 jobs x 30 min
 sh ingot/tests/its_container_mutants.sh       # every container mutant must fail a test
-make -C ingot its-enc-test   # entropy stage + level 1: C suites, CLI replay, oracle, ratio floor, golden
+make -C ingot its-enc-test   # entropy stage, levels 1-2, dictionaries: C suites, CLI replay, oracles,
+                             # ratio floors (0.9 x zstd -3, 0.97 x zstd -19), RSS, golden hashes
 make -C ingot its-enc-fuzz && (cd ingot/build && ITS_FUZZ_DATA=../tests/data ./fuzz_its_enc CORPUS)
 sh ingot/tests/its_enc_mutants.sh             # every encoder mutant must fail a test
 ```
