@@ -18,26 +18,32 @@
 #include "ingot/core/ingot_error.h"
 #include "ingot/core/ingot_parallel.h"
 
-enum { ALPHABET = 1024, HEADER_BYTES = 24, BLOCK = 1 << INGOT_BLOCK_LOG2 };
+enum { ALPHABET = 1024, HEADER_BYTES = 24 };
 
 struct ingot_plain_plan {
     const uint16_t *weights;
     uint64_t count;
     uint64_t group_weights;
     uint32_t group_count;
+    uint32_t block_log2;
     size_t blocks_per_group;
     size_t block_count;
     ingot_rans_table *tables;
     double coded_bits;
 };
 
-/* Weight range [lo, hi) and group of block b. */
-static void block_range(uint64_t group_weights, size_t blocks_per_group, size_t b, uint64_t *lo,
-                        uint64_t *hi, size_t *group) {
+static int block_log2_ok(uint32_t block_log2) {
+    return block_log2 >= INGOT_PLAIN_BLOCK_LOG2_MIN && block_log2 <= INGOT_BLOCK_LOG2;
+}
+
+/* Weight range [lo, hi) and group of block b (blocks of 2^block_log2 weights). */
+static void block_range(uint64_t group_weights, size_t blocks_per_group, uint32_t block_log2,
+                        size_t b, uint64_t *lo, uint64_t *hi, size_t *group) {
+    const uint64_t block = (uint64_t)1 << block_log2;
     size_t g = b / blocks_per_group, local = b % blocks_per_group;
-    *lo = (uint64_t)g * group_weights + (uint64_t)local * BLOCK;
+    *lo = (uint64_t)g * group_weights + (uint64_t)local * block;
     uint64_t end = (uint64_t)(g + 1) * group_weights;
-    *hi = *lo + BLOCK < end ? *lo + BLOCK : end;
+    *hi = *lo + block < end ? *lo + block : end;
     *group = g;
 }
 
@@ -50,7 +56,8 @@ static int histogram_block(void *ctx, size_t b) {
     histogram_job *job = ctx;
     uint64_t lo = 0, hi = 0;
     size_t g = 0;
-    block_range(job->plan->group_weights, job->plan->blocks_per_group, b, &lo, &hi, &g);
+    block_range(job->plan->group_weights, job->plan->blocks_per_group, job->plan->block_log2, b,
+                &lo, &hi, &g);
     uint32_t *c = job->block_counts + b * ALPHABET;
     for (uint64_t i = lo; i < hi; i++)
         c[ingot_bf16_symbol(job->plan->weights[i])]++;
@@ -73,8 +80,9 @@ static int plan_tables(ingot_plain_plan *p, const uint32_t *block_counts) {
 }
 
 int ingot_plain_plan_create(const uint16_t *weights, uint64_t count, uint32_t group_count,
-                            int threads, ingot_plain_plan **out) {
-    if (!weights || !out || !count || !group_count || count % group_count)
+                            uint32_t block_log2, int threads, ingot_plain_plan **out) {
+    if (!weights || !out || !count || !group_count || count % group_count ||
+        !block_log2_ok(block_log2))
         return -INGOT_EINVAL;
     ingot_plain_plan *p = calloc(1, sizeof(*p));
     if (!p)
@@ -83,7 +91,8 @@ int ingot_plain_plan_create(const uint16_t *weights, uint64_t count, uint32_t gr
     p->count = count;
     p->group_count = group_count;
     p->group_weights = count / group_count;
-    p->blocks_per_group = (size_t)((p->group_weights + BLOCK - 1) / BLOCK);
+    p->block_log2 = block_log2;
+    p->blocks_per_group = (size_t)((p->group_weights + ((uint64_t)1 << block_log2) - 1) >> block_log2);
     p->block_count = p->blocks_per_group * group_count;
     p->tables = calloc(group_count, sizeof(*p->tables));
     uint32_t *block_counts = calloc(p->block_count * ALPHABET, sizeof(*block_counts));
@@ -120,7 +129,7 @@ static int encode_block(void *ctx, size_t b, ingot_block_buf *out) {
     const ingot_plain_plan *p = ctx;
     uint64_t lo = 0, hi = 0;
     size_t g = 0;
-    block_range(p->group_weights, p->blocks_per_group, b, &lo, &hi, &g);
+    block_range(p->group_weights, p->blocks_per_group, p->block_log2, b, &lo, &hi, &g);
     size_t n = (size_t)(hi - lo);
     ingot_rans_symbol *syms = malloc(n * sizeof(*syms));
     uint16_t *words = malloc(n * sizeof(*words));
@@ -149,7 +158,7 @@ int ingot_plain_encode(const ingot_plain_plan *p, int threads, ingot_sink *s) {
         return -INGOT_EINVAL;
     uint8_t header[HEADER_BYTES];
     ingot_store_u32(header, p->group_count);
-    ingot_store_u32(header + 4, INGOT_BLOCK_LOG2);
+    ingot_store_u32(header + 4, p->block_log2);
     ingot_store_u64(header + 8, p->group_weights);
     ingot_store_u64(header + 16, p->block_count);
     int rc = ingot_sink_write(s, header, sizeof(header));
@@ -178,6 +187,7 @@ struct ingot_plain_decoder {
     size_t blocks_per_group;
     size_t block_count;
     uint32_t group_count;
+    uint32_t block_log2;
     ingot_rans_table *tables;
     uint16_t *slots;
 };
@@ -207,11 +217,13 @@ int ingot_plain_decoder_open(const uint8_t *prefix, uint64_t avail, uint64_t cou
     d->group_weights = ingot_load_u64(prefix + 8);
     uint64_t block_count = ingot_load_u64(prefix + 16);
     int rc = 0;
-    if (ingot_load_u32(prefix + 4) != INGOT_BLOCK_LOG2 || !d->group_count || !d->group_weights ||
+    d->block_log2 = ingot_load_u32(prefix + 4);
+    if (!block_log2_ok(d->block_log2) || !d->group_count || !d->group_weights ||
         d->group_weights * d->group_count != count)
         rc = -INGOT_EFORMAT;
     if (!rc) {
-        d->blocks_per_group = (size_t)((d->group_weights + BLOCK - 1) / BLOCK);
+        uint64_t block = (uint64_t)1 << d->block_log2;
+        d->blocks_per_group = (size_t)((d->group_weights + block - 1) >> d->block_log2);
         d->block_count = d->blocks_per_group * d->group_count;
         rc = block_count == d->block_count ? 0 : -INGOT_EFORMAT;
     }
@@ -240,14 +252,14 @@ size_t ingot_plain_decoder_blocks(const ingot_plain_decoder *d) { return d->bloc
 void ingot_plain_decoder_range(const ingot_plain_decoder *d, size_t b, uint64_t *lo,
                                uint64_t *hi) {
     size_t g = 0;
-    block_range(d->group_weights, d->blocks_per_group, b, lo, hi, &g);
+    block_range(d->group_weights, d->blocks_per_group, d->block_log2, b, lo, hi, &g);
 }
 
 int ingot_plain_decoder_block(const ingot_plain_decoder *d, size_t b, const ingot_block_view *v,
                               uint16_t *out) {
     uint64_t lo = 0, hi = 0;
     size_t g = 0;
-    block_range(d->group_weights, d->blocks_per_group, b, &lo, &hi, &g);
+    block_range(d->group_weights, d->blocks_per_group, d->block_log2, b, &lo, &hi, &g);
     size_t n = (size_t)(hi - lo);
     if (v->raw_bytes != (n * 6 + 7) / 8 || !d->tables[g].used)
         return -INGOT_EFORMAT;
@@ -308,3 +320,68 @@ int ingot_plain_decode(const uint8_t *payload, uint64_t size, uint64_t count, in
 }
 
 size_t ingot_plain_plan_blocks(const ingot_plain_plan *p) { return p->block_count; }
+
+int ingot_plain_subset(const uint8_t *payload, uint64_t size, uint64_t count,
+                       const uint32_t *groups, uint32_t n, ingot_sink *sink) {
+    if (!payload || !groups || !n || !sink || sink->pos % 8)
+        return -INGOT_EINVAL;
+    ingot_plain_decoder *d = NULL;
+    uint64_t prefix = 0;
+    int rc = ingot_plain_decoder_open(payload, size, count, &d, &prefix);
+    if (rc)
+        return rc;
+    uint64_t *table_at = malloc(((size_t)d->group_count + 1) * sizeof(*table_at));
+    ingot_block_area area;
+    rc = table_at ? 0 : -INGOT_ENOMEM;
+    if (!rc)
+        rc = ingot_block_area_open(payload + prefix, size - prefix, d->block_count, &area);
+    /* Table g is bytes [table_at[g], table_at[g + 1]) (sizes as the decoder parsed them). */
+    uint64_t at = HEADER_BYTES;
+    for (uint32_t g = 0; !rc && g < d->group_count; g++) {
+        ingot_rans_table t;
+        size_t used = 0;
+        table_at[g] = at;
+        rc = ingot_rans_table_read(&t, ALPHABET, payload + at, size - at, &used);
+        at += used;
+    }
+    if (!rc)
+        table_at[d->group_count] = at;
+    for (uint32_t i = 0; !rc && i < n; i++)
+        rc = groups[i] < d->group_count ? 0 : -INGOT_EINVAL;
+    const size_t bpg = d->blocks_per_group;
+    const uint64_t blocks = (uint64_t)n * bpg;
+    uint8_t header[HEADER_BYTES];
+    ingot_store_u32(header, n);
+    ingot_store_u32(header + 4, d->block_log2);
+    ingot_store_u64(header + 8, d->group_weights);
+    ingot_store_u64(header + 16, blocks);
+    if (!rc)
+        rc = ingot_sink_write(sink, header, sizeof(header));
+    for (uint32_t i = 0; !rc && i < n; i++)
+        rc = ingot_sink_write(sink, payload + table_at[groups[i]],
+                              (size_t)(table_at[groups[i] + 1] - table_at[groups[i]]));
+    if (!rc)
+        rc = ingot_sink_pad(sink, 8);
+    /* Offsets (relative to the first block, one past the end last), then the blocks. */
+    uint64_t rel = 0;
+    for (uint32_t i = 0; !rc && i <= n; i++) {
+        size_t first = i < n ? (size_t)groups[i] * bpg : 0;
+        for (size_t k = 0; !rc && k < (i < n ? bpg : 1); k++) {
+            uint8_t off[8];
+            ingot_store_u64(off, rel);
+            rc = ingot_sink_write(sink, off, 8);
+            if (i < n)
+                rel += ingot_load_u64(area.offsets + 8 * (first + k + 1)) -
+                       ingot_load_u64(area.offsets + 8 * (first + k));
+        }
+    }
+    for (uint32_t i = 0; !rc && i < n; i++) {
+        size_t first = (size_t)groups[i] * bpg;
+        uint64_t lo = ingot_load_u64(area.offsets + 8 * first);
+        uint64_t hi = ingot_load_u64(area.offsets + 8 * (first + bpg));
+        rc = ingot_sink_write(sink, area.blocks + lo, (size_t)(hi - lo));
+    }
+    free(table_at);
+    ingot_plain_decoder_close(d);
+    return rc;
+}
