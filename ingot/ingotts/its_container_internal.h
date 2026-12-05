@@ -27,7 +27,7 @@
 #define ITS_FORMAT_BLOCK    (128u << 10)   /* RFC 8878 Block_Maximum_Size */
 #define ITS_FLAGS_MAJOR_KNOWN (ITS_FLAG_SEP | ITS_FLAG_CHECKSUM | ITS_FLAG_DICT | ITS_FLAG_CSIZE)
 #define ITS_WRITER_INGOTTS  1
-#define ITS_WRITER_VERSION  1              /* bump whenever encoder output bytes change */
+#define ITS_WRITER_VERSION  2              /* bump whenever encoder output bytes change */
 
 extern const uint8_t its_magic_header[8];   /* "INGOTTS1" */
 extern const uint8_t its_magic_footer2[8];  /* "ITSIDX2\0" */
@@ -127,6 +127,8 @@ uint32_t its_count_sep(const uint8_t *buf, size_t len, int sep);
 /** With a separator: a non-empty block must end with it.  @return 0 or ITS_ESEP */
 int its_block_docs_check(const uint8_t *buf, size_t len, int sep, uint32_t ndocs);
 
+typedef struct itse_dindex itse_dindex;
+
 struct its_dict {
     int            kind;
     int            max_level;
@@ -134,6 +136,7 @@ struct its_dict {
     size_t         len;
     uint8_t        sha256[32];
     its_zstd_dict *zd;
+    itse_dindex   *index;     /* encoder index over zd's content (max_level >= 1), else NULL */
 };
 
 /** Whether d is what a header (kind, id, sha256) names.  @return 0, EDICT_KIND, EDICT_WRONG */

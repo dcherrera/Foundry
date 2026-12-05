@@ -29,18 +29,25 @@ open:   header (80 B) | frame 0 ... frame k-1
   2, up to 8 MiB).
 - Encoder: level 0 writes raw blocks (valid frames, ratio about 1.0). Level 1 (fast): per 128 KiB format
   block a hash + lazy match parse over the block so far, then the entropy stage (below). Level 2 (high) is
-  not built yet. No encoder dictionary search yet (a dictionary still names the frame and, if formatted,
-  seeds the entropy state).
+  not built yet. A dictionary names the frame (kind 1), seeds the entropy state (if formatted) and its
+  content is searched (either kind).
 
 ## Level 1 (`its_enc_fast.c`)
 
-- Hash table of 5-byte prefixes (2^17 heads up to 1 MiB blocks, 2^18 above; multiplicative hash of bytes
+- Hash table of 5-byte prefixes (2^17 heads for blocks up to 1 MiB, 2^18 above, by the block's length; multiplicative hash of bytes
   assembled little-endian) with depth-4 chains (4 B per position); positions carry a per-frame base, so
   stale entries are skipped instead of clearing the table every frame.
 - rep0 tried first at the next position (4 bytes); else the longest chain match (>= 5 bytes, ties to the
   nearest), then one lazy step: the next position's match wins if 4 x length - log2(offset) beats the
   current one's by more than 4 (one literal). Matches extend backward over pending literals.
 - Literal runs speed up the scan: the step grows by one per 256 literals since the last match.
+- Dictionary (`its_enc_dict.c`, `its_enc_sais.c`): `its_dict_new` at max_level >= 1 builds one index over
+  the content, its suffix array (SA-IS) with 2-byte bucket starts: 4 B per byte + 256 KiB, under 5 x D + 4
+  MiB with the content; the same for levels 1 and 2, read-only and shared by threads. A search binary-
+  searches where the position's suffix sorts and measures its neighbours (level 1: 2 each side, only when
+  the frame's match is under 8 bytes; a dictionary match wins only on a higher gain). rep0 and backward
+  extension reach into the content; a match may run off its end into the frame. Hash chains over the
+  content were tried first: fast at level 1 but far short of `zstd -19` at level 2 (§17.17 E4).
 - Mac M4, one thread, 1 MiB blocks: 130-180 MB/s; ratio vs `zstd -3` on the same blocks 0.98 (generated
   documents) to 1.06 (repository code).
 

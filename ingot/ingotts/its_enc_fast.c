@@ -3,11 +3,12 @@
 /**
  * @file   its_enc_fast.c
  * @brief  Level 1 (fast) match finder: a hash table of 5-byte prefixes with depth-4 chains over the
- *         frame's history, rep0 tried first at the next position, and a one-step lazy parse.
+ *         frame's history, then 4 links of the dictionary's prepared index, rep0 tried first at
+ *         the next position, and a one-step lazy parse.
  *
  * @status Active
  * @issues None
- * @todo   Dictionary search through a prepared index (E4).
+ * @todo   None
  */
 /*
  * Positions are stored as base + offset in the frame, base moving past the previous frame's
@@ -18,6 +19,13 @@
  * Lazy rule (integers only): a match's gain is 4 x length - log2(offset); one literal is worth 4.
  * The match at the next position replaces the current one when its gain exceeds the current
  * gain + 4.  Matches shorter than 5 come only from rep0 (4 bytes checked).
+ *
+ * With a dictionary, history is its content followed by the frame.  It is searched (suffix-array
+ * neighbours, its_enc_dict.c) only when the frame's match is shorter than FAST_DICT_BELOW, and its
+ * candidates win only on a strictly higher gain (dictionary offsets are long: chosen by length
+ * alone, far matches made generated documents 4% and code 1% larger).  rep0 and backward extension
+ * reach into
+ * the content, and a match may run off the content's end into the frame.
  */
 #include "ingot/ingotts/its_enc_internal.h"
 
@@ -26,8 +34,10 @@
 #define FAST_DEPTH   4
 #define FAST_MIN     5
 #define FAST_REP_MIN 4
-#define FAST_PRIME   0xCF1BBCDCB7A56463ull
 #define FAST_SKIP    8          /* literal run length (log2) after which the step grows */
+#define FAST_DICT_SCAN 2        /* dictionary suffix-array neighbours measured each side */
+#define FAST_DICT_CAND 8
+#define FAST_DICT_BELOW 8       /* the dictionary is searched when the frame's match is shorter */
 
 itse_fast *itse_fast_new(size_t block_max)
 {
@@ -35,9 +45,9 @@ itse_fast *itse_fast_new(size_t block_max)
 
     if (!f)
         return NULL;
-    f->hash_log = block_max <= (1u << 20) ? 17 : 18;
+    f->head_log = f->hash_log = block_max <= (1u << 20) ? 17 : 18;
     f->chain_len = block_max ? block_max : 1;
-    f->head = calloc((size_t)1 << f->hash_log, sizeof(*f->head));
+    f->head = calloc((size_t)1 << f->head_log, sizeof(*f->head));
     f->chain = calloc(f->chain_len, sizeof(*f->chain));
     f->base = f->next = 1;
     if (!f->head || !f->chain) {
@@ -59,53 +69,20 @@ void itse_fast_free(itse_fast *f)
 void itse_fast_frame(itse_fast *f, size_t len)
 {
     if ((uint64_t)f->next + (uint64_t)len + 1 >= UINT32_MAX) {
-        memset(f->head, 0, ((size_t)1 << f->hash_log) * sizeof(*f->head));
+        memset(f->head, 0, ((size_t)1 << f->head_log) * sizeof(*f->head));
         f->next = 1;
     }
+    f->hash_log = len <= (1u << 20) ? 17 : 18;   /* by the block, never by the context */
     f->base = f->next;              /* every older entry is now below base */
     f->next = f->base + (uint32_t)len + 1;
 }
 
-/* Hash of the 5 bytes at p, assembled little-endian. */
-static inline uint32_t hash5(const uint8_t *p, unsigned log)
-{
-    uint64_t v = (uint64_t)p[0] | (uint64_t)p[1] << 8 | (uint64_t)p[2] << 16 |
-                 (uint64_t)p[3] << 24 | (uint64_t)p[4] << 32;
-
-    return (uint32_t)((v << 24) * FAST_PRIME >> (64 - log));
-}
-
 static inline void insert(itse_fast *f, const uint8_t *src, size_t pos)
 {
-    uint32_t h = hash5(src + pos, f->hash_log);
+    uint32_t h = itse_hash5(src + pos, f->hash_log);
 
     f->chain[pos] = f->head[h];
     f->head[h] = f->base + (uint32_t)pos;
-}
-
-/* Bytes equal at a and b, at most n. */
-static inline size_t common(const uint8_t *a, const uint8_t *b, size_t n)
-{
-    size_t k = 0;
-
-    while (k + 8 <= n) {
-        uint64_t x, y;
-
-        memcpy(&x, a + k, 8);
-        memcpy(&y, b + k, 8);
-        if (x != y) {
-            uint64_t d = x ^ y;
-#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
-            return k + (size_t)(__builtin_clzll(d) >> 3);
-#else
-            return k + (size_t)(__builtin_ctzll(d) >> 3);
-#endif
-        }
-        k += 8;
-    }
-    while (k < n && a[k] == b[k])
-        k++;
-    return k;
 }
 
 static inline int gain(size_t len, uint32_t off)
@@ -118,19 +95,21 @@ typedef struct {
     uint32_t off;
 } fast_match;
 
-/* Longest match at pos among the chain's FAST_DEPTH most recent candidates (ties: the nearest),
- * at most room bytes.  len 0 when none reaches FAST_MIN. */
-static fast_match search(const itse_fast *f, const uint8_t *src, size_t pos, size_t room)
+/* Longest match at pos among the frame chain's FAST_DEPTH most recent candidates (ties: the
+ * nearest), then, if that is under FAST_DICT_BELOW, any dictionary match with a higher gain, at
+ * most room bytes.  len 0 when none reaches FAST_MIN. */
+static fast_match search(const itse_fast *f, const uint8_t *src, size_t pos, size_t room,
+                         const itse_dindex *dx)
 {
     fast_match m = {0, 0};
-    uint32_t cand = f->head[hash5(src + pos, f->hash_log)];
+    uint32_t cand = f->head[itse_hash5(src + pos, f->hash_log)];
 
     for (int d = 0; d < FAST_DEPTH && cand >= f->base; d++) {
         size_t cp = cand - f->base;
 
         if (cp >= pos)
             break;
-        size_t n = common(src + pos, src + cp, room);
+        size_t n = itse_common(src + pos, src + cp, room);
 
         if (n > m.len) {
             m.len = n;
@@ -138,19 +117,29 @@ static fast_match search(const itse_fast *f, const uint8_t *src, size_t pos, siz
         }
         cand = f->chain[cp];
     }
+    itse_match dm[FAST_DICT_CAND];
+    size_t nd = dx && m.len < FAST_DICT_BELOW
+                    ? itse_dict_matches(dx, src, pos, room, FAST_MIN - 1, FAST_DICT_SCAN, dm,
+                                        FAST_DICT_CAND)
+                    : 0;
+
+    for (size_t i = 0; i < nd; i++)
+        if (m.len < FAST_MIN || gain(dm[i].len, dm[i].off) > gain(m.len, m.off))
+            m = (fast_match){dm[i].len, dm[i].off};
     if (m.len < FAST_MIN)
         m.len = 0;
     return m;
 }
 
-/* rep0 at pos: at least FAST_REP_MIN bytes, at most room. */
-static fast_match rep_match(const uint8_t *src, size_t pos, size_t room, uint32_t rep0)
+/* rep0 at pos (frame or dictionary): at least FAST_REP_MIN bytes, at most room. */
+static fast_match rep_match(const uint8_t *src, size_t pos, size_t room, uint32_t rep0,
+                            const itse_dindex *dx)
 {
     fast_match m = {0, 0};
 
-    if (rep0 > pos || room < FAST_REP_MIN)
+    if (room < FAST_REP_MIN)
         return m;
-    size_t n = common(src + pos, src + pos - rep0, room);
+    size_t n = itse_hist_common(src, pos, rep0, room, dx);
 
     if (n >= FAST_REP_MIN) {
         m.len = n;
@@ -160,14 +149,14 @@ static fast_match rep_match(const uint8_t *src, size_t pos, size_t room, uint32_
 }
 
 size_t itse_fast_parse(itse_fast *f, const uint8_t *src, size_t len, size_t bs, size_t be,
-                       const uint32_t *rep_in, its_seq *seq)
+                       const uint32_t *rep_in, const itse_dindex *dx, its_seq *seq)
 {
     uint32_t rep[3] = {rep_in[0], rep_in[1], rep_in[2]};
     size_t anchor = bs, pos = bs, ns = 0;
     size_t last = len >= 5 ? len - 5 : 0;   /* last position whose 5 bytes can be hashed */
 
     while (pos + FAST_REP_MIN < be) {
-        fast_match m = rep_match(src, pos + 1, be - pos - 1, rep[0]);
+        fast_match m = rep_match(src, pos + 1, be - pos - 1, rep[0], dx);
         size_t at = pos + 1;
 
         if (len < 5 || pos > last) {
@@ -175,11 +164,11 @@ size_t itse_fast_parse(itse_fast *f, const uint8_t *src, size_t len, size_t bs, 
             continue;
         }
         if (!m.len) {
-            m = search(f, src, pos, be - pos);
+            m = search(f, src, pos, be - pos, dx);
             at = pos;
             insert(f, src, pos);
             if (m.len && pos + 1 <= last) {   /* lazy by one step */
-                fast_match n2 = search(f, src, pos + 1, be - pos - 1);
+                fast_match n2 = search(f, src, pos + 1, be - pos - 1, dx);
 
                 if (n2.len && gain(n2.len, n2.off) > gain(m.len, m.off) + 4) {
                     m = n2;
@@ -191,7 +180,7 @@ size_t itse_fast_parse(itse_fast *f, const uint8_t *src, size_t len, size_t bs, 
             pos += 1 + ((pos - anchor) >> FAST_SKIP);
             continue;
         }
-        while (at > anchor && at > m.off && src[at - 1] == src[at - 1 - m.off]) {   /* extend back */
+        while (at > anchor && itse_hist_eq(src, at - 1, m.off, dx)) {   /* extend back */
             at--;
             m.len++;
         }

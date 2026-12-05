@@ -161,4 +161,29 @@ static inline size_t syn_parse(uint8_t *buf, size_t n, uint64_t seed, int kind, 
     return nb;
 }
 
+/**
+ * A block that only a dictionary of dlen (> 300) random bytes can compress: [0, 300) the
+ * dictionary's last 100 bytes three times (a match off the content's end into the frame), [300,
+ * 600) its first 300 (the farthest offset), then copies of 20-200 bytes from anywhere in it
+ * between random runs of 1-40 bytes.  n >= 600.
+ */
+static inline void syn_dict_block(uint8_t *b, size_t n, const uint8_t *dict, size_t dlen,
+                                  uint64_t seed)
+{
+    size_t i = 600;
+
+    for (size_t k = 0; k < 300; k++)
+        b[k] = dict[dlen - 100 + k % 100];
+    memcpy(b + 300, dict, 300);
+    while (i < n) {
+        size_t run = 1 + syn_rand(&seed) % 40, copy = 20 + syn_rand(&seed) % 181;
+        size_t at = syn_rand(&seed) % (dlen - copy);
+
+        for (; run && i < n; run--)
+            b[i++] = (uint8_t)(syn_rand(&seed) >> 7);
+        for (size_t k = 0; k < copy && i < n; k++)
+            b[i++] = dict[at + k];
+    }
+}
+
 #endif /* FOUNDRY_ITS_ENC_TEST_UTIL_H */

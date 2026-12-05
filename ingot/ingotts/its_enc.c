@@ -129,7 +129,8 @@ static size_t encode_fast(its_enc *e, uint8_t *dst, const uint8_t *src, size_t l
         return encode_raw(dst, src, 0);
     do {
         size_t be = len - bs < ITS_FORMAT_BLOCK ? len : bs + ITS_FORMAT_BLOCK;
-        size_t ns = itse_fast_parse(e->fast, src, len, bs, be, itse_rep(e->ent), e->seq);
+        size_t ns = itse_fast_parse(e->fast, src, len, bs, be, itse_rep(e->ent),
+                                    dict ? dict->index : NULL, e->seq);
         int64_t n = itse_block(e->ent, src + bs, be - bs, e->seq, ns, be == len, dst + p,
                                be - bs + 3);
 
@@ -149,7 +150,8 @@ int64_t its_enc_block(its_enc *e, const void *src, size_t len, const its_dict *d
         return ITS_EARG;
     if (len > e->block_max)
         return ITS_ETOOBIG;
-    if (level < ITS_LEVEL_RAW || level > ITS_LEVEL_FAST || level > e->max_level)
+    if (level < ITS_LEVEL_RAW || level > ITS_LEVEL_FAST || level > e->max_level ||
+        (dict && level >= ITS_LEVEL_FAST && level > dict->max_level))
         return ITS_ELEVEL;   /* level 2 is not built yet */
     hb = its_enc_frame_header(head, len, dict);
     size_t blocks = len ? (len + ITS_FORMAT_BLOCK - 1) / ITS_FORMAT_BLOCK : 1;

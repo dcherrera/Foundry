@@ -25,6 +25,7 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#include <string.h>
 
 #include "ingot/ingotts/its_container_internal.h"
 #include "ingot/ingotts/its_zstd_internal.h"
@@ -272,11 +273,124 @@ int64_t itse_frame(itse_ctx *c, const uint8_t *src, size_t len, const its_dict *
     predefined tables with their encode tables. */
 void itse_seq_tables(itse_ctx *c);
 
+/* ---- match helpers shared by the levels ---- */
+
+#define ITSE_HASH_PRIME    0xCF1BBCDCB7A56463ull
+#define ITSE_DICT_KEY      4096   /* a dictionary search orders on at most this many bytes */
+#define ITSE_DICT_SCAN_MAX 16     /* suffix-array neighbours measured each side, at most */
+
+/** A match candidate: length and offset. */
+typedef struct {
+    uint32_t len, off;
+} itse_match;
+
+/** Multiplicative hash (log bits) of the 5 bytes at p, assembled little-endian. */
+static inline uint32_t itse_hash5(const uint8_t *p, unsigned log)
+{
+    uint64_t v = (uint64_t)p[0] | (uint64_t)p[1] << 8 | (uint64_t)p[2] << 16 |
+                 (uint64_t)p[3] << 24 | (uint64_t)p[4] << 32;
+
+    return (uint32_t)((v << 24) * ITSE_HASH_PRIME >> (64 - log));
+}
+
+/** Bytes equal at a and b, at most n. */
+static inline size_t itse_common(const uint8_t *a, const uint8_t *b, size_t n)
+{
+    size_t k = 0;
+
+    while (k + 8 <= n) {
+        uint64_t x, y;
+
+        memcpy(&x, a + k, 8);
+        memcpy(&y, b + k, 8);
+        if (x != y) {
+            uint64_t d = x ^ y;
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+            return k + (size_t)(__builtin_clzll(d) >> 3);
+#else
+            return k + (size_t)(__builtin_ctzll(d) >> 3);
+#endif
+        }
+        k += 8;
+    }
+    while (k < n && a[k] == b[k])
+        k++;
+    return k;
+}
+
+/* ---- dictionary index (its_enc_dict.c) ---- */
+
+/**
+ * Encoder index over a dictionary's content: its suffix array and the start of each 2-byte bucket
+ * in it.  One index serves every level (level 1 measures fewer neighbours than level 2), so a frame
+ * never depends on the level a dictionary was prepared for.  Built once by its_dict_new, read-only
+ * afterwards, shared by any number of threads.
+ */
+struct itse_dindex {
+    const uint8_t *content;   /* the decoder dictionary's copy (not owned) */
+    size_t         len;
+    uint32_t      *sa;        /* content positions in suffix order */
+    uint32_t      *bucket;    /* 65,537 entries: sa index where each first-two-bytes value starts */
+};
+
+/** Suffix array of t[0..n) (SA-IS, its_enc_sais.c): a suffix that is a prefix of another sorts
+    first.  @return 0 or ITS_ENOMEM */
+int itse_suffix_array(const uint8_t *t, uint32_t *sa, uint32_t n);
+
+/** Index of content[0..len) (len may be 0).  NULL on out of memory. */
+itse_dindex *itse_dindex_new(const uint8_t *content, size_t len);
+void         itse_dindex_free(itse_dindex *x);
+
+/** Bytes the index holds (suffix array + buckets; the content is the decoder dictionary's). */
+size_t itse_dindex_bytes(const itse_dindex *x);
+
+/**
+ * Bytes equal at src[pos..] and the dictionary content from dp on, at most room.  A match that
+ * runs off the content's end continues at the frame start (src[0]), as the decoder copies it.
+ */
+static inline size_t itse_dict_common(const uint8_t *src, size_t pos, const itse_dindex *x,
+                                      size_t dp, size_t room)
+{
+    size_t n = x->len - dp < room ? x->len - dp : room;
+    size_t k = itse_common(src + pos, x->content + dp, n);
+
+    return k == n && n < room ? k + itse_common(src + pos + k, src, room - k) : k;
+}
+
+/** Bytes equal at src[pos..] and the history off back (the frame, then the dictionary content,
+    x may be NULL), at most room; 0 when off reaches past the history. */
+static inline size_t itse_hist_common(const uint8_t *src, size_t pos, uint32_t off, size_t room,
+                                      const itse_dindex *x)
+{
+    if (off <= pos)
+        return itse_common(src + pos, src + pos - off, room);
+    if (!x || off - pos > x->len)
+        return 0;
+    return itse_dict_common(src, pos, x, x->len - (off - pos), room);
+}
+
+/**
+ * Dictionary matches at src[pos..] (at most room bytes) longer than best: up to scan (<=
+ * ITSE_DICT_SCAN_MAX) suffix-array neighbours each side of where src[pos..] sorts are measured;
+ * out gets, by increasing length, each length's smallest offset among them.  @return count (<= cap)
+ */
+size_t itse_dict_matches(const itse_dindex *x, const uint8_t *src, size_t pos, size_t room,
+                         uint32_t best, unsigned scan, itse_match *out, size_t cap);
+
+/** Whether src[p] equals the history byte off before it (frame or dictionary, x may be NULL). */
+static inline int itse_hist_eq(const uint8_t *src, size_t p, uint32_t off, const itse_dindex *x)
+{
+    if (off <= p)
+        return src[p] == src[p - off];
+    return x && off - p <= x->len && src[p] == x->content[x->len - (off - p)];
+}
+
 /* ---- level 1 match finder (its_enc_fast.c) ---- */
 
 /** Hash heads and chains over one frame's positions (white-box tests read next). */
 typedef struct itse_fast {
-    unsigned  hash_log;         /* 17 for blocks up to 1 MiB, else 18 */
+    unsigned  hash_log;         /* this frame's: 17 for blocks up to 1 MiB, else 18 */
+    unsigned  head_log;         /* allocated: 17 when block_max <= 1 MiB, else 18 */
     uint32_t  base;             /* positions of the current frame are base + i */
     uint32_t  next;             /* the next frame's base */
     uint32_t *head;
@@ -293,11 +407,12 @@ void itse_fast_frame(itse_fast *f, size_t len);
 
 /**
  * Parse format block [bs, be) of the frame src[0..len) (bs is where the previous call ended, or
- * 0): matches reach back to the frame start.  rep: the repeat offsets in force at bs.  Writes at
- * most ITSE_SEQ_MAX sequences; the bytes after the last are literals.  @return their count
+ * 0): matches reach back to the frame start and, through dx (NULL for none), into the dictionary
+ * content.  rep: the repeat offsets in force at bs.  Writes at most ITSE_SEQ_MAX sequences; the
+ * bytes after the last are literals.  @return their count
  */
 size_t itse_fast_parse(itse_fast *f, const uint8_t *src, size_t len, size_t bs, size_t be,
-                       const uint32_t *rep, its_seq *seq);
+                       const uint32_t *rep, const itse_dindex *dx, its_seq *seq);
 
 /* ---- frames (its_enc.c) ---- */
 

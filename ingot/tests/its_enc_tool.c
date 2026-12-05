@@ -16,6 +16,8 @@
  *   its_enc_tool bench LEVEL IN BLOCK [N] [DICT KIND]   encode IN in memory N times (default 5);
  *                                                best MB/s of input, one thread, and the ratio
  *   its_enc_tool cut IN BLOCK PREFIX             IN cut into PREFIX.000000, PREFIX.000001, ...
+ *   its_enc_tool dictblock DICT SIZE SEED OUT    SIZE bytes that copy from DICT (far end, end
+ *                                                into the frame, anywhere): syn_dict_block
  *
  * KIND of a dictionary: 1 formatted, 2 raw content.
  *
@@ -176,12 +178,24 @@ out:
     return r;
 }
 
-static int load_dict(const char *path, const char *kind, its_dict **d)
+static double now_s(void)
+{
+    struct timespec t;
+
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (double)t.tv_sec + (double)t.tv_nsec * 1e-9;
+}
+
+/* Load and prepare a dictionary for level 1; *prep_s gets the its_dict_new time when not NULL. */
+static int load_dict(const char *path, const char *kind, its_dict **d, double *prep_s)
 {
     size_t n = 0;
     uint8_t *buf = its_test_read(path, &n);
-    int r = buf ? its_dict_new(buf, n, atoi(kind), 0, d) : ITS_EIO;
+    double t0 = now_s();
+    int r = buf ? its_dict_new(buf, n, atoi(kind), ITS_LEVEL_FAST, d) : ITS_EIO;
 
+    if (prep_s)
+        *prep_s = now_s() - t0;
     free(buf);
     return r;
 }
@@ -214,7 +228,7 @@ static int cmd_replay(const char *in, const char *out, const char *dpath, const 
     uint32_t ours_type[4] = {0};
     int r = 1;
 
-    if (!z || !dctx || !c || (dpath && load_dict(dpath, dkind, &dict)) ||
+    if (!z || !dctx || !c || (dpath && load_dict(dpath, dkind, &dict, NULL)) ||
         its_zstd_frame_header(z, zlen, &info) || info.content_size == ITS_ZSTD_UNKNOWN_SIZE) {
         fprintf(stderr, "replay: cannot read %s (or its dictionary / content size)\n", in);
         goto out;
@@ -276,7 +290,7 @@ static int cmd_synth(int kind, size_t n, uint64_t seed, const char *out, const c
     itse_ctx *c = itse_ctx_new();
     int r = 1;
 
-    if (!src || !seq || !blocks || !c || (dpath && load_dict(dpath, dkind, &dict)))
+    if (!src || !seq || !blocks || !c || (dpath && load_dict(dpath, dkind, &dict, NULL)))
         goto out;
     size_t nb = syn_parse(src, n, seed, kind, dict ? dict->zd->content : NULL,
                           dict ? dict->zd->content_len : 0, seq, blocks);
@@ -321,6 +335,7 @@ static int64_t encode_all(its_enc *e, const uint8_t *in, size_t n, size_t block,
 static int cmd_enc(int argc, char **argv, int bench)
 {
     int level = atoi(argv[2]), reps = 1, r = 1;
+    double prep_s = 0;
     size_t n = 0, block = (size_t)strtoull(argv[bench ? 4 : 5], NULL, 10);
     const char *dpath = NULL, *dkind = NULL;
     uint8_t *in = its_test_read(argv[3], &n), *out = NULL;
@@ -339,7 +354,7 @@ static int cmd_enc(int argc, char **argv, int bench)
 
     out = malloc(its_enc_bound(block) * nb);
     e = its_enc_new(level, block);
-    if (!in || !out || !e || (dpath && load_dict(dpath, dkind, &dict))) {
+    if (!in || !out || !e || (dpath && load_dict(dpath, dkind, &dict, &prep_s))) {
         fprintf(stderr, "enc: cannot read %s, its dictionary, or allocate\n", argv[3]);
         goto out;
     }
@@ -347,12 +362,10 @@ static int cmd_enc(int argc, char **argv, int bench)
     int64_t len = 0;
 
     for (int k = 0; k < (reps > 0 ? reps : 1); k++) {
-        struct timespec t0, t1;
+        double t0 = now_s();
 
-        clock_gettime(CLOCK_MONOTONIC, &t0);
         len = encode_all(e, in, n, block, dict, level, out);
-        clock_gettime(CLOCK_MONOTONIC, &t1);
-        double s = (double)(t1.tv_sec - t0.tv_sec) + (double)(t1.tv_nsec - t0.tv_nsec) * 1e-9;
+        double s = now_s() - t0;
         if (s > 0 && (double)n / s / 1e6 > best)
             best = (double)n / s / 1e6;
     }
@@ -363,6 +376,8 @@ static int cmd_enc(int argc, char **argv, int bench)
     if (bench)
         printf("bench level %d %s: %zu -> %lld bytes (ratio %.4f), %.1f MB/s best of %d\n", level,
                argv[3], n, (long long)len, len ? (double)n / (double)len : 0.0, best, reps);
+    if (bench && dict)
+        printf("bench dictionary %s: prepared in %.1f ms\n", dpath, prep_s * 1e3);
     else if (its_test_write(argv[4], out, (size_t)len))
         goto out;
     r = 0;
@@ -389,6 +404,22 @@ static int cmd_cut(const char *in_path, size_t block, const char *prefix)
     return r;
 }
 
+/* SIZE bytes (>= 600) that copy from the dictionary file (syn_dict_block). */
+static int cmd_dictblock(const char *dict_path, size_t size, uint64_t seed, const char *out_path)
+{
+    size_t dlen = 0;
+    uint8_t *dict = its_test_read(dict_path, &dlen), *out = malloc(size ? size : 1);
+    int r = 1;
+
+    if (dict && out && dlen > 300 && size >= 600) {
+        syn_dict_block(out, size, dict, dlen, seed);
+        r = its_test_write(out_path, out, size) ? 1 : 0;
+    }
+    free(dict);
+    free(out);
+    return r;
+}
+
 int main(int argc, char **argv)
 {
     if ((argc == 6 || argc == 8) && !strcmp(argv[1], "enc"))
@@ -397,6 +428,9 @@ int main(int argc, char **argv)
         return cmd_enc(argc, argv, 1);
     if (argc == 5 && !strcmp(argv[1], "cut"))
         return cmd_cut(argv[2], (size_t)strtoull(argv[3], NULL, 10), argv[4]);
+    if (argc == 6 && !strcmp(argv[1], "dictblock"))
+        return cmd_dictblock(argv[2], (size_t)strtoull(argv[3], NULL, 10),
+                             strtoull(argv[4], NULL, 10), argv[5]);
     if ((argc == 4 || argc == 6) && !strcmp(argv[1], "replay"))
         return cmd_replay(argv[2], argv[3], argc == 6 ? argv[4] : NULL, argc == 6 ? argv[5] : NULL);
     if ((argc == 6 || argc == 8) && !strcmp(argv[1], "synth"))
@@ -405,6 +439,6 @@ int main(int argc, char **argv)
                          argc == 8 ? argv[7] : NULL);
     fprintf(stderr, "usage: its_enc_tool replay IN.zst OUT [DICT KIND] | synth KIND SIZE SEED OUT "
                     "[DICT KIND] | enc LEVEL IN OUT BLOCK [DICT KIND] | bench LEVEL IN BLOCK [N] "
-                    "[DICT KIND] | cut IN BLOCK PREFIX\n");
+                    "[DICT KIND] | cut IN BLOCK PREFIX | dictblock DICT SIZE SEED OUT\n");
     return 2;
 }

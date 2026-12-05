@@ -344,7 +344,8 @@ static void truncations(const char *name, const uint8_t *buf, size_t len, its_di
     CHECK(passed == 0, "%s: %zu truncations opened", name, passed);
 }
 
-/* Golden v2 shards: rewrite from the payload at level 0 must give the same bytes. */
+/* Golden v2 shards: rewrite from the payload at level 0 must give the same bytes, the header's
+ * writer_version aside (the goldens keep the version that wrote them, 1; level 0 never changed). */
 static void check_rewrite(const char *name, const its_dict *d, const uint8_t *payload, size_t plen)
 {
     char path[1024];
@@ -365,6 +366,10 @@ static void check_rewrite(const char *name, const its_dict *d, const uint8_t *pa
     if (w)
         rc = rc ? rc : its_shard_seal(w);
     mine = its_test_read(path, &wlen);
+    if (golden && glen >= ITS_V2_HEADER_BYTES) {
+        its_put16(golden + 26, ITS_WRITER_VERSION);
+        its_put32(golden + 76, its_check32(golden, 76));
+    }
     CHECK(rc == 0 && golden && mine && wlen == glen && memcmp(mine, golden, glen) == 0,
           "%s: level-0 rewrite differs from the golden file (%s)", name, its_error_name(rc));
     its_enc_free(e);
