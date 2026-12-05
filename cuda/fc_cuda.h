@@ -256,10 +256,10 @@ void fc_module_free(fc_module *m);
 /* 1 when the module has a kernel called name. */
 int fc_module_has(fc_module *m, const char *name);
 
-/* Launch kernel `name` (1-D grid and block, `shared` dynamic shared bytes,
- * args as cuLaunchKernel's kernelParams) on the module's die stream. No
- * sync. Returns 0, or -1 (unknown kernel or launch error). */
-int fc_module_launch(fc_module *m, const char *name, unsigned grid, unsigned block,
+/* Launch kernel `name` (grid gx x gy, 1-D block, `shared` dynamic shared
+ * bytes, args as cuLaunchKernel's kernelParams) on the module's die stream.
+ * No sync. Returns 0, or -1 (unknown kernel or launch error). */
+int fc_module_launch(fc_module *m, const char *name, unsigned gx, unsigned gy, unsigned block,
                      unsigned shared, void **args);
 
 /* Copy GPU buffer contents back to CPU (Device-to-Host). */
