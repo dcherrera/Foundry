@@ -25,10 +25,10 @@ extern "C" {
 #define INGOT_SUFFIX ".ingot"
 
 enum {
-    INGOT_VERSION = 4,         /* newest version written (a file is written at the oldest version
-                                  that holds its features: 2, 3 or 4) */
+    INGOT_VERSION = 5,         /* newest version written (a file is written at the oldest version
+                                  that holds its features: 2, 3, 4 or 5) */
     INGOT_VERSION_MIN = 1,     /* oldest version read (version 1: random access only) */
-    INGOT_HEADER_BYTES = 144,  /* versions 2 to 4 */
+    INGOT_HEADER_BYTES = 144,  /* versions 2 to 5 */
     INGOT_HEADER_BYTES_V1 = 64,
     INGOT_SHA256_BYTES = 32,
     INGOT_MAX_DIMS = 8,

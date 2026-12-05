@@ -416,10 +416,20 @@ static int uses_base(const entry_list *l) {
     return 0;
 }
 
-/* Version 3 only when the file needs it: a predicted tensor or payloads out of source order. */
+/* The oldest version that holds the file: 5 for a 3-D match tensor or source, 4 for match
+ * targets (the directory has a tail), 3 for a predicted tensor or payloads out of source order. */
 static uint32_t file_version(const entry_list *l) {
-    if (l->tail_bytes)
-        return 4; /* match targets: the directory has a tail */
+    if (l->tail_bytes) {
+        uint32_t *position = calloc(l->count ? l->count : 1, sizeof(*position));
+        int three = 1; /* no memory to check: version 5 reads every file this writer makes */
+        if (position) {
+            for (size_t k = 0; k < l->count; k++)
+                position[k] = l->plans[k].position;
+            three = ingot_match_writer_uses_3d(l->match, l->items, position);
+        }
+        free(position);
+        return three > 0 ? 5 : 4;
+    }
     for (size_t k = 0; k < l->count; k++)
         if (l->order[k] != k || l->items[k].mode == INGOT_MODE_PREDICT)
             return 3;

@@ -29,7 +29,7 @@ HEADERS := $(wildcard core/*.h codec/*.h container/*.h)
 TESTS := $(B)/test_ingot_rans $(B)/test_ingot_codec $(B)/test_ingot_container $(B)/test_ingot_red \
          $(B)/test_ingot_quant $(B)/test_ingot_stream $(B)/test_ingot_kquant \
          $(B)/test_ingot_predict $(B)/test_ingot_predict_O0 $(B)/test_ingot_match \
-         $(B)/test_ingot_match_O0
+         $(B)/test_ingot_match_O0 $(B)/test_ingot_roles
 
 # IngotTS: our own Zstandard decoder (ingotts/, RFC 8878).  `make its-test` needs the zstd CLI
 # (it writes the round-trip frames); `make its-asan` runs the must-fail suite under ASan+UBSan;
@@ -62,7 +62,7 @@ FUZZ_CC ?= /opt/homebrew/opt/llvm/bin/clang -isysroot $(shell xcrun --show-sdk-p
 
 .PHONY: all test clean bench its its-test its-asan its-fuzz
 .PHONY: its2 its2-test its2-asan its2-tsan its2-fuzz its-enc-test its-enc-fuzz
-bench: $(B)/bench_ingot_qtensor
+bench: $(B)/bench_ingot_qtensor $(B)/bench_ingot_plain_blocks
 all: $(B)/ingot $(TESTS)
 
 $(B):
@@ -181,6 +181,10 @@ $(B)/test_ingot_match_O0: tests/test_ingot_match.c tests/ingot_test_files.h $(LI
 $(B)/bench_ingot_qtensor: tests/bench_ingot_qtensor.c $(LIB_SRC) $(HEADERS) | $(B)
 	$(CC) $(CFLAGS) -o $@ $< $(LIB_SRC) $(LDLIBS)
 
+# Plain size against block size on real experts: build/bench_ingot_plain_blocks FILE TENSOR [E]
+$(B)/bench_ingot_plain_blocks: tests/bench_ingot_plain_blocks.c $(LIB_SRC) $(HEADERS) | $(B)
+	$(CC) $(CFLAGS) -o $@ $< $(LIB_SRC) $(LDLIBS)
+
 test: $(TESTS) $(B)/ingot $(B)/test_its_zstd $(B)/test_its_container $(B)/test_its_shard_rw \
       $(B)/test_its_enc $(B)/test_its_enc_fast $(B)/test_its_enc_dict $(B)/test_its_enc_high
 	./$(B)/test_its_zstd
@@ -202,6 +206,7 @@ test: $(TESTS) $(B)/ingot $(B)/test_its_zstd $(B)/test_its_container $(B)/test_i
 	./$(B)/test_ingot_predict_O0 contexts
 	./$(B)/test_ingot_match
 	./$(B)/test_ingot_match_O0 contexts
+	./$(B)/test_ingot_roles
 	./tests/test_ingot_cli.sh
 
 clean:

@@ -73,7 +73,8 @@ CANONICAL_HOST_CC = os.environ.get("HOST_CC", "gcc-11")
 CANONICAL_NVCC_FLAGS = []
 KERNELS = ["elementwise", "normalization", "matvec_q8", "matvec_q3k",
            "matvec_kquants", "rope", "moe_routing", "moe_expert_group",
-           "ssm_gated_delta", "fused_layer", "topk_logits", "attention"]
+           "ssm_gated_delta", "fused_layer", "topk_logits", "attention",
+           "ple_engram", "qsa_decode", "qsa_prefill", "hyper_conn"]
 
 LIT = re.compile(r'"((?:[^"\\]|\\.)*)"')
 MARK = re.compile(r"FC_PTX_([A-Z0-9_]+)\[\]\s*=")

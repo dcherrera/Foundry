@@ -230,6 +230,38 @@ fc_buffer* fc_buffer_offset_view(fc_buffer *base, size_t byte_off);
  * NOT the aliased device memory. A no-op on NULL. */
 void fc_buffer_free_view(fc_buffer *view);
 
+/* Device address of a buffer (0 for NULL), for kernels that take a pointer
+ * inside a parameter block rather than as a launch argument. */
+uint64_t fc_buffer_device_address(const fc_buffer *b);
+
+/* ================================================================
+ * External PTX modules
+ *
+ * Kernels that live outside foundry's embedded PTX (e.g. ingot's decode
+ * kernels) loaded into one die's context and launched on its stream, so
+ * they order with every other op on that die (and land in a graph being
+ * captured on it). A module belongs to its context: free it before the
+ * context.
+ * ================================================================ */
+
+typedef struct fc_module fc_module;
+
+/* Load a NUL-terminated PTX image into ctx. NULL on failure (message on
+ * stderr). */
+fc_module *fc_module_load_ctx(fc_cuda_ctx *ctx, const char *ptx);
+
+/* Unload (NULL is a no-op). */
+void fc_module_free(fc_module *m);
+
+/* 1 when the module has a kernel called name. */
+int fc_module_has(fc_module *m, const char *name);
+
+/* Launch kernel `name` (1-D grid and block, `shared` dynamic shared bytes,
+ * args as cuLaunchKernel's kernelParams) on the module's die stream. No
+ * sync. Returns 0, or -1 (unknown kernel or launch error). */
+int fc_module_launch(fc_module *m, const char *name, unsigned grid, unsigned block,
+                     unsigned shared, void **args);
+
 /* Copy GPU buffer contents back to CPU (Device-to-Host). */
 void fc_buffer_to_cpu(fc_buffer *buf, void *dst);
 
@@ -950,6 +982,15 @@ void fc_ssm_gated_norm_ctx(fc_cuda_ctx *ctx, fc_buffer *y, fc_buffer *weight,
 void fc_ssm_gated_norm(fc_buffer *y, fc_buffer *weight, fc_buffer *z,
                        fc_buffer *gated, int n_v_heads, int state_size, float eps);
 
+/* fc_ssm_gated_norm_ctx with the output gate chosen: gate_sigmoid 0 = silu(z)
+ * (Qwen3.5/3.6), 1 = sigmoid(z) (Qwen4). Mirrors pn_qwen35moe_gated_norm with
+ * ssm_gate_sigmoid. state_size must be a power of two when < 256.
+ * Returns 0 on launch, -1 if the kernel is absent or the shape unsupported.
+ * Thread-safe: yes (enters/leaves the owning context). Reentrant: no. Signal-safe: no */
+int fc_ssm_gated_norm_gate_ctx(fc_cuda_ctx *ctx, fc_buffer *y, fc_buffer *weight,
+                               fc_buffer *z, fc_buffer *gated, int n_v_heads,
+                               int state_size, float eps, int gate_sigmoid);
+
 /* SSM "glue" kernels — replace host round-trips in the qwen35moe GPU forward. */
 /* beta = sigmoid(beta), in place [n]. */
 void fc_sigmoid_ctx(fc_cuda_ctx *ctx, fc_buffer *x, int n);
@@ -1540,6 +1581,92 @@ void fc_rope_neox_partial_pos_ctx(fc_cuda_ctx *ctx, fc_buffer *data,
                                   int nrows);
 
 /* ================================================================
+ * Qwen4 sparse attention (QSA) prefill — cuda_kernels/qsa_prefill.cu
+ *
+ * A chunk is npos query rows at positions pos0 .. pos0+npos-1; "chunk row" t is
+ * position pos0 + t. Per query at position p with nb = (p+1)/compress complete
+ * blocks: the budget_blocks best blocks by indexer score (ties: lower block id)
+ * plus the tail tokens nb*compress .. p, or every token while nb <= budget_blocks.
+ * Running a sequence through in chunks of any size gives bit-identical outputs.
+ *
+ * Per-layer indexer state, the same as the QSA decode kernels keep (qsa_decode.cu):
+ *   tail [compress][idx_dim] raw-key ring, slot = pos % compress
+ *   pool [n_blocks][idx_dim] pooled keys, k_norm'd and RoPE'd at the block's first
+ *        position, written once
+ * Both are f16 when idx_f16 = 1 (llama.cpp's indexer cache type, the default), else f32.
+ * Raw keys are rounded to that type as they land; the block mean (sum in member order,
+ * times 1/compress) reads them back rounded; norm and RoPE are f32.
+ * rope_freq f32 [rope_dim/2]: the angle of RoPE pair i at position t is
+ * (float)t * rope_freq[i]. Other buffers fp32, sel int32. All calls: 0 on launch,
+ * -1 if the module is absent, a shape is unsupported or a buffer is too small.
+ * Thread-safe: yes (enter/leave the owning context). Reentrant: no. Signal-safe: no
+ * ================================================================ */
+
+/** Shape of one QSA layer (Qwen4: 4, 128, 4, 512, 64, 1e-6, 1, 16, 2, 256, -, 1/16). */
+typedef struct {
+    int idx_heads;      /* indexer query heads, <= 8 */
+    int idx_dim;        /* indexer head dim, <= 1024 */
+    int compress;       /* tokens per pooled key */
+    int budget_blocks;  /* blocks selected per query (token budget / compress) */
+    int rope_dim;       /* rotated leading dims of every head (NeoX rotate-half) */
+    float eps;          /* indexer q/k RMS norm eps */
+    int idx_f16;        /* 1: raw-key ring and pooled keys f16 (default), 0: f32 */
+    int n_head;         /* attention q heads */
+    int n_head_kv;      /* attention kv heads; n_head / n_head_kv <= 8 */
+    int head_dim;       /* multiple of 16, <= 1024 */
+    int max_seq;        /* KV cache rows per kv head */
+    float scale;        /* attention scale */
+} fc_qsa_shape;
+
+/** Every buffer of one chunk call (fc_qsa_prefill_chunk_ctx). */
+typedef struct {
+    fc_buffer *raw;       /* [npos][idx_dim] raw indexer keys (k_proj, no norm / RoPE) */
+    fc_buffer *qi;        /* [npos][idx_heads][idx_dim] raw indexer queries; prepped in place */
+    fc_buffer *tail;      /* raw-key ring, in/out */
+    fc_buffer *pool;      /* pooled keys, in/out */
+    fc_buffer *q_norm;    /* [idx_dim] indexer q_norm weight */
+    fc_buffer *k_norm;    /* [idx_dim] indexer k_norm weight */
+    fc_buffer *rope_freq; /* [rope_dim/2] RoPE frequencies */
+    fc_buffer *q;         /* [npos][n_head][head_dim] attention q (q_norm + RoPE) */
+    fc_buffer *k_cache;   /* [n_head_kv][max_seq][head_dim], this chunk's rows appended */
+    fc_buffer *v_cache;   /* same layout */
+    fc_buffer *out;       /* [npos][n_head][head_dim] attention output, before the gate */
+    fc_buffer *scores;    /* scratch [scratch_rows][ld] */
+    fc_buffer *sel;       /* scratch [scratch_rows][budget_blocks] int32 */
+    int scratch_rows;     /* query rows scored per pass */
+    int ld;               /* score row stride, >= (pos0 + npos) / compress */
+} fc_qsa_prefill_bufs;
+
+int fc_qsa_prefill_available_ctx(fc_cuda_ctx *ctx);
+
+/* Whole chunk: pool + ring update, then attention for the dense rows, then for the
+ * selecting rows in passes of scratch_rows: indexer queries, scores, top-k, attention. */
+int fc_qsa_prefill_chunk_ctx(fc_cuda_ctx *ctx, const fc_qsa_shape *s,
+                             const fc_qsa_prefill_bufs *b, int pos0, int npos);
+
+/* The steps, for callers that schedule them. Rows row0 .. row0+nrows-1 are chunk rows;
+ * scores and sel are indexed by r - row0. */
+/* Pooled keys of the blocks completing in the chunk; updates the ring. */
+int fc_qsa_pf_pool_ctx(fc_cuda_ctx *ctx, const fc_qsa_shape *s, fc_buffer *raw,
+                       fc_buffer *tail, fc_buffer *pool, fc_buffer *k_norm,
+                       fc_buffer *rope_freq, int pos0, int npos);
+/* qi[t][h] = RoPE(q_norm(qi[t][h]), pos0 + t), in place. */
+int fc_qsa_pf_qprep_ctx(fc_cuda_ctx *ctx, const fc_qsa_shape *s, fc_buffer *qi,
+                        fc_buffer *q_norm, fc_buffer *rope_freq, int pos0, int npos);
+/* scores[r][b] = sum_h relu(qi . pool[b]) / sqrt(idx_dim) for b < nb(row). */
+int fc_qsa_pf_score_ctx(fc_cuda_ctx *ctx, const fc_qsa_shape *s, fc_buffer *qi,
+                        fc_buffer *pool, fc_buffer *scores, int ld, int pos0, int row0,
+                        int nrows);
+/* sel[r] = the min(budget, nb) selected block ids, ascending. */
+int fc_qsa_pf_topk_ctx(fc_cuda_ctx *ctx, const fc_qsa_shape *s, fc_buffer *scores, int ld,
+                       fc_buffer *sel, int pos0, int row0, int nrows);
+/* Sparse causal GQA attention of the rows over their selections. sel is read only by rows
+ * with nb > budget; it may be NULL when no row of the call has that many blocks. */
+int fc_qsa_pf_attn_ctx(fc_cuda_ctx *ctx, const fc_qsa_shape *s, fc_buffer *q,
+                       fc_buffer *k_cache, fc_buffer *v_cache, fc_buffer *sel, fc_buffer *out,
+                       int pos0, int row0, int nrows);
+
+/* ================================================================
  * CUDA graph capture / replay
  *
  * Decode on the K80 is launch-bound: each cuLaunchKernel costs far more
@@ -1668,6 +1795,84 @@ typedef struct {
 } fc_call_census;
 void fc_call_census_enable(int on);
 void fc_call_census_read(fc_call_census *out);
+
+/* ================================================================
+ * Hyper-connection residual (hyper_conn.cu)
+ *
+ * The residual is hc streams of n_embd floats per token, X [n][hc][n_embd]. One gated mixer:
+ *   Xn = per-stream RMS norm of X * gamma;  lo = silu(D Xn / hc);  inject = J Xn / hc;
+ *   m  = mean over streams of sigmoid(U lo)_s * Xn_s
+ * and combine(X, y, inject): X_s += 2 * sigmoid(inject_s) * y. The head mixer has no J.
+ * ================================================================ */
+
+/** Shape of one mixer. hc is 1..4; eps is the RMS norm epsilon. */
+typedef struct {
+    int n_embd, hc, low_rank;
+    float eps;
+} fc_hc_dims;
+
+/** One mixer's weights, GGUF rows as stored (not repacked). wtype is the GGUF type id of
+ * down, inject and up: 30 (BF16) or 0 (F32). The merged [D ; J] tensor is passed as two
+ * views of one buffer (fc_buffer_offset_view): down = its first low_rank rows, inject = the
+ * rest. Strides are bytes per row. */
+typedef struct {
+    fc_buffer *gamma;   /* [hc * n_embd] f32 */
+    fc_buffer *down;    /* [low_rank][hc * n_embd] */
+    fc_buffer *inject;  /* [hc][hc * n_embd], or NULL for the head mixer */
+    fc_buffer *up;      /* [hc * n_embd][low_rank] */
+    int wtype;
+    int down_stride;    /* down and inject */
+    int up_stride;
+} fc_hc_weights;
+
+/** Activations of one mixer call over n tokens (all f32, token-major). */
+typedef struct {
+    fc_buffer *X;            /* [n][hc * n_embd] residual in */
+    fc_buffer *y;            /* [n][n_embd] previous block output to combine first, or NULL */
+    fc_buffer *inject_prev;  /* [n][hc] that block's inject logits; required with y */
+    fc_buffer *X_out;        /* [n][hc * n_embd] combined residual (with y), or NULL to drop;
+                                must not alias X */
+    fc_buffer *m;            /* [n][n_embd] out: the block input */
+    fc_buffer *inject;       /* [n][hc] out: inject logits; NULL iff weights have no inject */
+    fc_buffer *xn;           /* [n][hc * n_embd] scratch (Xn) */
+    fc_buffer *lo;           /* [n][low_rank] scratch */
+} fc_hc_io;
+
+/**
+ * Are the hyper-connection kernels loaded on ctx? Probe before routing a model here.
+ *
+ * Thread-safe: yes. Reentrant: yes. Signal-safe: no
+ */
+int fc_hc_available_ctx(fc_cuda_ctx *ctx);
+
+/**
+ * One gated mixer over n tokens on ctx's stream, optionally preceded by the previous block's
+ * combine (io->y != NULL), fused into the first launch: X_out = combine(X, y, inject_prev),
+ * then the mixer runs on X_out. One token takes exactly two launches, so a decode layer's
+ * mixers are four: mix(attn, combining the previous MoE output), block, mix(ffn, combining
+ * the block output), MoE. A batch (n > 1, hc * n_embd a multiple of 1024, 16-byte rows)
+ * takes three, reading each weight once per 8 tokens. Each token's results are
+ * bit-identical whatever n is.
+ *
+ * @param n  tokens, 1..65535
+ * @return   0 when launched; -1 (stderr) on a missing kernel, bad shape, weight type,
+ *           undersized buffer or launch error
+ *
+ * Thread-safe: no (ctx's stream). Reentrant: no. Signal-safe: no
+ */
+int fc_hc_mix_ctx(fc_cuda_ctx *ctx, const fc_hc_dims *dims, const fc_hc_weights *w,
+                  const fc_hc_io *io, int n);
+
+/**
+ * Standalone combine, one launch: X[t][s] += 2 * sigmoid(inject[t][s]) * y[t] in place.
+ * For a residual that changes between a combine and the next mixer (the PLE layer).
+ *
+ * @return 0 when launched; -1 (stderr) as fc_hc_mix_ctx
+ *
+ * Thread-safe: no (ctx's stream). Reentrant: no. Signal-safe: no
+ */
+int fc_hc_combine_ctx(fc_cuda_ctx *ctx, const fc_hc_dims *dims, fc_buffer *X, fc_buffer *y,
+                      fc_buffer *inject, int n);
 
 /* ================================================================
  * Synchronization

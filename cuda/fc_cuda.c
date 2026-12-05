@@ -429,6 +429,7 @@ struct fc_cuda_ctx {
     CUmodule   mod_attn;    /* attention.ptx */
     CUmodule   mod_ple;     /* ple_engram.ptx */
     CUmodule   mod_qsa;     /* qsa_decode.ptx */
+    CUmodule   mod_hc;      /* hyper_conn.ptx */
 
     /* Kernel function handles (resolved from this context's modules) */
     CUfunction kern_add;
@@ -645,6 +646,13 @@ struct fc_cuda_ctx {
     CUfunction kern_attn_flash_decode_rows_q4_kvs[FC_ATTN_ROWS_MAX];
     CUfunction kern_attn_flash_decode_rows_q4_dev;
     CUfunction kern_attn_flash_decode_rows_q4_dev_ps;
+    /* Hyper-connection residual (hyper_conn.ptx): [weight type: 0 F32, 1 BF16],
+     * the mixer's second launch also by token tile [1 token, 4 tokens]. */
+    CUfunction kern_hc_down[2];
+    CUfunction kern_hc_down_nx[2];      /* batches: after kern_hc_norm */
+    CUfunction kern_hc_up_mix[2][2];
+    CUfunction kern_hc_combine;
+    CUfunction kern_hc_norm;
 
     /* Lazily-allocated device scratch for fc_topk_logits_slots_ctx: the
      * fast path's chunk maxima and candidates, the fallback tree's two
@@ -664,6 +672,15 @@ struct fc_cuda_ctx {
      * bytes this context has cuMemAlloc'd and not freed. Maintained at the two
      * buffer choke points; the number admission schedules against. */
     size_t     alloc_bytes;
+
+    /* Qwen4 QSA prefill (qsa_prefill.ptx) and the GDN gate choice (ssm_gated_delta.ptx). */
+    CUmodule   mod_qsa_pf;
+    CUfunction kern_qsa_pf_pool;
+    CUfunction kern_qsa_pf_qprep;
+    CUfunction kern_qsa_pf_score;
+    CUfunction kern_qsa_pf_topk;
+    CUfunction kern_qsa_pf_attn;
+    CUfunction kern_ssm_gated_norm_gate;   /* optional: silu or sigmoid gate */
 };
 
 /* Per-device allocation: tagged with its owning context so frees and
@@ -1241,6 +1258,9 @@ static void fc_ctx_load_kernels(fc_cuda_ctx *ctx)
                                ssm_names, ssm_funcs, 18) != 0)
             fprintf(stderr, "[fc_cuda] SSM gated-delta PTX load failed "
                     "(kernels unavailable)\n");
+        else if (p_cuModuleGetFunction(&ctx->kern_ssm_gated_norm_gate, ctx->mod_ssm,
+                                       "fc_ssm_gated_norm_gate") != CUDA_SUCCESS)
+            ctx->kern_ssm_gated_norm_gate = NULL;   /* older header: sigmoid gate unavailable */
     }
     {
         const char *fu_names[] = { "fc_fused_multi", "fc_attn_qknorm_rope" };
@@ -1366,6 +1386,39 @@ static void fc_ctx_load_kernels(fc_cuda_ctx *ctx)
         if (fc_load_ptx_module(FC_PTX_QSA_DECODE, &ctx->mod_qsa, qsa_names, qsa_funcs, 5) != 0)
             fprintf(stderr, "[fc_cuda] QSA decode PTX load failed (kernels unavailable)\n");
     }
+    {
+        const char *qsa_names[] = { "fc_qsa_pf_pool", "fc_qsa_pf_qprep", "fc_qsa_pf_score",
+                                    "fc_qsa_pf_topk", "fc_qsa_pf_attn" };
+        CUfunction *qsa_funcs[] = {
+            &ctx->kern_qsa_pf_pool, &ctx->kern_qsa_pf_qprep, &ctx->kern_qsa_pf_score,
+            &ctx->kern_qsa_pf_topk, &ctx->kern_qsa_pf_attn
+        };
+        if (fc_load_ptx_module(FC_PTX_QSA_PREFILL, &ctx->mod_qsa_pf,
+                               qsa_names, qsa_funcs, 5) != 0)
+            fprintf(stderr, "[fc_cuda] QSA prefill PTX load failed "
+                    "(kernels unavailable)\n");
+    }
+    {
+        const char *hc_names[] = { "fc_hc_down_f32", "fc_hc_down_bf16",
+                                   "fc_hc_up_mix_f32", "fc_hc_up_mix_f32_nt4",
+                                   "fc_hc_up_mix_bf16", "fc_hc_up_mix_bf16_nt4",
+                                   "fc_hc_combine", "fc_hc_norm",
+                                   "fc_hc_down_nx_f32", "fc_hc_down_nx_bf16" };
+        CUfunction *hc_funcs[] = {
+            &ctx->kern_hc_down[0], &ctx->kern_hc_down[1],
+            &ctx->kern_hc_up_mix[0][0], &ctx->kern_hc_up_mix[0][1],
+            &ctx->kern_hc_up_mix[1][0], &ctx->kern_hc_up_mix[1][1],
+            &ctx->kern_hc_combine, &ctx->kern_hc_norm,
+            &ctx->kern_hc_down_nx[0], &ctx->kern_hc_down_nx[1]
+        };
+        const int n_hc = (int)(sizeof(hc_funcs) / sizeof(hc_funcs[0]));
+        if (fc_load_ptx_module(FC_PTX_HYPER_CONN, &ctx->mod_hc, hc_names, hc_funcs, n_hc) != 0) {
+            fprintf(stderr, "[fc_cuda] Hyper-connection PTX load failed "
+                    "(kernels unavailable)\n");
+            for (int i = 0; i < n_hc; i++)
+                *hc_funcs[i] = NULL;
+        }
+    }
 }
 
 /* Bring up ctx's cuBLAS handle on its stream. Non-fatal on failure. */
@@ -1485,6 +1538,8 @@ void fc_cuda_ctx_free(fc_cuda_ctx *ctx)
     if (ctx->mod_attn && p_cuModuleUnload) p_cuModuleUnload(ctx->mod_attn);
     if (ctx->mod_ple  && p_cuModuleUnload) p_cuModuleUnload(ctx->mod_ple);
     if (ctx->mod_qsa  && p_cuModuleUnload) p_cuModuleUnload(ctx->mod_qsa);
+    if (ctx->mod_qsa_pf  && p_cuModuleUnload) p_cuModuleUnload(ctx->mod_qsa_pf);
+    if (ctx->mod_hc   && p_cuModuleUnload) p_cuModuleUnload(ctx->mod_hc);
 
     if (ctx->topk_scratch && p_cuMemFree)
         p_cuMemFree(ctx->topk_scratch);
@@ -1811,6 +1866,92 @@ void fc_buffer_free_view(fc_buffer *view)
     /* Frees only the wrapper — the aliased device memory belongs to the base
      * buffer. No cuMemFree, no per-die tally adjustment. */
     free(view);
+}
+
+uint64_t fc_buffer_device_address(const fc_buffer *b)
+{
+    return b ? (uint64_t)b->dptr : 0;
+}
+
+/* ================================================================
+ * External PTX modules (see fc_cuda.h)
+ * ================================================================ */
+
+enum { FC_MODULE_MAX_FUNCS = 16, FC_MODULE_NAME = 64 };
+
+struct fc_module {
+    fc_cuda_ctx *ctx;
+    CUmodule     mod;
+    int          nfn;
+    char         name[FC_MODULE_MAX_FUNCS][FC_MODULE_NAME];
+    CUfunction   fn[FC_MODULE_MAX_FUNCS];
+};
+
+fc_module *fc_module_load_ctx(fc_cuda_ctx *ctx, const char *ptx)
+{
+    if (!fc_cuda_ctx_available(ctx) || !ptx || !p_cuModuleLoadData)
+        return NULL;
+    fc_module *m = (fc_module *)calloc(1, sizeof(*m));
+    if (!m || fc_ctx_enter(ctx) != 0) {
+        free(m);
+        return NULL;
+    }
+    CUresult err = p_cuModuleLoadData(&m->mod, ptx);
+    fc_ctx_leave();
+    if (err != CUDA_SUCCESS) {
+        fprintf(stderr, "[fc_cuda] external PTX load failed (CUresult %d)\n", (int)err);
+        free(m);
+        return NULL;
+    }
+    m->ctx = ctx;
+    return m;
+}
+
+void fc_module_free(fc_module *m)
+{
+    if (!m)
+        return;
+    if (m->mod && p_cuModuleUnload && fc_ctx_enter(m->ctx) == 0) {
+        p_cuModuleUnload(m->mod);
+        fc_ctx_leave();
+    }
+    free(m);
+}
+
+/* The function handle of `name`, resolved once and cached; NULL if absent. */
+static CUfunction fc_module_fn(fc_module *m, const char *name)
+{
+    for (int i = 0; i < m->nfn; i++)
+        if (strcmp(m->name[i], name) == 0)
+            return m->fn[i];
+    if (m->nfn == FC_MODULE_MAX_FUNCS || strlen(name) >= FC_MODULE_NAME ||
+        fc_ctx_enter(m->ctx) != 0)
+        return NULL;
+    CUfunction f = NULL;
+    CUresult err = p_cuModuleGetFunction(&f, m->mod, name);
+    fc_ctx_leave();
+    if (err != CUDA_SUCCESS)
+        return NULL;
+    strcpy(m->name[m->nfn], name);
+    m->fn[m->nfn++] = f;
+    return f;
+}
+
+int fc_module_has(fc_module *m, const char *name)
+{
+    return m && name && fc_module_fn(m, name) != NULL;
+}
+
+int fc_module_launch(fc_module *m, const char *name, unsigned grid, unsigned block,
+                     unsigned shared, void **args)
+{
+    CUfunction f = m && name ? fc_module_fn(m, name) : NULL;
+    if (!f || !grid || !block || fc_ctx_enter(m->ctx) != 0)
+        return -1;
+    CUresult err = p_cuLaunchKernel(f, grid, 1, 1, block, 1, 1, shared, m->ctx->stream,
+                                    args, NULL);
+    fc_ctx_leave();
+    return err == CUDA_SUCCESS ? 0 : -1;
 }
 
 void fc_buffer_to_cpu(fc_buffer *buf, void *dst)
@@ -4647,6 +4788,39 @@ void fc_ssm_gated_norm_ctx(fc_cuda_ctx *ctx, fc_buffer *y, fc_buffer *weight,
         fprintf(stderr, "[fc_cuda] ssm_gated_norm launch failed: %d\n", err);
 }
 
+int fc_ssm_gated_norm_gate_ctx(fc_cuda_ctx *ctx, fc_buffer *y, fc_buffer *weight,
+                               fc_buffer *z, fc_buffer *gated, int n_v_heads,
+                               int state_size, float eps, int gate_sigmoid)
+{
+    if (!fc_cuda_ctx_available(ctx) || !ctx->kern_ssm_gated_norm_gate ||
+        !y || !weight || !z || !gated || n_v_heads <= 0 || state_size <= 0)
+        return -1;
+
+    /* Launch shape of fc_ssm_gated_norm_ctx; the tree reduction needs a power of two. */
+    int threads = 256;
+    if (state_size < threads)
+        threads = state_size;
+    if (threads & (threads - 1))
+        return -1;
+    unsigned int shared_bytes = (unsigned int)((size_t)threads * sizeof(float));
+
+    if (fc_ctx_enter(ctx) != 0)
+        return -1;
+    void *args[] = {
+        &y->dptr, &weight->dptr, &z->dptr, &gated->dptr, &state_size, &eps, &gate_sigmoid
+    };
+    CUresult err = fcw_cuLaunchKernel(ctx->kern_ssm_gated_norm_gate,
+                                      (unsigned int)n_v_heads, 1, 1,
+                                      (unsigned int)threads, 1, 1,
+                                      shared_bytes, ctx->stream, args, NULL);
+    fc_ctx_leave();
+    if (err != CUDA_SUCCESS) {
+        fprintf(stderr, "[fc_cuda] ssm_gated_norm_gate launch failed: %d\n", err);
+        return -1;
+    }
+    return 0;
+}
+
 /* --- SSM glue launchers (replace host round-trips in the qwen35moe forward) --- */
 
 void fc_sigmoid_ctx(fc_cuda_ctx *ctx, fc_buffer *x, int n)
@@ -7158,6 +7332,208 @@ void fc_ssm_gated_norm(fc_buffer *y, fc_buffer *weight, fc_buffer *z,
 }
 
 /* ================================================================
+ * Qwen4 sparse attention (QSA) prefill (qsa_prefill.ptx)
+ * ================================================================ */
+
+/* Tiles of fc_qsa_pf_score / fc_qsa_pf_topk; MUST match qsa_prefill.cu. */
+#define FC_QSA_PF_SCORE_TQ      8
+#define FC_QSA_PF_SCORE_TB      32
+#define FC_QSA_PF_MAX_IDX_HEADS 8
+#define FC_QSA_PF_TOPK_THREADS  256
+
+int fc_qsa_prefill_available_ctx(fc_cuda_ctx *ctx)
+{
+    return fc_cuda_ctx_available(ctx) && ctx->kern_qsa_pf_pool && ctx->kern_qsa_pf_qprep &&
+           ctx->kern_qsa_pf_score && ctx->kern_qsa_pf_topk && ctx->kern_qsa_pf_attn;
+}
+
+/* Indexer-side shape contract shared by pool / qprep / score. */
+static int fc_qsa_pf_shape_ok(const fc_qsa_shape *s)
+{
+    return s && s->idx_dim >= 1 && s->idx_dim <= 1024 && s->compress >= 1 &&
+           s->rope_dim >= 0 && s->rope_dim % 2 == 0 && s->rope_dim <= s->idx_dim &&
+           s->idx_heads >= 1 && s->idx_heads <= FC_QSA_PF_MAX_IDX_HEADS &&
+           s->budget_blocks >= 1;
+}
+
+static int fc_qsa_pf_buf_holds(const fc_buffer *b, size_t n_elems)
+{
+    return b && b->size >= n_elems * 4u;
+}
+
+/* An indexer-cache array (ring or pooled keys) of rows x idx_dim: 2 bytes an element when
+ * idx_f16, else 4. */
+static int fc_qsa_pf_idx_holds(const fc_buffer *a, const fc_qsa_shape *s, int rows)
+{
+    return a && a->size >= (size_t)rows * s->idx_dim * (s->idx_f16 ? 2u : 4u);
+}
+
+static int fc_qsa_pf_launch(fc_cuda_ctx *ctx, CUfunction fn, const char *what,
+                            unsigned int gx, unsigned int gy, unsigned int threads,
+                            unsigned int shared_bytes, void **args)
+{
+    if (fc_ctx_enter(ctx) != 0)
+        return -1;
+    CUresult err = fcw_cuLaunchKernel(fn, gx, gy, 1, threads, 1, 1, shared_bytes, ctx->stream,
+                                      args, NULL);
+    fc_ctx_leave();
+    if (err != CUDA_SUCCESS) {
+        fprintf(stderr, "[fc_cuda] %s launch failed: %d\n", what, err);
+        return -1;
+    }
+    return 0;
+}
+
+int fc_qsa_pf_pool_ctx(fc_cuda_ctx *ctx, const fc_qsa_shape *s, fc_buffer *raw,
+                       fc_buffer *tail, fc_buffer *pool, fc_buffer *k_norm,
+                       fc_buffer *rope_freq, int pos0, int npos)
+{
+    if (!fc_qsa_prefill_available_ctx(ctx) || !fc_qsa_pf_shape_ok(s) || pos0 < 0 ||
+        npos <= 0)
+        return -1;
+    int D = s->idx_dim, C = s->compress, rope_dim = s->rope_dim, idx_f16 = s->idx_f16;
+    const int end = pos0 + npos, nblk = end / C - pos0 / C;
+    if (!fc_qsa_pf_buf_holds(raw, (size_t)npos * D) ||
+        !fc_qsa_pf_idx_holds(tail, s, C) || !fc_qsa_pf_idx_holds(pool, s, end / C) ||
+        !fc_qsa_pf_buf_holds(k_norm, (size_t)D) ||
+        !fc_qsa_pf_buf_holds(rope_freq, (size_t)rope_dim / 2))
+        return -1;
+    float eps = s->eps;
+    void *args[] = { &raw->dptr, &tail->dptr, &pool->dptr, &idx_f16, &k_norm->dptr,
+                     &rope_freq->dptr, &D, &C, &rope_dim, &eps, &pos0, &npos };
+    return fc_qsa_pf_launch(ctx, ctx->kern_qsa_pf_pool, "qsa_pf_pool",
+                            (unsigned int)(nblk > 0 ? nblk : 1), 1, (unsigned int)D,
+                            (unsigned int)((size_t)(D + 1) * sizeof(float)), args);
+}
+
+int fc_qsa_pf_qprep_ctx(fc_cuda_ctx *ctx, const fc_qsa_shape *s, fc_buffer *qi,
+                        fc_buffer *q_norm, fc_buffer *rope_freq, int pos0, int npos)
+{
+    if (!fc_qsa_prefill_available_ctx(ctx) || !fc_qsa_pf_shape_ok(s) || pos0 < 0 ||
+        npos <= 0)
+        return -1;
+    int D = s->idx_dim, rope_dim = s->rope_dim;
+    if (!fc_qsa_pf_buf_holds(qi, (size_t)npos * s->idx_heads * D) ||
+        !fc_qsa_pf_buf_holds(q_norm, (size_t)D) ||
+        !fc_qsa_pf_buf_holds(rope_freq, (size_t)rope_dim / 2))
+        return -1;
+    float eps = s->eps;
+    void *args[] = { &qi->dptr, &q_norm->dptr, &rope_freq->dptr, &D, &rope_dim, &eps, &pos0 };
+    return fc_qsa_pf_launch(ctx, ctx->kern_qsa_pf_qprep, "qsa_pf_qprep", (unsigned int)npos,
+                            (unsigned int)s->idx_heads, (unsigned int)D,
+                            (unsigned int)((size_t)(D + 1) * sizeof(float)), args);
+}
+
+int fc_qsa_pf_score_ctx(fc_cuda_ctx *ctx, const fc_qsa_shape *s, fc_buffer *qi,
+                        fc_buffer *pool, fc_buffer *scores, int ld, int pos0, int row0,
+                        int nrows)
+{
+    if (!fc_qsa_prefill_available_ctx(ctx) || !fc_qsa_pf_shape_ok(s) || pos0 < 0 ||
+        row0 < 0 || nrows <= 0)
+        return -1;
+    int H = s->idx_heads, D = s->idx_dim, C = s->compress, idx_f16 = s->idx_f16;
+    const int nb_last = (pos0 + row0 + nrows) / C;
+    const size_t shared = ((size_t)FC_QSA_PF_SCORE_TQ * H * D +
+                           (size_t)FC_QSA_PF_SCORE_TB * (D + 1)) * sizeof(float);
+    if (nb_last < 1 || ld < nb_last || shared > 48u * 1024u ||
+        !fc_qsa_pf_buf_holds(qi, (size_t)(row0 + nrows) * H * D) ||
+        !fc_qsa_pf_idx_holds(pool, s, nb_last) ||
+        !fc_qsa_pf_buf_holds(scores, (size_t)nrows * ld))
+        return -1;
+    void *args[] = { &qi->dptr, &pool->dptr, &idx_f16, &scores->dptr, &H, &D, &C, &pos0,
+                     &row0, &nrows, &ld };
+    return fc_qsa_pf_launch(ctx, ctx->kern_qsa_pf_score, "qsa_pf_score",
+                            (unsigned int)((nb_last + FC_QSA_PF_SCORE_TB - 1) /
+                                           FC_QSA_PF_SCORE_TB),
+                            (unsigned int)((nrows + FC_QSA_PF_SCORE_TQ - 1) /
+                                           FC_QSA_PF_SCORE_TQ),
+                            FC_QSA_PF_SCORE_TQ * FC_QSA_PF_SCORE_TB, (unsigned int)shared,
+                            args);
+}
+
+int fc_qsa_pf_topk_ctx(fc_cuda_ctx *ctx, const fc_qsa_shape *s, fc_buffer *scores, int ld,
+                       fc_buffer *sel, int pos0, int row0, int nrows)
+{
+    if (!fc_qsa_prefill_available_ctx(ctx) || !fc_qsa_pf_shape_ok(s) || pos0 < 0 ||
+        row0 < 0 || nrows <= 0)
+        return -1;
+    int kb = s->budget_blocks, C = s->compress;
+    if (ld < (pos0 + row0 + nrows) / C || !fc_qsa_pf_buf_holds(scores, (size_t)nrows * ld) ||
+        !fc_qsa_pf_buf_holds(sel, (size_t)nrows * kb))
+        return -1;
+    void *args[] = { &scores->dptr, &sel->dptr, &ld, &kb, &C, &pos0, &row0 };
+    return fc_qsa_pf_launch(ctx, ctx->kern_qsa_pf_topk, "qsa_pf_topk", (unsigned int)nrows, 1,
+                            FC_QSA_PF_TOPK_THREADS, 0, args);
+}
+
+int fc_qsa_pf_attn_ctx(fc_cuda_ctx *ctx, const fc_qsa_shape *s, fc_buffer *q,
+                       fc_buffer *k_cache, fc_buffer *v_cache, fc_buffer *sel, fc_buffer *out,
+                       int pos0, int row0, int nrows)
+{
+    if (!fc_qsa_prefill_available_ctx(ctx) || !s || pos0 < 0 || row0 < 0 || nrows <= 0 ||
+        s->n_head_kv <= 0 || s->compress < 1 || s->budget_blocks < 1)
+        return -1;
+    int head_dim = s->head_dim, max_seq = s->max_seq, C = s->compress, kb = s->budget_blocks;
+    int kv_groups = s->n_head / s->n_head_kv;
+    /* fc_attn_flash_prefill's contract, plus the gathered-position list. */
+    if (head_dim % FC_ATTN_DOT_LANES != 0 || head_dim > 1024 || kv_groups < 1 ||
+        kv_groups > FC_ATTN_MAX_GROUPS || kv_groups * s->n_head_kv != s->n_head ||
+        pos0 + row0 + nrows > max_seq)
+        return -1;
+    unsigned int shared = fc_attn_flash_shared_bytes(kv_groups, head_dim);
+    if (shared == 0 || shared + FC_ATTN_TILE_KEYS * sizeof(int) > 48u * 1024u)
+        return -1;
+    shared += FC_ATTN_TILE_KEYS * sizeof(int);
+    const size_t row_elems = (size_t)s->n_head * head_dim;
+    const size_t cache_elems = (size_t)s->n_head_kv * max_seq * head_dim;
+    if (!fc_qsa_pf_buf_holds(q, (size_t)(row0 + nrows) * row_elems) ||
+        !fc_qsa_pf_buf_holds(out, (size_t)(row0 + nrows) * row_elems) ||
+        !fc_qsa_pf_buf_holds(k_cache, cache_elems) || !fc_qsa_pf_buf_holds(v_cache, cache_elems))
+        return -1;
+    /* sel is read only by rows past the dense shortcut (the last row is the first to be). */
+    const int selecting = pos0 + row0 + nrows >= (kb + 1) * C;
+    if (selecting && !fc_qsa_pf_buf_holds(sel, (size_t)nrows * kb))
+        return -1;
+    CUdeviceptr sel_ptr = sel ? sel->dptr : 0;
+    float scale = s->scale;
+    void *args[] = { &q->dptr, &k_cache->dptr, &v_cache->dptr, &sel_ptr, &out->dptr,
+                     &kv_groups, &head_dim, &max_seq, &C, &kb, &pos0, &row0, &scale };
+    return fc_qsa_pf_launch(ctx, ctx->kern_qsa_pf_attn, "qsa_pf_attn", (unsigned int)nrows,
+                            (unsigned int)s->n_head_kv, (unsigned int)head_dim, shared, args);
+}
+
+int fc_qsa_prefill_chunk_ctx(fc_cuda_ctx *ctx, const fc_qsa_shape *s,
+                             const fc_qsa_prefill_bufs *b, int pos0, int npos)
+{
+    if (!s || !b || npos <= 0 || b->scratch_rows <= 0)
+        return -1;
+    if (fc_qsa_pf_pool_ctx(ctx, s, b->raw, b->tail, b->pool, b->k_norm, b->rope_freq, pos0,
+                           npos) != 0)
+        return -1;
+    /* Rows before r_sel see at most budget blocks: dense causal, no indexer scoring. */
+    long first = (long)(s->budget_blocks + 1) * s->compress - 1 - pos0;
+    const int r_sel = first < 0 ? 0 : first > npos ? npos : (int)first;
+    if (r_sel > 0 &&
+        fc_qsa_pf_attn_ctx(ctx, s, b->q, b->k_cache, b->v_cache, b->sel, b->out, pos0, 0,
+                           r_sel) != 0)
+        return -1;
+    if (r_sel == npos)
+        return 0;
+    if (fc_qsa_pf_qprep_ctx(ctx, s, b->qi, b->q_norm, b->rope_freq, pos0, npos) != 0)
+        return -1;
+    for (int row0 = r_sel; row0 < npos; row0 += b->scratch_rows) {
+        const int nrows = npos - row0 < b->scratch_rows ? npos - row0 : b->scratch_rows;
+        if (fc_qsa_pf_score_ctx(ctx, s, b->qi, b->pool, b->scores, b->ld, pos0, row0,
+                                nrows) != 0 ||
+            fc_qsa_pf_topk_ctx(ctx, s, b->scores, b->ld, b->sel, pos0, row0, nrows) != 0 ||
+            fc_qsa_pf_attn_ctx(ctx, s, b->q, b->k_cache, b->v_cache, b->sel, b->out, pos0,
+                               row0, nrows) != 0)
+            return -1;
+    }
+    return 0;
+}
+
+/* ================================================================
  * CUDA graph capture / replay (per-context)
  *
  * See fc_cuda.h for the capture contract. The graph template is
@@ -7740,6 +8116,183 @@ int fc_ple_apply_ctx(fc_cuda_ctx *ctx, const fc_ple_weights *w, fc_buffer *e, fc
         return -1;
     }
     return 0;
+}
+
+/* ================================================================
+ * Hyper-connection residual (hyper_conn.cu)
+ * ================================================================ */
+
+#define FC_HC_MAX_STREAMS 4     /* hyper_conn.cu FC_HC_MAX_STREAMS */
+#define FC_HC_TILE_TOKENS 4     /* hyper_conn.cu FC_HC_TILE_TOKENS */
+#define FC_HC_DOWN_TILE 8       /* hyper_conn.cu FC_HC_DOWN_TILE */
+#define FC_HC_STAGE 1024        /* hyper_conn.cu FC_HC_STAGE */
+#define FC_HC_THREADS 256       /* 8 warps: one [D;J] row or one output column each */
+#define FC_HC_WARPS (FC_HC_THREADS / 32)
+#define FC_HC_SHARED_MAX (48 * 1024)
+#define FC_HC_GRID_Y_MAX 65535
+
+int fc_hc_available_ctx(fc_cuda_ctx *ctx)
+{
+    return fc_cuda_ctx_available(ctx) && ctx->kern_hc_down[0] && ctx->kern_hc_down[1] &&
+           ctx->kern_hc_down_nx[0] && ctx->kern_hc_down_nx[1] && ctx->kern_hc_norm &&
+           ctx->kern_hc_up_mix[0][0] && ctx->kern_hc_up_mix[0][1] &&
+           ctx->kern_hc_up_mix[1][0] && ctx->kern_hc_up_mix[1][1] && ctx->kern_hc_combine;
+}
+
+static CUdeviceptr fc_hc_ptr(const fc_buffer *b)
+{
+    return b ? b->dptr : 0;
+}
+
+static int fc_hc_fits(const fc_buffer *b, size_t bytes)
+{
+    return b && b->size >= bytes;
+}
+
+static int fc_hc_dims_ok(const fc_hc_dims *d, int n)
+{
+    return d && d->n_embd > 0 && d->hc >= 1 && d->hc <= FC_HC_MAX_STREAMS &&
+           d->low_rank > 0 && n >= 1 && n <= FC_HC_GRID_Y_MAX;
+}
+
+/* 16-byte loads (8 BF16 or 4 F32 weights) need whole chunks per row and 16-byte rows. */
+static int fc_hc_vec_ok(int wt, int cols, int row_stride, const fc_buffer *a,
+                        const fc_buffer *b)
+{
+    return cols % (wt ? 8 : 4) == 0 && row_stride % 16 == 0 && a->dptr % 16 == 0 &&
+           (!b || b->dptr % 16 == 0);
+}
+
+/* Weight type index (0 F32, 1 BF16) after checking every buffer is present and large
+ * enough, or -1. */
+static int fc_hc_check(const fc_hc_dims *d, const fc_hc_weights *w, const fc_hc_io *io, int n)
+{
+    const size_t hcd = (size_t)d->hc * (size_t)d->n_embd, f = sizeof(float);
+    const size_t e = (size_t)d->n_embd, hc = (size_t)d->hc, lr = (size_t)d->low_rank;
+    const int wt = w->wtype == 30 ? 1 : (w->wtype == 0 ? 0 : -1);
+    const size_t elt = wt ? 2 : 4;
+    if (wt < 0 || (size_t)w->down_stride < hcd * elt || (size_t)w->up_stride < lr * elt)
+        return -1;
+    if (!fc_hc_fits(w->gamma, hcd * f) || !fc_hc_fits(w->down, lr * (size_t)w->down_stride) ||
+        !fc_hc_fits(w->up, hcd * (size_t)w->up_stride) ||
+        (w->inject && !fc_hc_fits(w->inject, hc * (size_t)w->down_stride)))
+        return -1;
+    if (!fc_hc_fits(io->X, n * hcd * f) || !fc_hc_fits(io->m, n * e * f) ||
+        !fc_hc_fits(io->xn, n * hcd * f) || !fc_hc_fits(io->lo, n * lr * f) ||
+        !w->inject != !io->inject || (io->inject && !fc_hc_fits(io->inject, n * hc * f)))
+        return -1;
+    if (io->y && (!fc_hc_fits(io->y, n * e * f) || !fc_hc_fits(io->inject_prev, n * hc * f) ||
+                  (io->X_out && (!fc_hc_fits(io->X_out, n * hcd * f) ||
+                                 io->X_out->dptr == io->X->dptr))))
+        return -1;
+    return wt;
+}
+
+static int fc_hc_launch(fc_cuda_ctx *ctx, CUfunction fn, unsigned gx, unsigned gy,
+                        size_t shared, void **args, const char *what)
+{
+    CUresult err = fcw_cuLaunchKernel(fn, gx, gy, 1, FC_HC_THREADS, 1, 1, (unsigned)shared,
+                                      ctx->stream, args, NULL);
+    if (err != CUDA_SUCCESS) {
+        fprintf(stderr, "[fc_cuda] %s launch failed: %d\n", what, err);
+        return -1;
+    }
+    return 0;
+}
+
+/* Kernel arguments of one mixer call, in device form. */
+typedef struct {
+    CUdeviceptr X, y, injp, Xo, gamma, wd, wj, wu, lo, inj, xn, m;
+    int e, hc, lr, n, ds, us, dvec, uvec;
+    float eps;
+} fc_hc_args;
+
+/* Launch 1 for the whole batch: fused (decode, or rows without 16-byte loads), else the
+ * norm then the token-tiled [D;J]. */
+static int fc_hc_launch_down(fc_cuda_ctx *ctx, int wt, fc_hc_args *a, size_t norm_shared)
+{
+    const int rows = a->lr + (a->wj ? a->hc : 0);
+    const unsigned row_blocks = (unsigned)((rows + FC_HC_WARPS - 1) / FC_HC_WARPS);
+    if (a->n == 1 || !a->dvec || (a->hc * a->e) % FC_HC_STAGE != 0) {
+        void *args[] = { &a->X, &a->y, &a->injp, &a->Xo, &a->gamma, &a->wd, &a->wj, &a->ds,
+                         &a->lo, &a->inj, &a->xn, &a->e, &a->hc, &a->lr, &a->eps, &a->dvec };
+        return fc_hc_launch(ctx, ctx->kern_hc_down[wt], row_blocks, (unsigned)a->n,
+                            norm_shared, args, "hc_down");
+    }
+    void *nargs[] = { &a->X, &a->y, &a->injp, &a->Xo, &a->gamma, &a->xn, &a->e, &a->hc,
+                      &a->eps };
+    void *dargs[] = { &a->xn, &a->wd, &a->wj, &a->ds, &a->lo, &a->inj, &a->e, &a->hc, &a->lr,
+                      &a->n };
+    if (fc_hc_launch(ctx, ctx->kern_hc_norm, (unsigned)a->n, 1, norm_shared, nargs,
+                     "hc_norm") != 0)
+        return -1;
+    return fc_hc_launch(ctx, ctx->kern_hc_down_nx[wt], row_blocks,
+                        (unsigned)((a->n + FC_HC_DOWN_TILE - 1) / FC_HC_DOWN_TILE),
+                        (size_t)FC_HC_DOWN_TILE * FC_HC_STAGE * sizeof(float), dargs,
+                        "hc_down_nx");
+}
+
+int fc_hc_mix_ctx(fc_cuda_ctx *ctx, const fc_hc_dims *dims, const fc_hc_weights *w,
+                  const fc_hc_io *io, int n)
+{
+    if (!fc_hc_available_ctx(ctx) || !w || !io || !fc_hc_dims_ok(dims, n)) {
+        fprintf(stderr, "[fc_cuda] hc_mix: kernels unavailable or bad shape\n");
+        return -1;
+    }
+    const int wt = fc_hc_check(dims, w, io, n);
+    const int e = dims->n_embd, hc = dims->hc, lr = dims->low_rank, hcd = hc * e;
+    const size_t norm_shared = ((size_t)hcd + FC_HC_MAX_STREAMS * (size_t)FC_HC_WARPS +
+                                FC_HC_MAX_STREAMS) * sizeof(float);
+    const int tile = n >= FC_HC_TILE_TOKENS ? FC_HC_TILE_TOKENS : 1;
+    const size_t up_shared = (size_t)tile * (size_t)lr * sizeof(float);
+    if (wt < 0 || norm_shared > FC_HC_SHARED_MAX || up_shared > FC_HC_SHARED_MAX) {
+        fprintf(stderr, "[fc_cuda] hc_mix: weight type, buffer or shared size refused\n");
+        return -1;
+    }
+    fc_hc_args a = {
+        io->X->dptr, fc_hc_ptr(io->y), fc_hc_ptr(io->inject_prev),
+        io->y ? fc_hc_ptr(io->X_out) : 0, w->gamma->dptr, w->down->dptr, fc_hc_ptr(w->inject),
+        w->up->dptr, io->lo->dptr, fc_hc_ptr(io->inject), io->xn->dptr, io->m->dptr,
+        e, hc, lr, n, w->down_stride, w->up_stride,
+        fc_hc_vec_ok(wt, hcd, w->down_stride, w->down, w->inject),
+        fc_hc_vec_ok(wt, lr, w->up_stride, w->up, NULL), dims->eps
+    };
+    void *up_args[] = { &a.lo, &a.xn, &a.wu, &a.us, &a.m, &a.e, &a.hc, &a.lr, &a.n, &a.uvec };
+    if (fc_ctx_enter(ctx) != 0)
+        return -1;
+    int rc = fc_hc_launch_down(ctx, wt, &a, norm_shared);
+    if (rc == 0)
+        rc = fc_hc_launch(ctx, ctx->kern_hc_up_mix[wt][tile > 1],
+                          (unsigned)((e + FC_HC_WARPS - 1) / FC_HC_WARPS),
+                          (unsigned)((n + tile - 1) / tile), up_shared, up_args, "hc_up_mix");
+    fc_ctx_leave();
+    return rc;
+}
+
+int fc_hc_combine_ctx(fc_cuda_ctx *ctx, const fc_hc_dims *dims, fc_buffer *X, fc_buffer *y,
+                      fc_buffer *inject, int n)
+{
+    if (!fc_hc_available_ctx(ctx) || !fc_hc_dims_ok(dims, n)) {
+        fprintf(stderr, "[fc_cuda] hc_combine: kernels unavailable or bad shape\n");
+        return -1;
+    }
+    const size_t total = (size_t)n * (size_t)dims->hc * (size_t)dims->n_embd;
+    if (!fc_hc_fits(X, total * sizeof(float)) ||
+        !fc_hc_fits(y, (size_t)n * (size_t)dims->n_embd * sizeof(float)) ||
+        !fc_hc_fits(inject, (size_t)n * (size_t)dims->hc * sizeof(float))) {
+        fprintf(stderr, "[fc_cuda] hc_combine: buffer refused\n");
+        return -1;
+    }
+    CUdeviceptr xp = X->dptr, yp = y->dptr, jp = inject->dptr;
+    int e = dims->n_embd, hc = dims->hc, nn = n;
+    void *args[] = { &xp, &yp, &jp, &e, &hc, &nn };
+    if (fc_ctx_enter(ctx) != 0)
+        return -1;
+    const int rc = fc_hc_launch(ctx, ctx->kern_hc_combine,
+                                (unsigned)((total + FC_HC_THREADS - 1) / FC_HC_THREADS), 1, 0,
+                                args, "hc_combine");
+    fc_ctx_leave();
+    return rc;
 }
 
 /* ================================================================

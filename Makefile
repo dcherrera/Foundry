@@ -625,6 +625,15 @@ test-qsa-decode: cuda/tests/test_qsa_decode
 cuda/tests/test_qsa_decode: cuda/tests/test_qsa_decode.c cuda/tests/qsa_decode_ref.h cuda/fc_cuda.c cuda/fc_cuda.h cuda/fc_cuda_ptx.h
 	$(CC) $(CFLAGS) -fno-fast-math -ffp-contract=off -o $@ cuda/tests/test_qsa_decode.c cuda/fc_cuda.c -lm -ldl
 
+# Qwen4 QSA prefill + GDN sigmoid gate vs the fp32 CPU reference (ONE K80 die). No
+# -ffast-math / FMA contraction: the score and top-k checks are bitwise.
+test-qsa-prefill: cuda/tests/test_qsa_prefill
+	./cuda/tests/test_qsa_prefill
+
+cuda/tests/test_qsa_prefill: cuda/tests/test_qsa_prefill.c cuda/fc_cuda.c cuda/fc_cuda.h cuda/fc_cuda_ptx.h
+	$(CC) -Wall -Wextra -std=c11 -O2 -ffp-contract=off -I. $(filter -D_GNU_SOURCE,$(CFLAGS)) \
+	    -o $@ cuda/tests/test_qsa_prefill.c cuda/fc_cuda.c -lm -ldl
+
 # Rank-select MoE router bit-exact to the block router, and under a time budget (ONE K80 die).
 test-moe-router-rank: cuda/tests/test_moe_router_rank
 	./cuda/tests/test_moe_router_rank
@@ -718,6 +727,13 @@ test-kvq4-scale: cuda/tests/test_kvq4_scale
 cuda/tests/test_kvq4_scale: cuda/tests/test_kvq4_scale.c cuda/fc_cuda.c cuda/fc_cuda.h cuda/fc_cuda_ptx.h
 	$(CC) $(CFLAGS) -o $@ cuda/tests/test_kvq4_scale.c cuda/fc_cuda.c -lm -ldl
 
+# Hyper-connection mixer + combine vs a host reference, launch count, timing (ONE K80 die).
+test-hyper-conn: cuda/tests/test_hyper_conn
+	./cuda/tests/test_hyper_conn
+
+cuda/tests/test_hyper_conn: cuda/tests/test_hyper_conn.c cuda/fc_cuda.c cuda/fc_cuda.h cuda/fc_cuda_ptx.h
+	$(CC) $(CFLAGS) -o $@ cuda/tests/test_hyper_conn.c cuda/fc_cuda.c -lm -ldl
+
 # The micro-bench / bit-exact verifier the parity method above is taken from.
 cuda/tests/bench_matvec: cuda/tests/bench_matvec.c cuda/fc_cuda.c cuda/fc_cuda.h cuda/fc_cuda_ptx.h
 	$(CC) $(CFLAGS) -o $@ cuda/tests/bench_matvec.c cuda/fc_cuda.c -lm -ldl
@@ -749,6 +765,8 @@ test-cuda-multi:
 test-moe-expert-quants:
 	@echo "CUDA disabled. Build with USE_CUDA=1 to enable."
 test-kvq4-scale:
+	@echo "CUDA disabled. Build with USE_CUDA=1 to enable."
+test-hyper-conn:
 	@echo "CUDA disabled. Build with USE_CUDA=1 to enable."
 endif
 
