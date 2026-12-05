@@ -1838,6 +1838,92 @@ void fc_buffer_free_view(fc_buffer *view)
     free(view);
 }
 
+uint64_t fc_buffer_device_address(const fc_buffer *b)
+{
+    return b ? (uint64_t)b->dptr : 0;
+}
+
+/* ================================================================
+ * External PTX modules (see fc_cuda.h)
+ * ================================================================ */
+
+enum { FC_MODULE_MAX_FUNCS = 16, FC_MODULE_NAME = 64 };
+
+struct fc_module {
+    fc_cuda_ctx *ctx;
+    CUmodule     mod;
+    int          nfn;
+    char         name[FC_MODULE_MAX_FUNCS][FC_MODULE_NAME];
+    CUfunction   fn[FC_MODULE_MAX_FUNCS];
+};
+
+fc_module *fc_module_load_ctx(fc_cuda_ctx *ctx, const char *ptx)
+{
+    if (!fc_cuda_ctx_available(ctx) || !ptx || !p_cuModuleLoadData)
+        return NULL;
+    fc_module *m = (fc_module *)calloc(1, sizeof(*m));
+    if (!m || fc_ctx_enter(ctx) != 0) {
+        free(m);
+        return NULL;
+    }
+    CUresult err = p_cuModuleLoadData(&m->mod, ptx);
+    fc_ctx_leave();
+    if (err != CUDA_SUCCESS) {
+        fprintf(stderr, "[fc_cuda] external PTX load failed (CUresult %d)\n", (int)err);
+        free(m);
+        return NULL;
+    }
+    m->ctx = ctx;
+    return m;
+}
+
+void fc_module_free(fc_module *m)
+{
+    if (!m)
+        return;
+    if (m->mod && p_cuModuleUnload && fc_ctx_enter(m->ctx) == 0) {
+        p_cuModuleUnload(m->mod);
+        fc_ctx_leave();
+    }
+    free(m);
+}
+
+/* The function handle of `name`, resolved once and cached; NULL if absent. */
+static CUfunction fc_module_fn(fc_module *m, const char *name)
+{
+    for (int i = 0; i < m->nfn; i++)
+        if (strcmp(m->name[i], name) == 0)
+            return m->fn[i];
+    if (m->nfn == FC_MODULE_MAX_FUNCS || strlen(name) >= FC_MODULE_NAME ||
+        fc_ctx_enter(m->ctx) != 0)
+        return NULL;
+    CUfunction f = NULL;
+    CUresult err = p_cuModuleGetFunction(&f, m->mod, name);
+    fc_ctx_leave();
+    if (err != CUDA_SUCCESS)
+        return NULL;
+    strcpy(m->name[m->nfn], name);
+    m->fn[m->nfn++] = f;
+    return f;
+}
+
+int fc_module_has(fc_module *m, const char *name)
+{
+    return m && name && fc_module_fn(m, name) != NULL;
+}
+
+int fc_module_launch(fc_module *m, const char *name, unsigned grid, unsigned block,
+                     unsigned shared, void **args)
+{
+    CUfunction f = m && name ? fc_module_fn(m, name) : NULL;
+    if (!f || !grid || !block || fc_ctx_enter(m->ctx) != 0)
+        return -1;
+    CUresult err = p_cuLaunchKernel(f, grid, 1, 1, block, 1, 1, shared, m->ctx->stream,
+                                    args, NULL);
+    fc_ctx_leave();
+    return err == CUDA_SUCCESS ? 0 : -1;
+}
+
 void fc_buffer_to_cpu(fc_buffer *buf, void *dst)
 {
     if (!buf || !dst || !fc_cuda_ctx_available(buf->owner))
