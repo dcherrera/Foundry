@@ -950,6 +950,15 @@ void fc_ssm_gated_norm_ctx(fc_cuda_ctx *ctx, fc_buffer *y, fc_buffer *weight,
 void fc_ssm_gated_norm(fc_buffer *y, fc_buffer *weight, fc_buffer *z,
                        fc_buffer *gated, int n_v_heads, int state_size, float eps);
 
+/* fc_ssm_gated_norm_ctx with the output gate chosen: gate_sigmoid 0 = silu(z)
+ * (Qwen3.5/3.6), 1 = sigmoid(z) (Qwen4). Mirrors pn_qwen35moe_gated_norm with
+ * ssm_gate_sigmoid. state_size must be a power of two when < 256.
+ * Returns 0 on launch, -1 if the kernel is absent or the shape unsupported.
+ * Thread-safe: yes (enters/leaves the owning context). Reentrant: no. Signal-safe: no */
+int fc_ssm_gated_norm_gate_ctx(fc_cuda_ctx *ctx, fc_buffer *y, fc_buffer *weight,
+                               fc_buffer *z, fc_buffer *gated, int n_v_heads,
+                               int state_size, float eps, int gate_sigmoid);
+
 /* SSM "glue" kernels — replace host round-trips in the qwen35moe GPU forward. */
 /* beta = sigmoid(beta), in place [n]. */
 void fc_sigmoid_ctx(fc_cuda_ctx *ctx, fc_buffer *x, int n);
@@ -1538,6 +1547,92 @@ void fc_rope_neox_partial_pos_ctx(fc_cuda_ctx *ctx, fc_buffer *data,
                                   int n_heads, int head_dim, int rope_dim,
                                   fc_buffer *pos, float theta_base,
                                   int nrows);
+
+/* ================================================================
+ * Qwen4 sparse attention (QSA) prefill — cuda_kernels/qsa_prefill.cu
+ *
+ * A chunk is npos query rows at positions pos0 .. pos0+npos-1; "chunk row" t is
+ * position pos0 + t. Per query at position p with nb = (p+1)/compress complete
+ * blocks: the budget_blocks best blocks by indexer score (ties: lower block id)
+ * plus the tail tokens nb*compress .. p, or every token while nb <= budget_blocks.
+ * Running a sequence through in chunks of any size gives bit-identical outputs.
+ *
+ * Per-layer indexer state, the same as the QSA decode kernels keep (qsa_decode.cu):
+ *   tail [compress][idx_dim] raw-key ring, slot = pos % compress
+ *   pool [n_blocks][idx_dim] pooled keys, k_norm'd and RoPE'd at the block's first
+ *        position, written once
+ * Both are f16 when idx_f16 = 1 (llama.cpp's indexer cache type, the default), else f32.
+ * Raw keys are rounded to that type as they land; the block mean (sum in member order,
+ * times 1/compress) reads them back rounded; norm and RoPE are f32.
+ * rope_freq f32 [rope_dim/2]: the angle of RoPE pair i at position t is
+ * (float)t * rope_freq[i]. Other buffers fp32, sel int32. All calls: 0 on launch,
+ * -1 if the module is absent, a shape is unsupported or a buffer is too small.
+ * Thread-safe: yes (enter/leave the owning context). Reentrant: no. Signal-safe: no
+ * ================================================================ */
+
+/** Shape of one QSA layer (Qwen4: 4, 128, 4, 512, 64, 1e-6, 1, 16, 2, 256, -, 1/16). */
+typedef struct {
+    int idx_heads;      /* indexer query heads, <= 8 */
+    int idx_dim;        /* indexer head dim, <= 1024 */
+    int compress;       /* tokens per pooled key */
+    int budget_blocks;  /* blocks selected per query (token budget / compress) */
+    int rope_dim;       /* rotated leading dims of every head (NeoX rotate-half) */
+    float eps;          /* indexer q/k RMS norm eps */
+    int idx_f16;        /* 1: raw-key ring and pooled keys f16 (default), 0: f32 */
+    int n_head;         /* attention q heads */
+    int n_head_kv;      /* attention kv heads; n_head / n_head_kv <= 8 */
+    int head_dim;       /* multiple of 16, <= 1024 */
+    int max_seq;        /* KV cache rows per kv head */
+    float scale;        /* attention scale */
+} fc_qsa_shape;
+
+/** Every buffer of one chunk call (fc_qsa_prefill_chunk_ctx). */
+typedef struct {
+    fc_buffer *raw;       /* [npos][idx_dim] raw indexer keys (k_proj, no norm / RoPE) */
+    fc_buffer *qi;        /* [npos][idx_heads][idx_dim] raw indexer queries; prepped in place */
+    fc_buffer *tail;      /* raw-key ring, in/out */
+    fc_buffer *pool;      /* pooled keys, in/out */
+    fc_buffer *q_norm;    /* [idx_dim] indexer q_norm weight */
+    fc_buffer *k_norm;    /* [idx_dim] indexer k_norm weight */
+    fc_buffer *rope_freq; /* [rope_dim/2] RoPE frequencies */
+    fc_buffer *q;         /* [npos][n_head][head_dim] attention q (q_norm + RoPE) */
+    fc_buffer *k_cache;   /* [n_head_kv][max_seq][head_dim], this chunk's rows appended */
+    fc_buffer *v_cache;   /* same layout */
+    fc_buffer *out;       /* [npos][n_head][head_dim] attention output, before the gate */
+    fc_buffer *scores;    /* scratch [scratch_rows][ld] */
+    fc_buffer *sel;       /* scratch [scratch_rows][budget_blocks] int32 */
+    int scratch_rows;     /* query rows scored per pass */
+    int ld;               /* score row stride, >= (pos0 + npos) / compress */
+} fc_qsa_prefill_bufs;
+
+int fc_qsa_prefill_available_ctx(fc_cuda_ctx *ctx);
+
+/* Whole chunk: pool + ring update, then attention for the dense rows, then for the
+ * selecting rows in passes of scratch_rows: indexer queries, scores, top-k, attention. */
+int fc_qsa_prefill_chunk_ctx(fc_cuda_ctx *ctx, const fc_qsa_shape *s,
+                             const fc_qsa_prefill_bufs *b, int pos0, int npos);
+
+/* The steps, for callers that schedule them. Rows row0 .. row0+nrows-1 are chunk rows;
+ * scores and sel are indexed by r - row0. */
+/* Pooled keys of the blocks completing in the chunk; updates the ring. */
+int fc_qsa_pf_pool_ctx(fc_cuda_ctx *ctx, const fc_qsa_shape *s, fc_buffer *raw,
+                       fc_buffer *tail, fc_buffer *pool, fc_buffer *k_norm,
+                       fc_buffer *rope_freq, int pos0, int npos);
+/* qi[t][h] = RoPE(q_norm(qi[t][h]), pos0 + t), in place. */
+int fc_qsa_pf_qprep_ctx(fc_cuda_ctx *ctx, const fc_qsa_shape *s, fc_buffer *qi,
+                        fc_buffer *q_norm, fc_buffer *rope_freq, int pos0, int npos);
+/* scores[r][b] = sum_h relu(qi . pool[b]) / sqrt(idx_dim) for b < nb(row). */
+int fc_qsa_pf_score_ctx(fc_cuda_ctx *ctx, const fc_qsa_shape *s, fc_buffer *qi,
+                        fc_buffer *pool, fc_buffer *scores, int ld, int pos0, int row0,
+                        int nrows);
+/* sel[r] = the min(budget, nb) selected block ids, ascending. */
+int fc_qsa_pf_topk_ctx(fc_cuda_ctx *ctx, const fc_qsa_shape *s, fc_buffer *scores, int ld,
+                       fc_buffer *sel, int pos0, int row0, int nrows);
+/* Sparse causal GQA attention of the rows over their selections. sel is read only by rows
+ * with nb > budget; it may be NULL when no row of the call has that many blocks. */
+int fc_qsa_pf_attn_ctx(fc_cuda_ctx *ctx, const fc_qsa_shape *s, fc_buffer *q,
+                       fc_buffer *k_cache, fc_buffer *v_cache, fc_buffer *sel, fc_buffer *out,
+                       int pos0, int row0, int nrows);
 
 /* ================================================================
  * CUDA graph capture / replay

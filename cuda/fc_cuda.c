@@ -664,6 +664,15 @@ struct fc_cuda_ctx {
      * bytes this context has cuMemAlloc'd and not freed. Maintained at the two
      * buffer choke points; the number admission schedules against. */
     size_t     alloc_bytes;
+
+    /* Qwen4 QSA prefill (qsa_prefill.ptx) and the GDN gate choice (ssm_gated_delta.ptx). */
+    CUmodule   mod_qsa_pf;
+    CUfunction kern_qsa_pf_pool;
+    CUfunction kern_qsa_pf_qprep;
+    CUfunction kern_qsa_pf_score;
+    CUfunction kern_qsa_pf_topk;
+    CUfunction kern_qsa_pf_attn;
+    CUfunction kern_ssm_gated_norm_gate;   /* optional: silu or sigmoid gate */
 };
 
 /* Per-device allocation: tagged with its owning context so frees and
@@ -1241,6 +1250,9 @@ static void fc_ctx_load_kernels(fc_cuda_ctx *ctx)
                                ssm_names, ssm_funcs, 18) != 0)
             fprintf(stderr, "[fc_cuda] SSM gated-delta PTX load failed "
                     "(kernels unavailable)\n");
+        else if (p_cuModuleGetFunction(&ctx->kern_ssm_gated_norm_gate, ctx->mod_ssm,
+                                       "fc_ssm_gated_norm_gate") != CUDA_SUCCESS)
+            ctx->kern_ssm_gated_norm_gate = NULL;   /* older header: sigmoid gate unavailable */
     }
     {
         const char *fu_names[] = { "fc_fused_multi", "fc_attn_qknorm_rope" };
@@ -1366,6 +1378,18 @@ static void fc_ctx_load_kernels(fc_cuda_ctx *ctx)
         if (fc_load_ptx_module(FC_PTX_QSA_DECODE, &ctx->mod_qsa, qsa_names, qsa_funcs, 5) != 0)
             fprintf(stderr, "[fc_cuda] QSA decode PTX load failed (kernels unavailable)\n");
     }
+    {
+        const char *qsa_names[] = { "fc_qsa_pf_pool", "fc_qsa_pf_qprep", "fc_qsa_pf_score",
+                                    "fc_qsa_pf_topk", "fc_qsa_pf_attn" };
+        CUfunction *qsa_funcs[] = {
+            &ctx->kern_qsa_pf_pool, &ctx->kern_qsa_pf_qprep, &ctx->kern_qsa_pf_score,
+            &ctx->kern_qsa_pf_topk, &ctx->kern_qsa_pf_attn
+        };
+        if (fc_load_ptx_module(FC_PTX_QSA_PREFILL, &ctx->mod_qsa_pf,
+                               qsa_names, qsa_funcs, 5) != 0)
+            fprintf(stderr, "[fc_cuda] QSA prefill PTX load failed "
+                    "(kernels unavailable)\n");
+    }
 }
 
 /* Bring up ctx's cuBLAS handle on its stream. Non-fatal on failure. */
@@ -1485,6 +1509,7 @@ void fc_cuda_ctx_free(fc_cuda_ctx *ctx)
     if (ctx->mod_attn && p_cuModuleUnload) p_cuModuleUnload(ctx->mod_attn);
     if (ctx->mod_ple  && p_cuModuleUnload) p_cuModuleUnload(ctx->mod_ple);
     if (ctx->mod_qsa  && p_cuModuleUnload) p_cuModuleUnload(ctx->mod_qsa);
+    if (ctx->mod_qsa_pf  && p_cuModuleUnload) p_cuModuleUnload(ctx->mod_qsa_pf);
 
     if (ctx->topk_scratch && p_cuMemFree)
         p_cuMemFree(ctx->topk_scratch);
@@ -4647,6 +4672,39 @@ void fc_ssm_gated_norm_ctx(fc_cuda_ctx *ctx, fc_buffer *y, fc_buffer *weight,
         fprintf(stderr, "[fc_cuda] ssm_gated_norm launch failed: %d\n", err);
 }
 
+int fc_ssm_gated_norm_gate_ctx(fc_cuda_ctx *ctx, fc_buffer *y, fc_buffer *weight,
+                               fc_buffer *z, fc_buffer *gated, int n_v_heads,
+                               int state_size, float eps, int gate_sigmoid)
+{
+    if (!fc_cuda_ctx_available(ctx) || !ctx->kern_ssm_gated_norm_gate ||
+        !y || !weight || !z || !gated || n_v_heads <= 0 || state_size <= 0)
+        return -1;
+
+    /* Launch shape of fc_ssm_gated_norm_ctx; the tree reduction needs a power of two. */
+    int threads = 256;
+    if (state_size < threads)
+        threads = state_size;
+    if (threads & (threads - 1))
+        return -1;
+    unsigned int shared_bytes = (unsigned int)((size_t)threads * sizeof(float));
+
+    if (fc_ctx_enter(ctx) != 0)
+        return -1;
+    void *args[] = {
+        &y->dptr, &weight->dptr, &z->dptr, &gated->dptr, &state_size, &eps, &gate_sigmoid
+    };
+    CUresult err = fcw_cuLaunchKernel(ctx->kern_ssm_gated_norm_gate,
+                                      (unsigned int)n_v_heads, 1, 1,
+                                      (unsigned int)threads, 1, 1,
+                                      shared_bytes, ctx->stream, args, NULL);
+    fc_ctx_leave();
+    if (err != CUDA_SUCCESS) {
+        fprintf(stderr, "[fc_cuda] ssm_gated_norm_gate launch failed: %d\n", err);
+        return -1;
+    }
+    return 0;
+}
+
 /* --- SSM glue launchers (replace host round-trips in the qwen35moe forward) --- */
 
 void fc_sigmoid_ctx(fc_cuda_ctx *ctx, fc_buffer *x, int n)
@@ -7155,6 +7213,208 @@ void fc_ssm_gated_norm(fc_buffer *y, fc_buffer *weight, fc_buffer *z,
 {
     fc_ssm_gated_norm_ctx(_fc_default_ctx, y, weight, z, gated,
                           n_v_heads, state_size, eps);
+}
+
+/* ================================================================
+ * Qwen4 sparse attention (QSA) prefill (qsa_prefill.ptx)
+ * ================================================================ */
+
+/* Tiles of fc_qsa_pf_score / fc_qsa_pf_topk; MUST match qsa_prefill.cu. */
+#define FC_QSA_PF_SCORE_TQ      8
+#define FC_QSA_PF_SCORE_TB      32
+#define FC_QSA_PF_MAX_IDX_HEADS 8
+#define FC_QSA_PF_TOPK_THREADS  256
+
+int fc_qsa_prefill_available_ctx(fc_cuda_ctx *ctx)
+{
+    return fc_cuda_ctx_available(ctx) && ctx->kern_qsa_pf_pool && ctx->kern_qsa_pf_qprep &&
+           ctx->kern_qsa_pf_score && ctx->kern_qsa_pf_topk && ctx->kern_qsa_pf_attn;
+}
+
+/* Indexer-side shape contract shared by pool / qprep / score. */
+static int fc_qsa_pf_shape_ok(const fc_qsa_shape *s)
+{
+    return s && s->idx_dim >= 1 && s->idx_dim <= 1024 && s->compress >= 1 &&
+           s->rope_dim >= 0 && s->rope_dim % 2 == 0 && s->rope_dim <= s->idx_dim &&
+           s->idx_heads >= 1 && s->idx_heads <= FC_QSA_PF_MAX_IDX_HEADS &&
+           s->budget_blocks >= 1;
+}
+
+static int fc_qsa_pf_buf_holds(const fc_buffer *b, size_t n_elems)
+{
+    return b && b->size >= n_elems * 4u;
+}
+
+/* An indexer-cache array (ring or pooled keys) of rows x idx_dim: 2 bytes an element when
+ * idx_f16, else 4. */
+static int fc_qsa_pf_idx_holds(const fc_buffer *a, const fc_qsa_shape *s, int rows)
+{
+    return a && a->size >= (size_t)rows * s->idx_dim * (s->idx_f16 ? 2u : 4u);
+}
+
+static int fc_qsa_pf_launch(fc_cuda_ctx *ctx, CUfunction fn, const char *what,
+                            unsigned int gx, unsigned int gy, unsigned int threads,
+                            unsigned int shared_bytes, void **args)
+{
+    if (fc_ctx_enter(ctx) != 0)
+        return -1;
+    CUresult err = fcw_cuLaunchKernel(fn, gx, gy, 1, threads, 1, 1, shared_bytes, ctx->stream,
+                                      args, NULL);
+    fc_ctx_leave();
+    if (err != CUDA_SUCCESS) {
+        fprintf(stderr, "[fc_cuda] %s launch failed: %d\n", what, err);
+        return -1;
+    }
+    return 0;
+}
+
+int fc_qsa_pf_pool_ctx(fc_cuda_ctx *ctx, const fc_qsa_shape *s, fc_buffer *raw,
+                       fc_buffer *tail, fc_buffer *pool, fc_buffer *k_norm,
+                       fc_buffer *rope_freq, int pos0, int npos)
+{
+    if (!fc_qsa_prefill_available_ctx(ctx) || !fc_qsa_pf_shape_ok(s) || pos0 < 0 ||
+        npos <= 0)
+        return -1;
+    int D = s->idx_dim, C = s->compress, rope_dim = s->rope_dim, idx_f16 = s->idx_f16;
+    const int end = pos0 + npos, nblk = end / C - pos0 / C;
+    if (!fc_qsa_pf_buf_holds(raw, (size_t)npos * D) ||
+        !fc_qsa_pf_idx_holds(tail, s, C) || !fc_qsa_pf_idx_holds(pool, s, end / C) ||
+        !fc_qsa_pf_buf_holds(k_norm, (size_t)D) ||
+        !fc_qsa_pf_buf_holds(rope_freq, (size_t)rope_dim / 2))
+        return -1;
+    float eps = s->eps;
+    void *args[] = { &raw->dptr, &tail->dptr, &pool->dptr, &idx_f16, &k_norm->dptr,
+                     &rope_freq->dptr, &D, &C, &rope_dim, &eps, &pos0, &npos };
+    return fc_qsa_pf_launch(ctx, ctx->kern_qsa_pf_pool, "qsa_pf_pool",
+                            (unsigned int)(nblk > 0 ? nblk : 1), 1, (unsigned int)D,
+                            (unsigned int)((size_t)(D + 1) * sizeof(float)), args);
+}
+
+int fc_qsa_pf_qprep_ctx(fc_cuda_ctx *ctx, const fc_qsa_shape *s, fc_buffer *qi,
+                        fc_buffer *q_norm, fc_buffer *rope_freq, int pos0, int npos)
+{
+    if (!fc_qsa_prefill_available_ctx(ctx) || !fc_qsa_pf_shape_ok(s) || pos0 < 0 ||
+        npos <= 0)
+        return -1;
+    int D = s->idx_dim, rope_dim = s->rope_dim;
+    if (!fc_qsa_pf_buf_holds(qi, (size_t)npos * s->idx_heads * D) ||
+        !fc_qsa_pf_buf_holds(q_norm, (size_t)D) ||
+        !fc_qsa_pf_buf_holds(rope_freq, (size_t)rope_dim / 2))
+        return -1;
+    float eps = s->eps;
+    void *args[] = { &qi->dptr, &q_norm->dptr, &rope_freq->dptr, &D, &rope_dim, &eps, &pos0 };
+    return fc_qsa_pf_launch(ctx, ctx->kern_qsa_pf_qprep, "qsa_pf_qprep", (unsigned int)npos,
+                            (unsigned int)s->idx_heads, (unsigned int)D,
+                            (unsigned int)((size_t)(D + 1) * sizeof(float)), args);
+}
+
+int fc_qsa_pf_score_ctx(fc_cuda_ctx *ctx, const fc_qsa_shape *s, fc_buffer *qi,
+                        fc_buffer *pool, fc_buffer *scores, int ld, int pos0, int row0,
+                        int nrows)
+{
+    if (!fc_qsa_prefill_available_ctx(ctx) || !fc_qsa_pf_shape_ok(s) || pos0 < 0 ||
+        row0 < 0 || nrows <= 0)
+        return -1;
+    int H = s->idx_heads, D = s->idx_dim, C = s->compress, idx_f16 = s->idx_f16;
+    const int nb_last = (pos0 + row0 + nrows) / C;
+    const size_t shared = ((size_t)FC_QSA_PF_SCORE_TQ * H * D +
+                           (size_t)FC_QSA_PF_SCORE_TB * (D + 1)) * sizeof(float);
+    if (nb_last < 1 || ld < nb_last || shared > 48u * 1024u ||
+        !fc_qsa_pf_buf_holds(qi, (size_t)(row0 + nrows) * H * D) ||
+        !fc_qsa_pf_idx_holds(pool, s, nb_last) ||
+        !fc_qsa_pf_buf_holds(scores, (size_t)nrows * ld))
+        return -1;
+    void *args[] = { &qi->dptr, &pool->dptr, &idx_f16, &scores->dptr, &H, &D, &C, &pos0,
+                     &row0, &nrows, &ld };
+    return fc_qsa_pf_launch(ctx, ctx->kern_qsa_pf_score, "qsa_pf_score",
+                            (unsigned int)((nb_last + FC_QSA_PF_SCORE_TB - 1) /
+                                           FC_QSA_PF_SCORE_TB),
+                            (unsigned int)((nrows + FC_QSA_PF_SCORE_TQ - 1) /
+                                           FC_QSA_PF_SCORE_TQ),
+                            FC_QSA_PF_SCORE_TQ * FC_QSA_PF_SCORE_TB, (unsigned int)shared,
+                            args);
+}
+
+int fc_qsa_pf_topk_ctx(fc_cuda_ctx *ctx, const fc_qsa_shape *s, fc_buffer *scores, int ld,
+                       fc_buffer *sel, int pos0, int row0, int nrows)
+{
+    if (!fc_qsa_prefill_available_ctx(ctx) || !fc_qsa_pf_shape_ok(s) || pos0 < 0 ||
+        row0 < 0 || nrows <= 0)
+        return -1;
+    int kb = s->budget_blocks, C = s->compress;
+    if (ld < (pos0 + row0 + nrows) / C || !fc_qsa_pf_buf_holds(scores, (size_t)nrows * ld) ||
+        !fc_qsa_pf_buf_holds(sel, (size_t)nrows * kb))
+        return -1;
+    void *args[] = { &scores->dptr, &sel->dptr, &ld, &kb, &C, &pos0, &row0 };
+    return fc_qsa_pf_launch(ctx, ctx->kern_qsa_pf_topk, "qsa_pf_topk", (unsigned int)nrows, 1,
+                            FC_QSA_PF_TOPK_THREADS, 0, args);
+}
+
+int fc_qsa_pf_attn_ctx(fc_cuda_ctx *ctx, const fc_qsa_shape *s, fc_buffer *q,
+                       fc_buffer *k_cache, fc_buffer *v_cache, fc_buffer *sel, fc_buffer *out,
+                       int pos0, int row0, int nrows)
+{
+    if (!fc_qsa_prefill_available_ctx(ctx) || !s || pos0 < 0 || row0 < 0 || nrows <= 0 ||
+        s->n_head_kv <= 0 || s->compress < 1 || s->budget_blocks < 1)
+        return -1;
+    int head_dim = s->head_dim, max_seq = s->max_seq, C = s->compress, kb = s->budget_blocks;
+    int kv_groups = s->n_head / s->n_head_kv;
+    /* fc_attn_flash_prefill's contract, plus the gathered-position list. */
+    if (head_dim % FC_ATTN_DOT_LANES != 0 || head_dim > 1024 || kv_groups < 1 ||
+        kv_groups > FC_ATTN_MAX_GROUPS || kv_groups * s->n_head_kv != s->n_head ||
+        pos0 + row0 + nrows > max_seq)
+        return -1;
+    unsigned int shared = fc_attn_flash_shared_bytes(kv_groups, head_dim);
+    if (shared == 0 || shared + FC_ATTN_TILE_KEYS * sizeof(int) > 48u * 1024u)
+        return -1;
+    shared += FC_ATTN_TILE_KEYS * sizeof(int);
+    const size_t row_elems = (size_t)s->n_head * head_dim;
+    const size_t cache_elems = (size_t)s->n_head_kv * max_seq * head_dim;
+    if (!fc_qsa_pf_buf_holds(q, (size_t)(row0 + nrows) * row_elems) ||
+        !fc_qsa_pf_buf_holds(out, (size_t)(row0 + nrows) * row_elems) ||
+        !fc_qsa_pf_buf_holds(k_cache, cache_elems) || !fc_qsa_pf_buf_holds(v_cache, cache_elems))
+        return -1;
+    /* sel is read only by rows past the dense shortcut (the last row is the first to be). */
+    const int selecting = pos0 + row0 + nrows >= (kb + 1) * C;
+    if (selecting && !fc_qsa_pf_buf_holds(sel, (size_t)nrows * kb))
+        return -1;
+    CUdeviceptr sel_ptr = sel ? sel->dptr : 0;
+    float scale = s->scale;
+    void *args[] = { &q->dptr, &k_cache->dptr, &v_cache->dptr, &sel_ptr, &out->dptr,
+                     &kv_groups, &head_dim, &max_seq, &C, &kb, &pos0, &row0, &scale };
+    return fc_qsa_pf_launch(ctx, ctx->kern_qsa_pf_attn, "qsa_pf_attn", (unsigned int)nrows,
+                            (unsigned int)s->n_head_kv, (unsigned int)head_dim, shared, args);
+}
+
+int fc_qsa_prefill_chunk_ctx(fc_cuda_ctx *ctx, const fc_qsa_shape *s,
+                             const fc_qsa_prefill_bufs *b, int pos0, int npos)
+{
+    if (!s || !b || npos <= 0 || b->scratch_rows <= 0)
+        return -1;
+    if (fc_qsa_pf_pool_ctx(ctx, s, b->raw, b->tail, b->pool, b->k_norm, b->rope_freq, pos0,
+                           npos) != 0)
+        return -1;
+    /* Rows before r_sel see at most budget blocks: dense causal, no indexer scoring. */
+    long first = (long)(s->budget_blocks + 1) * s->compress - 1 - pos0;
+    const int r_sel = first < 0 ? 0 : first > npos ? npos : (int)first;
+    if (r_sel > 0 &&
+        fc_qsa_pf_attn_ctx(ctx, s, b->q, b->k_cache, b->v_cache, b->sel, b->out, pos0, 0,
+                           r_sel) != 0)
+        return -1;
+    if (r_sel == npos)
+        return 0;
+    if (fc_qsa_pf_qprep_ctx(ctx, s, b->qi, b->q_norm, b->rope_freq, pos0, npos) != 0)
+        return -1;
+    for (int row0 = r_sel; row0 < npos; row0 += b->scratch_rows) {
+        const int nrows = npos - row0 < b->scratch_rows ? npos - row0 : b->scratch_rows;
+        if (fc_qsa_pf_score_ctx(ctx, s, b->qi, b->pool, b->scores, b->ld, pos0, row0,
+                                nrows) != 0 ||
+            fc_qsa_pf_topk_ctx(ctx, s, b->scores, b->ld, b->sel, pos0, row0, nrows) != 0 ||
+            fc_qsa_pf_attn_ctx(ctx, s, b->q, b->k_cache, b->v_cache, b->sel, b->out, pos0,
+                               row0, nrows) != 0)
+            return -1;
+    }
+    return 0;
 }
 
 /* ================================================================

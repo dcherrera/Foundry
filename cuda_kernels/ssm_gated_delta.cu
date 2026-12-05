@@ -28,6 +28,7 @@
  *   fc_ssm_conv1d_silu   — causal depthwise conv1d (k=4) + SiLU, rolls conv_state
  *                          mirrors qwen35moe_conv1d_silu (ssm.c:110-135)
  *   fc_ssm_gated_norm    — gated RMSNorm: RMSNorm(y,w) * silu(z), per V-head
+ *                          (fc_ssm_gated_norm_gate: silu or sigmoid gate)
  *                          mirrors qwen35moe_gated_norm (ssm.c:206-223)
  *
  * Config (verified Nex-N2-mini): n_v_heads=32, n_k_heads=16, state_size S=128,
@@ -241,6 +242,49 @@ __global__ void fc_ssm_gated_norm(const float *y, const float *weight,
     /* Phase 2: gated[d] = RMSNorm(y)[d] * w[d] * silu(z[d]). */
     for (int d = tid; d < S; d += threads)
         gh[d] = yh[d] * inv_rms * weight[d] * fc_ssm_silu(zh[d]);
+}
+
+/*
+ * Kernel 3b: fc_ssm_gated_norm with a choice of output gate, per
+ * pn_qwen35moe_gated_norm's ssm_gate_sigmoid: 0 = silu(z) (Qwen3.5/3.6),
+ * 1 = sigmoid(z) (Qwen4, output_gate_type "sigmoid"). Same launch shape and
+ * arguments as fc_ssm_gated_norm plus the flag. fc_ssm_gated_norm itself is
+ * left as it was so the Qwen3.6 module keeps its exact PTX.
+ */
+__global__ void fc_ssm_gated_norm_gate(const float *y, const float *weight,
+                                       const float *z, float *gated,
+                                       int state_size, float eps,
+                                       int gate_sigmoid) {
+    extern __shared__ float sdata[];
+
+    const int S = state_size;
+    const int h = blockIdx.x;
+    const int tid = threadIdx.x;
+    const int threads = blockDim.x;
+
+    const float *yh = y + (size_t)h * S;
+    const float *zh = z + (size_t)h * S;
+    float *gh = gated + (size_t)h * S;
+
+    float sum_sq = 0.0f;
+    for (int d = tid; d < S; d += threads) {
+        float v = yh[d];
+        sum_sq += v * v;
+    }
+    sdata[tid] = sum_sq;
+    __syncthreads();
+    for (int stride = threads / 2; stride > 0; stride >>= 1) {
+        if (tid < stride)
+            sdata[tid] += sdata[tid + stride];
+        __syncthreads();
+    }
+
+    float inv_rms = 1.0f / sqrtf(sdata[0] / (float)S + eps);
+
+    for (int d = tid; d < S; d += threads) {
+        float g = gate_sigmoid ? 1.0f / (1.0f + expf(-zh[d])) : fc_ssm_silu(zh[d]);
+        gh[d] = yh[d] * inv_rms * weight[d] * g;
+    }
 }
 
 /* ================================================================

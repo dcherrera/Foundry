@@ -625,6 +625,15 @@ test-qsa-decode: cuda/tests/test_qsa_decode
 cuda/tests/test_qsa_decode: cuda/tests/test_qsa_decode.c cuda/tests/qsa_decode_ref.h cuda/fc_cuda.c cuda/fc_cuda.h cuda/fc_cuda_ptx.h
 	$(CC) $(CFLAGS) -fno-fast-math -ffp-contract=off -o $@ cuda/tests/test_qsa_decode.c cuda/fc_cuda.c -lm -ldl
 
+# Qwen4 QSA prefill + GDN sigmoid gate vs the fp32 CPU reference (ONE K80 die). No
+# -ffast-math / FMA contraction: the score and top-k checks are bitwise.
+test-qsa-prefill: cuda/tests/test_qsa_prefill
+	./cuda/tests/test_qsa_prefill
+
+cuda/tests/test_qsa_prefill: cuda/tests/test_qsa_prefill.c cuda/fc_cuda.c cuda/fc_cuda.h cuda/fc_cuda_ptx.h
+	$(CC) -Wall -Wextra -std=c11 -O2 -ffp-contract=off -I. $(filter -D_GNU_SOURCE,$(CFLAGS)) \
+	    -o $@ cuda/tests/test_qsa_prefill.c cuda/fc_cuda.c -lm -ldl
+
 # Rank-select MoE router bit-exact to the block router, and under a time budget (ONE K80 die).
 test-moe-router-rank: cuda/tests/test_moe_router_rank
 	./cuda/tests/test_moe_router_rank
