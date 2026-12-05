@@ -186,8 +186,7 @@ static int huf_fse_weights(const uint8_t *src, size_t len, uint8_t *w, unsigned 
     return 0;
 }
 
-/* Weights -> table: last weight implied, codes laid out by ascending weight then symbol. */
-static int huf_build(itz_huf_table *t, uint8_t *w, unsigned nw)
+int itz_huf_build(itz_huf_table *t, uint8_t *w, unsigned nw)
 {
     uint32_t sum = 0, pos = 0;
 
@@ -243,7 +242,7 @@ int itz_huf_read(itz_huf_table *t, const uint8_t *src, size_t len, int16_t *scra
         if (src[0] == 0 || used > len || huf_fse_weights(src + 1, src[0], w, &nw, scratch_norm))
             return ITS_ZSTD_EHUFFMAN;
     }
-    if (huf_build(t, w, nw))
+    if (itz_huf_build(t, w, nw))
         return ITS_ZSTD_EHUFFMAN;
     return (int)used;
 }

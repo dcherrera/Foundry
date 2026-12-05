@@ -1,0 +1,274 @@
+/* SPDX-License-Identifier: AGPL-3.0-or-later */
+/* Copyright (C) 2026 David (Corey) Herrera */
+/**
+ * @file   its_enc_internal.h
+ * @brief  IngotTS encoder internals: the parse handed to the entropy stage, the forward bit writer,
+ *         FSE and Huffman encode tables, and the entropy stage that turns one format block's parse
+ *         into an RFC 8878 block (Raw, RLE or Compressed, by exact size).
+ *
+ * @status Active
+ * @issues None
+ * @todo   None
+ */
+/*
+ * The entropy stage mirrors the decoder's state across the format blocks of one frame: repeat
+ * offsets, the previous Huffman table (Treeless literals) and the previous FSE tables (Repeat
+ * mode), all kept as the decoder's own table types (itz_entropy).  Encode tables are derived from
+ * those decode tables, so encoder and decoder can never disagree about a table.  State changes
+ * only when a block is written Compressed (Raw and RLE blocks leave the decoder's state alone).
+ *
+ * No floating point; every tie has a rule (stated where it is broken).  Nothing here allocates
+ * except itse_ctx_new.
+ */
+#ifndef FOUNDRY_INGOTTS_ENC_INTERNAL_H
+#define FOUNDRY_INGOTTS_ENC_INTERNAL_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+#include "ingot/ingotts/its_container_internal.h"
+#include "ingot/ingotts/its_zstd_internal.h"
+
+/** One sequence of a parse: lit_len literals, then match_len bytes copied from offset back. */
+typedef struct {
+    uint32_t lit_len;
+    uint32_t match_len;    /* >= 3 */
+    uint32_t offset;       /* distance back (>= 1); may reach into the dictionary content */
+} its_seq;
+
+#define ITSE_SEQ_MAX     (ITS_FORMAT_BLOCK / 3 + 1)   /* every sequence holds a match of >= 3 */
+#define ITSE_FSE_SYMBOLS 64                           /* largest FSE alphabet encoded: ML, 53 */
+#define ITSE_LIT_TYPES   4                            /* Raw, RLE, Compressed, Treeless */
+
+/* ---- forward bit writer (least significant bit first) ---- */
+
+typedef struct {
+    uint64_t acc;
+    unsigned n;            /* bits in acc */
+    uint8_t *p, *end;
+    int      overflow;     /* a write would have passed end: nothing past end was written */
+} itse_bitw;
+
+static inline void itse_bitw_init(itse_bitw *w, uint8_t *dst, size_t cap)
+{
+    w->acc = 0;
+    w->n = 0;
+    w->p = dst;
+    w->end = dst + cap;
+    w->overflow = 0;
+}
+
+/** Append the low nbits (0..32) of v. */
+static inline void itse_bitw_add(itse_bitw *w, uint32_t v, unsigned nbits)
+{
+    w->acc |= (uint64_t)(nbits ? v & (0xFFFFFFFFu >> (32 - nbits)) : 0) << w->n;
+    w->n += nbits;
+    if (w->n < 32)
+        return;
+    if (w->end - w->p < 4) {
+        w->overflow = 1;
+        w->p = w->end;
+    } else {
+        its_put32(w->p, (uint32_t)w->acc);
+        w->p += 4;
+    }
+    w->acc >>= 32;
+    w->n -= 32;
+}
+
+/** Pad the last byte with zeros and flush.  @return bytes written, or 0 on overflow */
+static inline size_t itse_bitw_finish(itse_bitw *w, uint8_t *start)
+{
+    while (w->n > 0) {
+        if (w->p == w->end) {
+            w->overflow = 1;
+            break;
+        }
+        *w->p++ = (uint8_t)w->acc;
+        w->acc >>= 8;
+        w->n = w->n > 8 ? w->n - 8 : 0;
+    }
+    return w->overflow ? 0 : (size_t)(w->p - start);
+}
+
+/** End a backward-read stream: the 1-bit end marker, then finish. */
+static inline size_t itse_bitw_close(itse_bitw *w, uint8_t *start)
+{
+    itse_bitw_add(w, 1, 1);
+    return itse_bitw_finish(w, start);
+}
+
+/* ---- FSE (its_enc_fse.c) ---- */
+
+/**
+ * Encode table derived from a decode table.  The encoder's state is the decoder's state (a cell
+ * index).  To code symbol s in front of state x: with X = x + 2^log, nb bits leave X >> nb in
+ * [count[s], 2 count[s]); the low nb bits of X are written and the new state is the cell of s
+ * whose decode rank is X >> nb (cells of s numbered from count[s] upward in table order, exactly
+ * as itz_fse_build assigns them).
+ */
+typedef struct {
+    unsigned log;
+    uint16_t cell[1u << ITZ_LL_LOG_MAX];   /* cells of each symbol, in rank order, from start[s] */
+    uint16_t start[ITSE_FSE_SYMBOLS];
+    uint16_t count[ITSE_FSE_SYMBOLS];      /* cells per symbol; 0 = cannot code it */
+    uint32_t dnb[ITSE_FSE_SYMBOLS];        /* nb = (X + dnb[s]) >> 16 (see itse_fse_enc_build) */
+} itse_fse_enc;
+
+/** Build the encode table of decode table t (valid, symbols < ITSE_FSE_SYMBOLS). */
+void itse_fse_enc_build(itse_fse_enc *e, const itz_fse_table *t);
+
+/** Bits to code s in front of state *x; *x becomes s's cell.  Writes nothing. */
+static inline unsigned itse_fse_step(const itse_fse_enc *e, uint32_t *x, unsigned s,
+                                     uint32_t *low)
+{
+    uint32_t big = *x + (1u << e->log);
+    unsigned nb = (big + e->dnb[s]) >> 16;
+
+    *low = big & ((1u << nb) - 1);
+    *x = e->cell[e->start[s] + (big >> nb) - e->count[s]];
+    return nb;
+}
+
+/** First state for a stream whose last-decoded symbol is s: its rank-count[s] cell (most bits). */
+static inline uint32_t itse_fse_first(const itse_fse_enc *e, unsigned s)
+{
+    return e->cell[e->start[s]];
+}
+
+/**
+ * Normalize counts[0..nsym) (nsym - 1 nonzero, at most 2^log nonzero) to a distribution summing
+ * to 2^log: a symbol whose share is under one cell gets -1 ("less than 1"); the rest share what is
+ * left in proportion (at least 1 each); a shortfall goes +1 by largest remainder, ties to the lower
+ * symbol; an excess comes -1 off the largest count, ties to the lower symbol.
+ */
+void itse_fse_normalize(int16_t *norm, const uint32_t *counts, unsigned nsym, unsigned log);
+
+/**
+ * Write an FSE table description (§4.1.1) of norm[0..nsym) (norm[nsym - 1] != 0).
+ * @return bytes written, or 0 when it does not fit in cap
+ */
+size_t itse_fse_write_norm(uint8_t *dst, size_t cap, const int16_t *norm, unsigned nsym,
+                           unsigned log);
+
+/** Exact bits to code syms[0..n) (n >= 1) with e, the final state included. */
+uint64_t itse_fse_cost(const itse_fse_enc *e, const uint8_t *syms, size_t n);
+
+/* ---- Huffman (its_enc_huf.c) ---- */
+
+/** Huffman encode table: code and length per byte (length 0 = no code). */
+typedef struct {
+    uint16_t code[ITZ_HUF_SYMBOLS];
+    uint8_t  bits[ITZ_HUF_SYMBOLS];
+} itse_huf_enc;
+
+/**
+ * Optimal code lengths of at most max_bits (package-merge) for count[0..256), >= 2 nonzero.
+ * Leaves sort by (count, symbol); on equal weight a leaf goes before a package.
+ */
+void itse_huf_lengths(const uint32_t *count, unsigned max_bits, uint8_t *bits);
+
+/** Encode table of a decode table (each symbol's code read off its first entry). */
+void itse_huf_enc_build(itse_huf_enc *e, const itz_huf_table *t);
+
+/* ---- entropy stage (its_enc_literals.c, its_enc_seq.c, its_enc_block.c) ---- */
+
+enum { ITSE_LL = 0, ITSE_OF = 1, ITSE_ML = 2 };   /* order of the modes byte and descriptions */
+enum { ITSE_PREDEFINED = 0, ITSE_RLE = 1, ITSE_FSE = 2, ITSE_REPEAT = 3 };
+
+#define ITSE_DESC_MAX 128     /* an FSE description of <= 53 symbols at log <= 9 is under 80 B */
+
+/** One symbol type's table choice for a block. */
+typedef struct {
+    unsigned      mode;
+    uint64_t      cost;       /* description bits + coded bits */
+    size_t        desc_len;
+    uint8_t       desc[ITSE_DESC_MAX];
+    itz_fse_table dec;        /* the table the decoder will hold */
+    itse_fse_enc  enc;
+} itse_choice;
+
+/** Entropy-stage workspace (one per encoder context). */
+typedef struct itse_ctx {
+    itz_entropy   ent;                    /* the decoder's state before the next block */
+    itz_entropy   trial;                  /* the state a Compressed block would leave */
+    itz_huf_table fresh;                  /* a new literal table, when the block makes one */
+    itz_fse_table pre[3];                 /* predefined tables (LL, OF, ML) */
+    itse_fse_enc  pre_enc[3];
+    itse_choice   choice[3], cand;
+    uint8_t       ll_small[64];           /* literal-length code of 0..63 */
+    uint8_t       ml_small[128];          /* match-length code of (match length - 3) 0..127 */
+    uint8_t       codes[3][ITSE_SEQ_MAX];
+    uint32_t      ofv[ITSE_SEQ_MAX];      /* Offset_Value per sequence */
+    uint8_t       lit[ITS_FORMAT_BLOCK];
+    uint8_t       body[ITS_FORMAT_BLOCK];
+} itse_ctx;
+
+/** New workspace (about 0.6 MiB, all allocated here).  NULL on out of memory. */
+itse_ctx *itse_ctx_new(void);
+void      itse_ctx_free(itse_ctx *c);
+
+/** Start a frame: the decoder's initial state (a formatted dictionary's, or 1, 4, 8). */
+void itse_frame_reset(itse_ctx *c, const its_zstd_dict *dict);
+
+/** Current repeat offsets (what the decoder holds before the next block). */
+const uint32_t *itse_rep(const itse_ctx *c);
+
+/**
+ * One format block of blen (1 .. 128 KiB) bytes and its parse: seq[0..nseq) cover a prefix of
+ * blk, the rest are trailing literals.  Writes the block (header included, last flag as given)
+ * as RLE if every byte is equal, Compressed if strictly smaller than Raw, else Raw.  dst needs
+ * blen + 3 bytes.
+ *
+ * @return bytes written, or ITS_EARG (the parse does not fit blk) / ITS_EDST
+ */
+int64_t itse_block(itse_ctx *c, const uint8_t *blk, size_t blen, const its_seq *seq, size_t nseq,
+                   int last, uint8_t *dst, size_t cap);
+
+/**
+ * Literals section for lit[0..n) into dst, the type chosen by exact size (ties to the lower type
+ * number: Raw 0, RLE 1, Compressed 2, Treeless 3).  prev: the Huffman table in force (may be
+ * invalid); *fresh gets the new table when the type is Compressed (its valid flag says so).
+ * @return bytes, or 0 when it does not fit in cap
+ */
+size_t itse_literals(const uint8_t *lit, size_t n, const itz_huf_table *prev, itz_huf_table *fresh,
+                     uint8_t *dst, size_t cap);
+
+/**
+ * Sequences section for seq[0..nseq) into dst: codes from the RFC tables (offsets through the
+ * repeat offsets rep, updated), per symbol type Predefined / RLE / FSE_Compressed / Repeat by
+ * exact cost (description + coded bits; ties to the lower mode), backward bitstream.  The
+ * FSE_Compressed candidate's accuracy log is the one with the smallest estimate (fixed point,
+ * description + sum count x (log - log2 norm)); only that one is costed exactly.  ent holds
+ * the tables in force and receives the tables used.
+ * @return bytes, or 0 when it does not fit in cap
+ */
+size_t itse_sequences(itse_ctx *c, const its_seq *seq, size_t nseq, itz_entropy *ent,
+                      uint8_t *dst, size_t cap);
+
+/** One format block of a whole-frame parse (itse_frame). */
+typedef struct {
+    size_t        len;        /* 1 .. 128 KiB */
+    const its_seq *seq;
+    size_t        nseq;
+} itse_parse_block;
+
+/**
+ * A frame from a whole parse: header for (len, dict), blocks[0..nblocks) in order (their lengths
+ * sum to len; nblocks 0 for an empty block), then the content checksum.
+ *
+ * @return frame bytes, or ITS_EARG / ITS_EDST
+ */
+int64_t itse_frame(itse_ctx *c, const uint8_t *src, size_t len, const its_dict *dict,
+                   const itse_parse_block *blocks, size_t nblocks, uint8_t *dst, size_t cap);
+
+/** Fill c's constant tables: small-value code lookups (from the decoder's baselines) and the
+    predefined tables with their encode tables. */
+void itse_seq_tables(itse_ctx *c);
+
+/* ---- frames (its_enc.c) ---- */
+
+/** Magic + frame header for a len-byte block (§17.7).  @return its length (<= 13) */
+size_t its_enc_frame_header(uint8_t *dst, size_t len, const its_dict *dict);
+
+#endif /* FOUNDRY_INGOTTS_ENC_INTERNAL_H */

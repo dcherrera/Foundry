@@ -13,7 +13,7 @@
  * @issues None
  * @todo   Levels 1 (fast) and 2 (high).
  */
-#include "ingot/ingotts/its_container_internal.h"
+#include "ingot/ingotts/its_enc_internal.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -49,8 +49,7 @@ size_t its_enc_bound(size_t len)
     return len + 3 * (blocks ? blocks : 1) + 18;
 }
 
-/* Magic + frame header; returns its length (at most 13 bytes). */
-static size_t frame_header(uint8_t *dst, size_t len, const its_dict *dict)
+size_t its_enc_frame_header(uint8_t *dst, size_t len, const its_dict *dict)
 {
     uint32_t id = dict && dict->kind == ITS_DICT_ZSTD ? dict->id : 0;
     unsigned did = id == 0 ? 0 : id < 256 ? 1 : id < 65536 ? 2 : 3;
@@ -107,7 +106,7 @@ int64_t its_enc_block(its_enc *e, const void *src, size_t len, const its_dict *d
         return ITS_ETOOBIG;
     if (level != ITS_LEVEL_RAW || level > e->max_level)
         return ITS_ELEVEL;   /* levels 1 and 2 are not built yet */
-    hb = frame_header(head, len, dict);
+    hb = its_enc_frame_header(head, len, dict);
     blocks = len ? (len + ITS_FORMAT_BLOCK - 1) / ITS_FORMAT_BLOCK : 1;
     need = hb + 3 * blocks + len + 4;
     if (cap < need)

@@ -34,6 +34,7 @@
 #define ITZ_LL_CODES       36
 #define ITZ_ML_CODES       53
 #define ITZ_OF_CODES       32
+#define ITZ_OF_DEFAULT_CODES 29    /* the predefined offset table covers codes 0-28 */
 #define ITZ_FSE_SYMBOLS    256     /* largest alphabet an FSE description may name */
 #define ITZ_LIT_SLACK      32
 
@@ -207,6 +208,13 @@ int itz_fse_read_norm(const uint8_t *src, size_t len, unsigned max_log, unsigned
 /** Build a decode table from a normalized distribution.  @return 0 or ITS_ZSTD_EFSE */
 int itz_fse_build(itz_fse_table *t, const int16_t *norm, unsigned nsym, unsigned log);
 
+/**
+ * Weights -> Huffman decode table (§4.2.1.3): w[0..nw) as described, the last weight implied
+ * (w needs room for nw + 1); codes laid out by ascending weight, then symbol.
+ * @return 0 or ITS_ZSTD_EHUFFMAN
+ */
+int itz_huf_build(itz_huf_table *t, uint8_t *w, unsigned nw);
+
 /** One-symbol table (RLE mode). */
 void itz_fse_build_rle(itz_fse_table *t, uint8_t symbol);
 
@@ -222,6 +230,16 @@ int itz_huf_read(itz_huf_table *t, const uint8_t *src, size_t len, int16_t *scra
  */
 int itz_seq_table_read(itz_fse_table *t, const uint8_t *src, size_t len, unsigned max_log,
                        unsigned max_symbols, int16_t *norm);
+
+/* ---- sequence code tables (its_zstd_seq.c; §3.1.1.3.2.1, §3.1.1.3.2.2) ---- */
+
+extern const int16_t  itz_ll_default[ITZ_LL_CODES];
+extern const int16_t  itz_ml_default[ITZ_ML_CODES];
+extern const int16_t  itz_of_default[ITZ_OF_DEFAULT_CODES];
+extern const uint32_t itz_ll_base[ITZ_LL_CODES];
+extern const uint8_t  itz_ll_bits[ITZ_LL_CODES];
+extern const uint32_t itz_ml_base[ITZ_ML_CODES];
+extern const uint8_t  itz_ml_bits[ITZ_ML_CODES];
 
 /* ---- block stages (its_zstd_literals.c, its_zstd_seq.c) ---- */
 
