@@ -27,6 +27,8 @@
  *   topk=    top-k kernel on the reference scores          identical sets, ties included,
  *            plus tie-heavy rows and rows of 10k / 65k blocks
  *   gdn      fc_ssm_gated_norm_gate, both gates            rel <= 1e-5
+ *   kv       f16 / Q8_0 KV caches (fc_qsa_kv_append_ctx): every cache row byte-identical to
+ *            the host's rounding / Q8_0 quantization; the reference attends over those values
  * RED arms (each must FAIL): reversed tie rule, one wrong selected block, the raw-key
  * ring dropped between chunks, a 1-ulp pooled key, the silu gate against sigmoid.
  *
@@ -133,6 +135,36 @@ static float f16_to_f32(uint16_t h) {
 
 static float f16_round(float f) { return f16_to_f32(f32_to_f16(f)); }
 
+/* One KV row of n values as the cache of kv_type stores it (bytes) and reads it back (val):
+ * f16, or Q8_0 blocks of 34 bytes (d = amax / 127 as binary16, code = roundf(x * (1 / d))). */
+static void kv_row_store(int kv_type, const float *x, int n, unsigned char *bytes, float *val) {
+    if (kv_type == FC_KV_F16) {
+        for (int e = 0; e < n; e++) {
+            const uint16_t h = f32_to_f16(x[e]);
+            bytes[2 * e] = (unsigned char)(h & 0xffu);
+            bytes[2 * e + 1] = (unsigned char)(h >> 8);
+            val[e] = f16_to_f32(h);
+        }
+        return;
+    }
+    for (int b = 0; b < n / 32; b++) {
+        const float *v = x + b * 32;
+        unsigned char *blk = bytes + b * 34;
+        float amax = 0.0f;
+        for (int j = 0; j < 32; j++)
+            amax = fmaxf(amax, fabsf(v[j]));
+        const float d = amax / 127.0f, id = d != 0.0f ? 1.0f / d : 0.0f;
+        const uint16_t dh = f32_to_f16(d);
+        blk[0] = (unsigned char)(dh & 0xffu);
+        blk[1] = (unsigned char)(dh >> 8);
+        for (int j = 0; j < 32; j++) {
+            const signed char c = (signed char)(int)roundf(v[j] * id);
+            blk[2 + j] = (unsigned char)c;
+            val[b * 32 + j] = (float)c * f16_to_f32(dh);
+        }
+    }
+}
+
 /* ---- CPU reference (qwen4exp_qsa.c, op for op, plus the indexer-cache roundings of
  * llama.cpp: with an f16 cache, raw keys before the mean and pooled keys after RoPE) ---- */
 
@@ -167,6 +199,8 @@ typedef struct {
     fc_qsa_shape s;
     int n;                       /* sequence length */
     float *raw, *qi_raw, *q, *k, *v, *qn, *kn, *freq;
+    float *kq, *vq;              /* k / v as the cache of s.kv_type reads them back */
+    unsigned char *kb, *vb;      /* k / v rows as that cache stores them [n][n_head_kv][row] */
     float *pool, *qi, *scores;   /* reference: pooled keys, prepped qi, scores [n][ld] */
     unsigned char *pool_bytes;   /* reference pooled keys as stored (f16 or f32) */
     size_t pb;                   /* bytes per pooled-key element */
@@ -269,7 +303,7 @@ static void ref_attend_row(const layer *L, int p, float *o) {
         const float *qh = L->q + ((size_t)p * s->n_head + h) * hd;
         float mx = -FLT_MAX;
         for (int j = 0; j < n_sel; j++) {
-            const float *kk = L->k + ((size_t)tok[j] * nkv + g) * hd;
+            const float *kk = L->kq + ((size_t)tok[j] * nkv + g) * hd;
             float dot = 0.0f;
             for (int i = 0; i < hd; i++)
                 dot += qh[i] * kk[i];
@@ -284,7 +318,7 @@ static void ref_attend_row(const layer *L, int p, float *o) {
         float *oh = o + (size_t)h * hd;
         memset(oh, 0, (size_t)hd * sizeof(*oh));
         for (int j = 0; j < n_sel; j++) {
-            const float *vv = L->v + ((size_t)tok[j] * nkv + g) * hd;
+            const float *vv = L->vq + ((size_t)tok[j] * nkv + g) * hd;
             for (int i = 0; i < hd; i++)
                 oh[i] += (w[j] / sum) * vv[i];
         }
@@ -355,6 +389,21 @@ static layer *layer_new(const fc_qsa_shape *s, int n) {
         L->qn[i] = 1.0f + 0.5f * frand();
         L->kn[i] = 1.0f + 0.5f * frand();
     }
+    L->kq = malloc((size_t)n * kvrow * sizeof(float));
+    L->vq = malloc((size_t)n * kvrow * sizeof(float));
+    memcpy(L->kq, L->k, (size_t)n * kvrow * sizeof(float));
+    memcpy(L->vq, L->v, (size_t)n * kvrow * sizeof(float));
+    if (s->kv_type != FC_KV_FP32) {
+        const size_t rb = fc_kv_row_bytes(s->kv_type, s->head_dim);
+        L->kb = malloc((size_t)n * s->n_head_kv * rb);
+        L->vb = malloc((size_t)n * s->n_head_kv * rb);
+        for (size_t r = 0; r < (size_t)n * s->n_head_kv; r++) {
+            kv_row_store(s->kv_type, L->k + r * s->head_dim, s->head_dim, L->kb + r * rb,
+                         L->kq + r * s->head_dim);
+            kv_row_store(s->kv_type, L->v + r * s->head_dim, s->head_dim, L->vb + r * rb,
+                         L->vq + r * s->head_dim);
+        }
+    }
     L->pool = calloc((size_t)L->ld * D, sizeof(float));
     L->pb = s->idx_f16 ? 2 : 4;
     L->pool_bytes = calloc((size_t)L->ld * D, L->pb);
@@ -373,6 +422,10 @@ static void layer_free(layer *L) {
     free(L->q);
     free(L->k);
     free(L->v);
+    free(L->kq);
+    free(L->vq);
+    free(L->kb);
+    free(L->vb);
     free(L->qn);
     free(L->kn);
     free(L->pool);
@@ -432,8 +485,35 @@ static gpu *gpu_new(fc_cuda_ctx *ctx, const layer *L, int max_chunk, int scratch
                 kc[dst] = L->k[(size_t)t * kvrow + (size_t)h * s->head_dim + e];
                 vc[dst] = L->v[(size_t)t * kvrow + (size_t)h * s->head_dim + e];
             }
-    g->kc = up(ctx, kc, cache * 4);
-    g->vc = up(ctx, vc, cache * 4);
+    if (s->kv_type == FC_KV_FP32) {
+        g->kc = up(ctx, kc, cache * 4);
+        g->vc = up(ctx, vc, cache * 4);
+    } else {   /* the append kernel writes the rows from the fp32 [n][n_head_kv][hd] inputs */
+        const size_t rb = fc_kv_row_bytes(s->kv_type, s->head_dim);
+        fc_buffer *kn = up(ctx, L->k, (size_t)L->n * kvrow * 4);
+        fc_buffer *vn = up(ctx, L->v, (size_t)L->n * kvrow * 4);
+        g->kc = up(ctx, NULL, (size_t)s->n_head_kv * s->max_seq * rb);
+        g->vc = up(ctx, NULL, (size_t)s->n_head_kv * s->max_seq * rb);
+        check(fc_qsa_kv_append_ctx(ctx, kn, vn, g->kc, g->vc, s->n_head_kv, s->head_dim,
+                                   s->max_seq, 0, L->n, s->kv_type) == 0, "kv append launch");
+        fc_sync_ctx(ctx);
+        unsigned char *got = malloc((size_t)s->n_head_kv * s->max_seq * rb);
+        int bad = 0;
+        for (int kv = 0; kv < 2; kv++) {
+            fc_buffer_to_cpu_n(kv ? g->vc : g->kc, got, (size_t)s->n_head_kv * s->max_seq * rb);
+            for (int t = 0; t < L->n; t++)
+                for (int h = 0; h < s->n_head_kv; h++)
+                    bad += memcmp(got + ((size_t)h * s->max_seq + t) * rb,
+                                  (kv ? L->vb : L->kb) + ((size_t)t * s->n_head_kv + h) * rb,
+                                  rb) != 0;
+        }
+        printf("kv type %d: %d of %d cache rows differ from the host's\n", s->kv_type, bad,
+               2 * L->n * s->n_head_kv);
+        check(bad == 0, "kv cache rows differ from the host's");
+        free(got);
+        fc_buffer_free(kn);
+        fc_buffer_free(vn);
+    }
     free(kc);
     free(vc);
     return g;
@@ -721,7 +801,7 @@ static void ref_select_sort(const float *sc, int nb, int kb, int *out) {
 }
 
 static void test_topk_rows(fc_cuda_ctx *ctx, int nb, int quantized, int literal) {
-    fc_qsa_shape s = { 4, 128, 4, 512, 64, 1e-6f, 1, 16, 2, 256, 0, 0.0625f };
+    fc_qsa_shape s = { 4, 128, 4, 512, 64, 1e-6f, 1, 16, 2, 256, 0, 0.0625f, FC_KV_FP32 };
     const int kb = s.budget_blocks, rows = 4, ld = nb;
     const int pos0 = nb * s.compress - 1;   /* row r has nb + r/compress blocks: keep r < 4 */
     float *sc = malloc((size_t)rows * ld * sizeof(*sc));
@@ -823,16 +903,29 @@ int main(void) {
         return 1;
     }
     /* tiny model shape; budget 2 blocks so selection starts at p = 11 */
-    const fc_qsa_shape tiny = { 2, 32, 4, 2, 8, 1e-6f, 1, 4, 2, 32, 80, 0.17677669f };
+    const fc_qsa_shape tiny = { 2, 32, 4, 2, 8, 1e-6f, 1, 4, 2, 32, 80, 0.17677669f, FC_KV_FP32 };
     fc_qsa_shape tiny32 = tiny;
     tiny32.idx_f16 = 0;
     const int tiny_chunks[] = { 1, 3, 7, 64 };
     test_layer(ctx, "tiny", &tiny, 66, tiny_chunks, 4, 16);
     test_layer(ctx, "tiny-f32idx", &tiny32, 66, tiny_chunks, 4, 16);
     /* Qwen4 shape; selection from p = 2051 */
-    const fc_qsa_shape real = { 4, 128, 4, 512, 64, 1e-6f, 1, 16, 2, 256, 4608, 0.0625f };
+    const fc_qsa_shape real = { 4, 128, 4, 512, 64, 1e-6f, 1, 16, 2, 256, 4608, 0.0625f, FC_KV_FP32 };
     const int real_chunks[] = { 512, 64, 7, 1 };
     test_layer(ctx, "qwen4", &real, 4502, real_chunks, 4, 256);
+    /* f16 / Q8_0 KV caches (tiny: every row checked; Qwen4 shape: past the shortcut) */
+    const int kv_chunks[] = { 512, 7 };
+    fc_qsa_shape tiny8 = tiny, real16 = real, real8 = real;
+    tiny8.kv_type = FC_KV_Q8;
+    real16.kv_type = FC_KV_F16;
+    real8.kv_type = FC_KV_Q8;
+    if (!fc_qsa_kv_available_ctx(ctx, FC_KV_F16) || !fc_qsa_kv_available_ctx(ctx, FC_KV_Q8))
+        check(0, "f16 / Q8_0 KV kernels missing from the PTX");
+    else {
+        test_layer(ctx, "tiny-kv8", &tiny8, 66, tiny_chunks, 4, 16);
+        test_layer(ctx, "qwen4-kv16", &real16, 4502, kv_chunks, 2, 256);
+        test_layer(ctx, "qwen4-kv8", &real8, 4502, kv_chunks, 2, 256);
+    }
     test_topk_rows(ctx, 3000, 1, 1);
     test_topk_rows(ctx, 3000, 0, 1);
     test_topk_rows(ctx, 10000, 0, 0);

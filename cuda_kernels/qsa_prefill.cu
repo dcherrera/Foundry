@@ -34,13 +34,15 @@
  * online-softmax tile order of fc_attn_flash_prefill (attention.cu): ~1e-6 relative drift.
  *
  * PTX symbols (FC_PTX_QSA_PREFILL): fc_qsa_pf_pool, fc_qsa_pf_qprep, fc_qsa_pf_score,
- * fc_qsa_pf_topk, fc_qsa_pf_attn. Host drivers: fc_qsa_pf_*_ctx in cuda/fc_cuda.c.
+ * fc_qsa_pf_topk, fc_qsa_pf_attn (+ _f16 / _q8 over those KV formats, kv_format.cuh). Host drivers: fc_qsa_pf_*_ctx in cuda/fc_cuda.c.
  *
  * @status None
  * @issues None
  * @todo   Q4_0 KV-cache variant of fc_qsa_pf_attn (kvq4_format.cuh).
  */
 #include <cuda_fp16.h>
+
+#include "kv_format.cuh"
 
 /* Score tile: TQ query rows x TB blocks per CTA, one (row, block) per thread. */
 #define FC_QSA_SCORE_TQ      8
@@ -347,7 +349,8 @@ __device__ __forceinline__ int fc_qsa_pf_key_pos(const int *sr, int j, int nb, i
  * 0..p while nb <= kb. Keys are visited in ascending position order.
  *
  * q:       [*][n_head][hd] (post q_norm + RoPE), chunk-row indexed
- * k_cache: [n_head_kv][max_seq][hd] fp32; v_cache the same; every position <= p live
+ * k_cache: [n_head_kv][max_seq][row] fp32, or f16 / Q8_0 rows (kv_format.cuh) in the _f16 /
+ *          _q8 kernels; v_cache the same; every position <= p live
  * sel:     [nrows][kb] ascending block ids (fc_qsa_pf_topk)
  * out:     [*][n_head][hd] pre-gate attention output, chunk-row indexed
  *
@@ -357,9 +360,13 @@ __device__ __forceinline__ int fc_qsa_pf_key_pos(const int *sr, int j, int nb, i
  * scores the 16 keys of a tile in hd/16-key passes, so it is exact for any hd (that kernel
  * scores hd/16 keys a tile and so needs hd >= 256).
  */
-__global__ void fc_qsa_pf_attn(const float *q, const float *k_cache, const float *v_cache,
-                               const int *sel, float *out, int kv_groups, int head_dim,
-                               int max_seq, int C, int kb, int pos0, int row0, float scale) {
+} /* extern "C" */
+
+template <int KT>
+__device__ void fc_qsa_pf_attn_body(const float *q, const void *k_cache, const void *v_cache,
+                                    const int *sel, float *out, int kv_groups, int head_dim,
+                                    int max_seq, int C, int kb, int pos0, int row0,
+                                    float scale) {
     const int t = row0 + blockIdx.x, kvh = blockIdx.y, tid = threadIdx.x;
     const int G = kv_groups;
     const int p = pos0 + t, nb = (p + 1) / C;
@@ -393,8 +400,9 @@ __global__ void fc_qsa_pf_attn(const float *q, const float *k_cache, const float
     for (int g = 0; g < FC_QSA_MAX_GROUPS; g++)
         acc[g] = 0.0f;
 
-    const float *k_head = k_cache + (size_t)kvh * max_seq * head_dim;
-    const float *v_head = v_cache + (size_t)kvh * max_seq * head_dim;
+    const size_t head_bytes = (size_t)kvh * max_seq * (size_t)fc_kv_row_bytes(KT, head_dim);
+    const void *k_head = (const char *)k_cache + head_bytes;
+    const void *v_head = (const char *)v_cache + head_bytes;
     const int ky = tid / FC_QSA_DOT_LANES, lane = tid % FC_QSA_DOT_LANES;
     const int chunk = head_dim / FC_QSA_DOT_LANES;
     /* Keys scored per pass: a tile takes one pass at head_dim 256, more when hd < 256. */
@@ -407,7 +415,8 @@ __global__ void fc_qsa_pf_attn(const float *q, const float *k_cache, const float
         __syncthreads();
         for (int key = 0; key < tk; key++)
             for (int e = tid; e < head_dim; e += blockDim.x)
-                k_s[(size_t)key * kstride + e] = k_head[(size_t)pos_s[key] * head_dim + e];
+                k_s[(size_t)key * kstride + e] = fc_kv_elem<KT>(k_head, (size_t)pos_s[key], e,
+                                                                head_dim);
         __syncthreads();
 
         for (int k0 = 0; k0 < FC_QSA_TILE_KEYS; k0 += keys_per_pass) {
@@ -460,7 +469,7 @@ __global__ void fc_qsa_pf_attn(const float *q, const float *k_cache, const float
         __syncthreads();
 
         for (int j = 0; j < tk; j++) {
-            const float vv = __ldg(&v_head[(size_t)pos_s[j] * head_dim + tid]);
+            const float vv = fc_kv_elem<KT>(v_head, (size_t)pos_s[j], tid, head_dim);
             const float *pj_s = p_s + (size_t)j * G;
 #pragma unroll
             for (int g = 0; g < FC_QSA_MAX_GROUPS; g++) {
@@ -479,6 +488,31 @@ __global__ void fc_qsa_pf_attn(const float *q, const float *k_cache, const float
     for (int g = 0; g < FC_QSA_MAX_GROUPS; g++)
         if (g < G)
             out_base[(size_t)g * head_dim + tid] = acc[g] / l_s[g];
+}
+
+extern "C" {
+
+__global__ void fc_qsa_pf_attn(const float *q, const float *k_cache, const float *v_cache,
+                               const int *sel, float *out, int kv_groups, int head_dim,
+                               int max_seq, int C, int kb, int pos0, int row0, float scale) {
+    fc_qsa_pf_attn_body<FC_KV_FP32>(q, k_cache, v_cache, sel, out, kv_groups, head_dim, max_seq,
+                                    C, kb, pos0, row0, scale);
+}
+
+/* fc_qsa_pf_attn over f16 caches (FC_KV_F16). */
+__global__ void fc_qsa_pf_attn_f16(const float *q, const void *k_cache, const void *v_cache,
+                                   const int *sel, float *out, int kv_groups, int head_dim,
+                                   int max_seq, int C, int kb, int pos0, int row0, float scale) {
+    fc_qsa_pf_attn_body<FC_KV_F16>(q, k_cache, v_cache, sel, out, kv_groups, head_dim, max_seq,
+                                   C, kb, pos0, row0, scale);
+}
+
+/* fc_qsa_pf_attn over Q8_0 caches (FC_KV_Q8). */
+__global__ void fc_qsa_pf_attn_q8(const float *q, const void *k_cache, const void *v_cache,
+                                  const int *sel, float *out, int kv_groups, int head_dim,
+                                  int max_seq, int C, int kb, int pos0, int row0, float scale) {
+    fc_qsa_pf_attn_body<FC_KV_Q8>(q, k_cache, v_cache, sel, out, kv_groups, head_dim, max_seq,
+                                  C, kb, pos0, row0, scale);
 }
 
 } /* extern "C" */

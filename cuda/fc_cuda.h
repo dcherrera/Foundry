@@ -1616,6 +1616,9 @@ typedef struct {
     int head_dim;       /* multiple of 16, <= 1024 */
     int max_seq;        /* KV cache rows per kv head */
     float scale;        /* attention scale */
+    int kv_type;        /* FC_KV_FP32 (0, the default) / FC_KV_F16 / FC_KV_Q8: k_cache and
+                           v_cache rows (kv_format.cuh); the f16 / Q8_0 caches are written by
+                           fc_qsa_kv_append_ctx */
 } fc_qsa_shape;
 
 /** Every buffer of one chunk call (fc_qsa_prefill_chunk_ctx). */
@@ -1628,7 +1631,7 @@ typedef struct {
     fc_buffer *k_norm;    /* [idx_dim] indexer k_norm weight */
     fc_buffer *rope_freq; /* [rope_dim/2] RoPE frequencies */
     fc_buffer *q;         /* [npos][n_head][head_dim] attention q (q_norm + RoPE) */
-    fc_buffer *k_cache;   /* [n_head_kv][max_seq][head_dim], this chunk's rows appended */
+    fc_buffer *k_cache;   /* [n_head_kv][max_seq][row] (kv_type), this chunk's rows appended */
     fc_buffer *v_cache;   /* same layout */
     fc_buffer *out;       /* [npos][n_head][head_dim] attention output, before the gate */
     fc_buffer *scores;    /* scratch [scratch_rows][ld] */
@@ -2027,6 +2030,42 @@ int fc_qsa_attn_decode_ctx(fc_cuda_ctx *ctx, fc_buffer *q, fc_buffer *z, fc_buff
                            fc_buffer *out, int n_head, int n_head_kv, int head_dim,
                            int max_seq, int cr, int budget_blocks, int split_len,
                            float scale);
+
+/* ----------------------------------------------------------------
+ * QSA KV caches in fp32, f16 or Q8_0 (cuda_kernels/kv_format.cuh). A row of head_dim values:
+ *   FC_KV_FP32  head_dim floats
+ *   FC_KV_F16   head_dim binary16 (round to nearest even)
+ *   FC_KV_Q8    head_dim/32 blocks of 34 bytes: binary16 scale d, 32 int8 codes, value =
+ *               code * d; quantized as Q8_0 (d = amax / 127, code = roundf(x / d) via the
+ *               reciprocal, d stored as binary16), so the dequantized values are exact fp32
+ * Caches [n_head_kv][max_seq][row]; the prefill attention takes the type from
+ * fc_qsa_shape.kv_type.
+ * ---------------------------------------------------------------- */
+#define FC_KV_FP32 0
+#define FC_KV_F16  1
+#define FC_KV_Q8   2
+
+/* Bytes of one row of head_dim values; 0 for a bad type or shape. */
+size_t fc_kv_row_bytes(int kv_type, int head_dim);
+
+/* 1 if the append and decode attention kernels of kv_type are loaded, and for f16 / Q8_0 the
+ * prefill attention too (they need a PTX that has them). */
+int fc_qsa_kv_available_ctx(fc_cuda_ctx *ctx, int kv_type);
+
+/* Append npos K/V rows (fp32 [npos][n_head_kv][head_dim], post norm + RoPE) at positions
+ * pos0 .. pos0 + npos - 1 (no ring: pos0 + npos <= max_seq). FC_KV_FP32 is
+ * fc_attn_kv_append_ctx. head_dim % 32 == 0, <= 1024. */
+int fc_qsa_kv_append_ctx(fc_cuda_ctx *ctx, fc_buffer *k_new, fc_buffer *v_new,
+                         fc_buffer *k_cache, fc_buffer *v_cache, int n_head_kv, int head_dim,
+                         int max_seq, int pos0, int npos, int kv_type);
+
+/* fc_qsa_attn_decode_ctx over caches of kv_type. */
+int fc_qsa_attn_decode_kvt_ctx(fc_cuda_ctx *ctx, fc_buffer *q, fc_buffer *z,
+                               fc_buffer *k_cache, fc_buffer *v_cache, fc_buffer *sel,
+                               fc_buffer *pos, fc_buffer *m_scr, fc_buffer *l_scr,
+                               fc_buffer *acc_scr, fc_buffer *out, int n_head, int n_head_kv,
+                               int head_dim, int max_seq, int cr, int budget_blocks,
+                               int split_len, float scale, int kv_type);
 
 #ifdef __cplusplus
 }
