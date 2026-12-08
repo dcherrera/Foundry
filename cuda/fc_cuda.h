@@ -686,6 +686,17 @@ size_t fc_moe_repack_row_bytes(int gguf_quant, int cols);
 int fc_moe_repack_weight(int gguf_quant, const void *src, void *dst,
                          long rows, int cols);
 
+/* Q8_0 experts in the half-scale layout: 272-B super-blocks [8 x f16 d][256 x s8]
+ * (the file's 8 x 34 bytes regrouped; 5.6% smaller than 288-B on the die). Upload with
+ * these and pass gguf type 8 with this row stride to the same fc_moe_* calls: a launch
+ * whose row stride is fc_moe_repack_q80h_row_bytes(cols) runs the moe_q80h module's
+ * kernels, which give the 288-B layout's bits. fc_moe_q80h_available_ctx loads that
+ * module into ctx on its first call (1 when its kernels are there; the dedup kernel is
+ * optional, as for 288-B). cols % 256 == 0 (else 0 / -1). */
+size_t fc_moe_repack_q80h_row_bytes(int cols);
+int fc_moe_repack_q80h_weight(const void *src, void *dst, long rows, int cols);
+int fc_moe_q80h_available_ctx(fc_cuda_ctx *ctx);
+
 /* Partial NEOX rotary position embedding, in place.
  * data: [n_heads * head_dim] float32. Only the first rope_dim dims of
  * each head are rotated (NEOX pairing j vs j+rope_dim/2); dims

@@ -423,6 +423,8 @@ struct fc_cuda_ctx {
     CUmodule   mod_rope;    /* rope.ptx */
     CUmodule   mod_moe;     /* moe_routing.ptx */
     CUmodule   mod_moegrp;  /* moe_expert_group.ptx */
+    CUmodule   mod_moe_q80h;   /* moe_q80h.ptx, loaded on first fc_moe_q80h_available_ctx */
+    int        moe_q80h_tried;
     CUmodule   mod_ssm;     /* ssm_gated_delta.ptx */
     CUmodule   mod_fused;   /* fused_layer.ptx */
     CUmodule   mod_topk;    /* topk_logits.ptx */
@@ -584,6 +586,9 @@ struct fc_cuda_ctx {
     /* Q8_0 expert-grouped gate+up (prefill). OPTIONAL: a header predating it
      * leaves it NULL and callers keep fc_moe_gateup_nx_ctx. */
     CUfunction kern_moe_gateup_q80_dedup;
+    /* the Q8_0 expert kernels over the 272-B half-scale super-block (mod_moe_q80h), by
+     * FC_Q80H_*; a launch with that layout's row stride picks them */
+    CUfunction kern_moe_q80h[7];
     CUfunction kern_ssm_conv1d_silu_seq;/* ssm_gated_delta.ptx */
     CUfunction kern_ssm_recurrence_seq;
     CUfunction kern_ssm_recurrence_seq_warp; /* warp-shuffle variant (bit-exact) */
@@ -1566,6 +1571,7 @@ void fc_cuda_ctx_free(fc_cuda_ctx *ctx)
     if (ctx->mod_rope && p_cuModuleUnload) p_cuModuleUnload(ctx->mod_rope);
     if (ctx->mod_moe  && p_cuModuleUnload) p_cuModuleUnload(ctx->mod_moe);
     if (ctx->mod_moegrp && p_cuModuleUnload) p_cuModuleUnload(ctx->mod_moegrp);
+    if (ctx->mod_moe_q80h && p_cuModuleUnload) p_cuModuleUnload(ctx->mod_moe_q80h);
     if (ctx->mod_ssm  && p_cuModuleUnload) p_cuModuleUnload(ctx->mod_ssm);
     if (ctx->mod_fused && p_cuModuleUnload) p_cuModuleUnload(ctx->mod_fused);
     if (ctx->mod_topk && p_cuModuleUnload) p_cuModuleUnload(ctx->mod_topk);
@@ -2753,6 +2759,78 @@ static void fc_moe_repack_sb_q80(const unsigned char *s, unsigned char *d)
             (unsigned short)(sb[0] | (sb[1] << 8))));
         memcpy(d + 32 + 32 * b, sb + 2, 32);
     }
+}
+
+/* The 272-B half-scale super-block (moe_q80h.cu): the file's 8 Q8_0 blocks with the 8
+ * fp16 scales first, then the 256 quants. */
+static void fc_moe_repack_sb_q80h(const unsigned char *s, unsigned char *d)
+{
+    int b;
+    for (b = 0; b < 8; b++) {
+        memcpy(d + 2 * b, s + 34 * b, 2);
+        memcpy(d + 16 + 32 * b, s + 34 * b + 2, 32);
+    }
+}
+
+size_t fc_moe_repack_q80h_row_bytes(int cols)
+{
+    return (cols % 256) ? 0 : (size_t)(cols / 256) * 272;
+}
+
+int fc_moe_repack_q80h_weight(const void *src, void *dst, long rows, int cols)
+{
+    const unsigned char *sp = src;
+    unsigned char *dp = dst;
+    const size_t rb = fc_moe_repack_q80h_row_bytes(cols);
+    if (!src || !dst || rows <= 0 || rb == 0)
+        return -1;
+    for (long r = 0; r < rows; r++)
+        for (int b = 0; b < cols / 256; b++)
+            fc_moe_repack_sb_q80h(sp + (size_t)r * rb + (size_t)b * 272,
+                                  dp + (size_t)r * rb + (size_t)b * 272);
+    return 0;
+}
+
+enum { FC_Q80H_GATEUP, FC_Q80H_GATEUP_NX, FC_Q80H_GATEUP_NXP, FC_Q80H_DOWN, FC_Q80H_DOWN_NX,
+       FC_Q80H_DOWN_NXP, FC_Q80H_GATEUP_DEDUP };
+
+int fc_moe_q80h_available_ctx(fc_cuda_ctx *ctx)
+{
+    static const char *names[7] = { "fc_moe_gateup_q80", "fc_moe_gateup_q80_nx",
+                                    "fc_moe_gateup_q80_nxp", "fc_moe_down_q80",
+                                    "fc_moe_down_q80_nx", "fc_moe_down_q80_nxp",
+                                    "fc_moe_gateup_q80_dedup" };
+    if (!fc_cuda_ctx_available(ctx))
+        return 0;
+    if (!ctx->moe_q80h_tried) {
+        ctx->moe_q80h_tried = 1;
+        if (fc_ctx_enter(ctx) != 0)
+            return 0;
+#ifdef FC_PTX_HAVE_MOE_Q80H   /* a header generated before the module has no moe_q80h */
+        const char *ptx = FC_PTX_MOE_Q80H;
+#else
+        const char *ptx = "";
+#endif
+        if (ptx[0] && p_cuModuleLoadData(&ctx->mod_moe_q80h, ptx) == CUDA_SUCCESS)
+            for (int i = 0; i < 7; i++)
+                if (p_cuModuleGetFunction(&ctx->kern_moe_q80h[i], ctx->mod_moe_q80h, names[i]) != CUDA_SUCCESS)
+                    ctx->kern_moe_q80h[i] = NULL;
+        fc_ctx_leave();
+    }
+    for (int i = 0; i < FC_Q80H_GATEUP_DEDUP; i++)   /* dedup is optional, as for 288-B */
+        if (!ctx->kern_moe_q80h[i])
+            return 0;
+    return 1;
+}
+
+/* Q8_0 expert kernel `which` for a launch with this row stride: the half-scale module's
+ * when the stride is that layout's (fc_moe_repack_q80h_row_bytes), else `dflt`. */
+static CUfunction fc_moe_q80_kern(fc_cuda_ctx *ctx, int which, int cols, int row_stride,
+                                  CUfunction dflt)
+{
+    if (cols % 256 == 0 && (size_t)row_stride == fc_moe_repack_q80h_row_bytes(cols))
+        return ctx->kern_moe_q80h[which];
+    return dflt;
 }
 
 size_t fc_moe_repack_row_bytes(int gguf_quant, int cols)
@@ -4413,7 +4491,8 @@ int fc_moe_gateup_ctx(fc_cuda_ctx *ctx, int gguf_quant, fc_buffer *gate_all,
     else if (gguf_quant == 30)  /* GGUF_QUANT_BF16 */
         kern = vec ? ctx->kern_moe_gateup_bf16_vec : ctx->kern_moe_gateup_bf16;
     else if (gguf_quant == 8)   /* GGUF_QUANT_Q8_0 (expert layout) */
-        kern = ctx->kern_moe_gateup_q80;
+        kern = fc_moe_q80_kern(ctx, FC_Q80H_GATEUP, cols, row_stride,
+                               ctx->kern_moe_gateup_q80);
     if (!kern) {
         fprintf(stderr, "[fc_cuda] moe_gateup: unsupported quant %d\n",
                 gguf_quant);
@@ -4485,7 +4564,7 @@ void fc_moe_down_accum_ctx(fc_cuda_ctx *ctx, int gguf_quant, fc_buffer *down_all
     else if (gguf_quant == 30)  /* GGUF_QUANT_BF16 */
         kern = vec ? ctx->kern_moe_down_bf16_vec : ctx->kern_moe_down_bf16;
     else if (gguf_quant == 8)   /* GGUF_QUANT_Q8_0 (expert layout) */
-        kern = ctx->kern_moe_down_q80;
+        kern = fc_moe_q80_kern(ctx, FC_Q80H_DOWN, ff, row_stride, ctx->kern_moe_down_q80);
     if (!kern) {
         fprintf(stderr, "[fc_cuda] moe_down_accum: unsupported quant %d\n",
                 gguf_quant);
@@ -5092,7 +5171,10 @@ int fc_moe_gateup_nx_ctx(fc_cuda_ctx *ctx, int gguf_quant, fc_buffer *gate_all,
                    : ctx->kern_moe_gateup_bf16_nx;
     else if (gguf_quant == 8)   /* GGUF_QUANT_Q8_0 (expert layout) */
         kern = (ntok > fc_moe_q80_ldg_max_tok() && ctx->kern_moe_gateup_q80_nxp)
-             ? ctx->kern_moe_gateup_q80_nxp : ctx->kern_moe_gateup_q80_nx;
+             ? fc_moe_q80_kern(ctx, FC_Q80H_GATEUP_NXP, cols, row_stride,
+                               ctx->kern_moe_gateup_q80_nxp)
+             : fc_moe_q80_kern(ctx, FC_Q80H_GATEUP_NX, cols, row_stride,
+                               ctx->kern_moe_gateup_q80_nx);
     if (!kern) {
         fprintf(stderr, "[fc_cuda] moe_gateup_nx: unsupported quant %d\n",
                 gguf_quant);
@@ -5197,6 +5279,10 @@ int fc_moe_gateup_q80_dedup_ctx(fc_cuda_ctx *ctx, fc_buffer *gate_all,
     if (!fc_moe_dedup_q80_available_ctx(ctx) || !gate_all || !up_all || !x ||
         !ereq || !wlist || !hid || wmax <= 0 || maxr <= 0 || cols % 256 != 0)
         return -1;
+    CUfunction kern = fc_moe_q80_kern(ctx, FC_Q80H_GATEUP_DEDUP, cols, row_stride,
+                                      ctx->kern_moe_gateup_q80_dedup);
+    if (!kern)
+        return -1;
     if (fc_ctx_enter(ctx) != 0)
         return -1;
     void *args[] = {
@@ -5204,7 +5290,7 @@ int fc_moe_gateup_q80_dedup_ctx(fc_cuda_ctx *ctx, fc_buffer *gate_all,
         &hid->dptr, &k, &ff, &cols, &row_stride, &maxr
     };
     CUresult err = fcw_cuLaunchKernel(
-        ctx->kern_moe_gateup_q80_dedup,
+        kern,
         (unsigned int)((ff + 7) / 8), (unsigned int)wmax, 1,
         256, 1, 1, 0, ctx->stream, args, NULL);
     fc_ctx_leave();
@@ -5391,7 +5477,10 @@ void fc_moe_down_accum_nx_ctx(fc_cuda_ctx *ctx, int gguf_quant,
                    : ctx->kern_moe_down_bf16_nx;
     else if (gguf_quant == 8)   /* GGUF_QUANT_Q8_0 (expert layout) */
         kern = (ntok > fc_moe_q80_ldg_max_tok() && ctx->kern_moe_down_q80_nxp)
-             ? ctx->kern_moe_down_q80_nxp : ctx->kern_moe_down_q80_nx;
+             ? fc_moe_q80_kern(ctx, FC_Q80H_DOWN_NXP, ff, row_stride,
+                               ctx->kern_moe_down_q80_nxp)
+             : fc_moe_q80_kern(ctx, FC_Q80H_DOWN_NX, ff, row_stride,
+                               ctx->kern_moe_down_q80_nx);
     if (!kern) {
         fprintf(stderr, "[fc_cuda] moe_down_accum_nx: unsupported quant %d\n",
                 gguf_quant);

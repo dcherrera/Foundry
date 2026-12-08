@@ -84,6 +84,15 @@
  * Kepler notes: pure fp32; __shfl_down is the non-_sync Kepler variant.
  */
 
+/* The moe_q80h module (moe_q80h.cu) compiles this file with FC_MOE_Q80_ONLY: the
+ * other kernels become unused static device functions, so only the Q8_0 ones
+ * are emitted. */
+#ifdef FC_MOE_Q80_ONLY
+#define FC_MOE_OTHER static __device__ __forceinline__
+#else
+#define FC_MOE_OTHER __global__
+#endif
+
 extern "C" {
 
 /* Repacked block sizes (bytes) — must match fc_repack_weight. */
@@ -561,6 +570,12 @@ FC_DEF_VEC16_GRP2(fc_bf16_sb_lane_grp2vs, FC_BF16_LO, FC_BF16_HI,
  * which lets a warp read the 256 quants as two fully-used 128-B transactions
  * and the 8 scales as one 32-B sector. Same size as the dense repack.
  *
+ * HALF-SCALE LAYOUT (FC_Q80_SB_HALF, the moe_q80h module): the scales stay the
+ * file's fp16, [8 x f16 d][256 x s8 q] = 272 B = the file's 8 x 34 bytes, so
+ * the experts cost no more on the die than in the file (288 is +5.9%). A scale
+ * is converted to f32 at load (exact), so the dots are the same bits. The quants
+ * start at byte 16, still 16-B aligned (272 = 17 x 16).
+ *
  * LANE MAP: the uint2-kernel map of FC_DEF_VEC16_GRP2 — lane l owns the runs
  * {4l..4l+3} (block l>>3) and {128+4l..128+4l+3} (block 4+(l>>3)), so each
  * half is one u32 load per lane and one conflict-free float4 x load.
@@ -573,7 +588,41 @@ FC_DEF_VEC16_GRP2(fc_bf16_sb_lane_grp2vs, FC_BF16_LO, FC_BF16_HI,
  * this order, so the dots are bit-exact. q is an exact small integer in fp32
  * and the s8 -> f32 conversion is one I2F with a byte selector.
  */
+#ifdef FC_Q80_SB_HALF
+#define FC_Q80_SB_BYTES 272
+#define FC_Q80_SB_QOFF 16   /* quants after 8 fp16 scales */
+#else
 #define FC_Q80_SB_BYTES 288
+#define FC_Q80_SB_QOFF 32   /* quants after 8 f32 scales */
+#endif
+
+/* Scale i of a super-block as f32: an f32 load, or (half layout) an fp16 load
+ * and an exact cvt. _ldg reads through the read-only cache, _plain does not. */
+__device__ __forceinline__ float fc_q80_sb_scale_ldg(const unsigned char *blk, int i) {
+#ifdef FC_Q80_SB_HALF
+    float f;
+#ifdef FC_Q80H_RED   /* red build (test_moe_q80h): the scale one slot off */
+    i ^= 1;
+#endif
+    asm("cvt.f32.f16 %0, %1;" : "=f"(f) : "h"(__ldg((const unsigned short *)blk + i)));
+    return f;
+#else
+    return __ldg((const float *)blk + i);
+#endif
+}
+
+__device__ __forceinline__ float fc_q80_sb_scale_plain(const unsigned char *blk, int i) {
+#ifdef FC_Q80_SB_HALF
+    float f;
+#ifdef FC_Q80H_RED
+    i ^= 1;
+#endif
+    asm("cvt.f32.f16 %0, %1;" : "=f"(f) : "h"(((const unsigned short *)blk)[i]));
+    return f;
+#else
+    return ((const float *)blk)[i];
+#endif
+}
 
 /* One lane's share of one 288-B super-block: its two quant words (runs
  * {4l..4l+3} and {128+4l..128+4l+3}) and their two scales. Weights load via
@@ -588,13 +637,12 @@ struct fc_q80_sbl {
 
 __device__ __forceinline__ fc_q80_sbl fc_q80_sb_load(const unsigned char *blk,
                                                      int lane) {
-    const unsigned int *q = (const unsigned int *)(blk + 32);
-    const float *d = (const float *)blk;
+    const unsigned int *q = (const unsigned int *)(blk + FC_Q80_SB_QOFF);
     fc_q80_sbl r;
     r.w[0] = __ldg(q + lane);
     r.w[1] = __ldg(q + 32 + lane);
-    r.s[0] = __ldg(d + (lane >> 3));
-    r.s[1] = __ldg(d + 4 + (lane >> 3));
+    r.s[0] = fc_q80_sb_scale_ldg(blk, lane >> 3);
+    r.s[1] = fc_q80_sb_scale_ldg(blk, 4 + (lane >> 3));
     return r;
 }
 
@@ -678,19 +726,17 @@ __device__ __forceinline__ void NAME(const unsigned char *blk0,               \
                                      const unsigned char *blk1,               \
                                      const float *xb, int lane,               \
                                      float *p0, float *p1) {                  \
-    const unsigned int *q0 = (const unsigned int *)(blk0 + 32);               \
-    const unsigned int *q1 = (const unsigned int *)(blk1 + 32);               \
-    const float *d0 = (const float *)blk0;                                    \
-    const float *d1 = (const float *)blk1;                                    \
+    const unsigned int *q0 = (const unsigned int *)(blk0 + FC_Q80_SB_QOFF);   \
+    const unsigned int *q1 = (const unsigned int *)(blk1 + FC_Q80_SB_QOFF);   \
     fc_q80_sbl b0, b1;                                                        \
     b0.w[0] = q0[lane];                                                       \
     b0.w[1] = q0[32 + lane];                                                  \
     b1.w[0] = q1[lane];                                                       \
     b1.w[1] = q1[32 + lane];                                                  \
-    b0.s[0] = d0[lane >> 3];                                                  \
-    b0.s[1] = d0[4 + (lane >> 3)];                                            \
-    b1.s[0] = d1[lane >> 3];                                                  \
-    b1.s[1] = d1[4 + (lane >> 3)];                                            \
+    b0.s[0] = fc_q80_sb_scale_plain(blk0, lane >> 3);                         \
+    b0.s[1] = fc_q80_sb_scale_plain(blk0, 4 + (lane >> 3));                   \
+    b1.s[0] = fc_q80_sb_scale_plain(blk1, lane >> 3);                         \
+    b1.s[1] = fc_q80_sb_scale_plain(blk1, 4 + (lane >> 3));                   \
     float4 xv[2] = { XLOAD4(xb, lane), XLOAD4(xb + 128, lane) };              \
     fc_q80_sb_dot2(b0, b1, xv, p0, p1);                                       \
 }
@@ -775,7 +821,7 @@ FC_DEF_Q80_GRP2P(fc_q80_sb_lane_grp2sp, FC_XLOAD4_PLAIN) /* gateup: shared x */
     int active = row < ff;                                                    \
     int e = __ldg(top_idx + slot);
 
-__global__ void fc_moe_gateup_q3k(const unsigned char *gate_all,
+FC_MOE_OTHER void fc_moe_gateup_q3k(const unsigned char *gate_all,
                                   const unsigned char *up_all,
                                   const float *x, const int *top_idx,
                                   float *hid, int ff, int cols,
@@ -795,7 +841,7 @@ __global__ void fc_moe_gateup_q3k(const unsigned char *gate_all,
  * kernel at all; without it the host would feed Q4_K bytes to the Q3_K decode.
  * Accumulates in fp32 like every other kernel here — sm_37 has no fp16 math.
  */
-__global__ void fc_moe_gateup_q4k(const unsigned char *gate_all,
+FC_MOE_OTHER void fc_moe_gateup_q4k(const unsigned char *gate_all,
                                   const unsigned char *up_all,
                                   const float *x, const int *top_idx,
                                   float *hid, int ff, int cols,
@@ -813,7 +859,7 @@ __global__ void fc_moe_gateup_q4k(const unsigned char *gate_all,
  * ff/k/cols and not on row_stride. Accumulates in fp32 because sm_37 has no
  * fp16 math (see fc_f16_to_f32).
  */
-__global__ void fc_moe_gateup_f16(const unsigned char *gate_all,
+FC_MOE_OTHER void fc_moe_gateup_f16(const unsigned char *gate_all,
                                   const unsigned char *up_all,
                                   const float *x, const int *top_idx,
                                   float *hid, int ff, int cols,
@@ -828,7 +874,7 @@ __global__ void fc_moe_gateup_f16(const unsigned char *gate_all,
  * BF16 gate+up — fc_moe_gateup_f16 with the shift-widen decode. Identical
  * launch shape and identical 512 B super-block; only the lane dot differs.
  */
-__global__ void fc_moe_gateup_bf16(const unsigned char *gate_all,
+FC_MOE_OTHER void fc_moe_gateup_bf16(const unsigned char *gate_all,
                                    const unsigned char *up_all,
                                    const float *x, const int *top_idx,
                                    float *hid, int ff, int cols,
@@ -847,7 +893,7 @@ __global__ void fc_moe_gateup_bf16(const unsigned char *gate_all,
  * multiple of 16 B). Their hid is NOT bit-identical to the scalar kernels'
  * (different lane->element partition — see FC_DEF_VEC16_GRP2).
  */
-__global__ void fc_moe_gateup_f16_vec(const unsigned char *gate_all,
+FC_MOE_OTHER void fc_moe_gateup_f16_vec(const unsigned char *gate_all,
                                       const unsigned char *up_all,
                                       const float *x, const int *top_idx,
                                       float *hid, int ff, int cols,
@@ -859,7 +905,7 @@ __global__ void fc_moe_gateup_f16_vec(const unsigned char *gate_all,
                        fc_f16_sb_lane_grp2vs)
 }
 
-__global__ void fc_moe_gateup_bf16_vec(const unsigned char *gate_all,
+FC_MOE_OTHER void fc_moe_gateup_bf16_vec(const unsigned char *gate_all,
                                        const unsigned char *up_all,
                                        const float *x, const int *top_idx,
                                        float *hid, int ff, int cols,
@@ -968,35 +1014,35 @@ __global__ void fc_moe_gateup_q80(const unsigned char *gate_all,
         }                                                                     \
     }
 
-__global__ void fc_moe_down_q3k(const unsigned char *down_all, const float *hid,
+FC_MOE_OTHER void fc_moe_down_q3k(const unsigned char *down_all, const float *hid,
                                 const int *top_idx, const float *top_wt,
                                 float *out, int k, int rows, int ff,
                                 int row_stride, int wpp) {
     FC_MOE_DOWN_BODY(FC_Q3K_RBLOCK_BYTES, fc_q3k_sb_lane_grp2)
 }
 
-__global__ void fc_moe_down_q4k(const unsigned char *down_all, const float *hid,
+FC_MOE_OTHER void fc_moe_down_q4k(const unsigned char *down_all, const float *hid,
                                 const int *top_idx, const float *top_wt,
                                 float *out, int k, int rows, int ff,
                                 int row_stride, int wpp) {
     FC_MOE_DOWN_BODY(FC_Q4K_RBLOCK_BYTES, fc_q4k_sb_lane_grp2)
 }
 
-__global__ void fc_moe_down_q6k(const unsigned char *down_all, const float *hid,
+FC_MOE_OTHER void fc_moe_down_q6k(const unsigned char *down_all, const float *hid,
                                 const int *top_idx, const float *top_wt,
                                 float *out, int k, int rows, int ff,
                                 int row_stride, int wpp) {
     FC_MOE_DOWN_BODY(FC_Q6K_RBLOCK_BYTES, fc_q6k_sb_lane_grp2)
 }
 
-__global__ void fc_moe_down_f16(const unsigned char *down_all, const float *hid,
+FC_MOE_OTHER void fc_moe_down_f16(const unsigned char *down_all, const float *hid,
                                 const int *top_idx, const float *top_wt,
                                 float *out, int k, int rows, int ff,
                                 int row_stride, int wpp) {
     FC_MOE_DOWN_BODY(FC_F16_RBLOCK_BYTES, fc_f16_sb_lane_grp2)
 }
 
-__global__ void fc_moe_down_bf16(const unsigned char *down_all,
+FC_MOE_OTHER void fc_moe_down_bf16(const unsigned char *down_all,
                                  const float *hid, const int *top_idx,
                                  const float *top_wt, float *out, int k,
                                  int rows, int ff, int row_stride, int wpp) {
@@ -1006,7 +1052,7 @@ __global__ void fc_moe_down_bf16(const unsigned char *down_all,
 /* uint2 down pair. hid comes from global here, so the float4 x load is an
  * __ldg — hid is cudaMalloc'd (256-B aligned) and every offset into it
  * (s * ff, 256 per super-block, 128 per half) is a multiple of 16 B. */
-__global__ void fc_moe_down_f16_vec(const unsigned char *down_all,
+FC_MOE_OTHER void fc_moe_down_f16_vec(const unsigned char *down_all,
                                     const float *hid, const int *top_idx,
                                     const float *top_wt, float *out, int k,
                                     int rows, int ff, int row_stride,
@@ -1014,7 +1060,7 @@ __global__ void fc_moe_down_f16_vec(const unsigned char *down_all,
     FC_MOE_DOWN_BODY(FC_F16_RBLOCK_BYTES, fc_f16_sb_lane_grp2v)
 }
 
-__global__ void fc_moe_down_bf16_vec(const unsigned char *down_all,
+FC_MOE_OTHER void fc_moe_down_bf16_vec(const unsigned char *down_all,
                                      const float *hid, const int *top_idx,
                                      const float *top_wt, float *out, int k,
                                      int rows, int ff, int row_stride,
@@ -1150,7 +1196,7 @@ __global__ void fc_moe_down_q80(const unsigned char *down_all,
     const float *xt = x + (size_t)tok * cols;                                 \
     int e = __ldg(top_idx + (size_t)tok * k + slot);
 
-__global__ void fc_moe_gateup_q3k_nx(const unsigned char *gate_all,
+FC_MOE_OTHER void fc_moe_gateup_q3k_nx(const unsigned char *gate_all,
                                      const unsigned char *up_all,
                                      const float *x, const int *top_idx,
                                      float *hid, int k, int ff, int cols,
@@ -1164,7 +1210,7 @@ __global__ void fc_moe_gateup_q3k_nx(const unsigned char *gate_all,
 /* Batched (prefill / multi-user decode) Q4_K gate+up — fc_moe_gateup_q4k with
  * grid.z = token, exactly as _q3k_nx is to _q3k. Per token bit-exact with the
  * single-token Q4_K kernel (same warp body). */
-__global__ void fc_moe_gateup_q4k_nx(const unsigned char *gate_all,
+FC_MOE_OTHER void fc_moe_gateup_q4k_nx(const unsigned char *gate_all,
                                      const unsigned char *up_all,
                                      const float *x, const int *top_idx,
                                      float *hid, int k, int ff, int cols,
@@ -1178,7 +1224,7 @@ __global__ void fc_moe_gateup_q4k_nx(const unsigned char *gate_all,
 /* Batched (prefill / multi-user decode) F16 gate+up — fc_moe_gateup_f16 with
  * grid.z = token, exactly as _q3k_nx is to _q3k. Per token bit-exact with the
  * single-token F16 kernel (same warp body). */
-__global__ void fc_moe_gateup_f16_nx(const unsigned char *gate_all,
+FC_MOE_OTHER void fc_moe_gateup_f16_nx(const unsigned char *gate_all,
                                      const unsigned char *up_all,
                                      const float *x, const int *top_idx,
                                      float *hid, int k, int ff, int cols,
@@ -1190,7 +1236,7 @@ __global__ void fc_moe_gateup_f16_nx(const unsigned char *gate_all,
 }
 
 /* Batched BF16 gate+up — fc_moe_gateup_bf16 with grid.z = token. */
-__global__ void fc_moe_gateup_bf16_nx(const unsigned char *gate_all,
+FC_MOE_OTHER void fc_moe_gateup_bf16_nx(const unsigned char *gate_all,
                                       const unsigned char *up_all,
                                       const float *x, const int *top_idx,
                                       float *hid, int k, int ff, int cols,
@@ -1205,7 +1251,7 @@ __global__ void fc_moe_gateup_bf16_nx(const unsigned char *gate_all,
  * whole MoE block: with only the single-token pair vectorized, a batched run
  * would silently fall back to the scalar lane map and be compared against the
  * wrong replica. Per token bit-exact with fc_moe_gateup_{f16,bf16}_vec. */
-__global__ void fc_moe_gateup_f16_vec_nx(const unsigned char *gate_all,
+FC_MOE_OTHER void fc_moe_gateup_f16_vec_nx(const unsigned char *gate_all,
                                          const unsigned char *up_all,
                                          const float *x, const int *top_idx,
                                          float *hid, int k, int ff, int cols,
@@ -1217,7 +1263,7 @@ __global__ void fc_moe_gateup_f16_vec_nx(const unsigned char *gate_all,
                        FC_F16_RBLOCK_BYTES, fc_f16_sb_lane_grp2vs)
 }
 
-__global__ void fc_moe_gateup_bf16_vec_nx(const unsigned char *gate_all,
+FC_MOE_OTHER void fc_moe_gateup_bf16_vec_nx(const unsigned char *gate_all,
                                           const unsigned char *up_all,
                                           const float *x, const int *top_idx,
                                           float *hid, int k, int ff, int cols,
@@ -1268,7 +1314,7 @@ __global__ void fc_moe_gateup_q80_nxp(const unsigned char *gate_all,
     top_wt += (size_t)tok * k;                                                \
     out += (size_t)tok * rows;
 
-__global__ void fc_moe_down_q3k_nx(const unsigned char *down_all,
+FC_MOE_OTHER void fc_moe_down_q3k_nx(const unsigned char *down_all,
                                    const float *hid, const int *top_idx,
                                    const float *top_wt, float *out, int k,
                                    int rows, int ff, int row_stride, int wpp) {
@@ -1276,7 +1322,7 @@ __global__ void fc_moe_down_q3k_nx(const unsigned char *down_all,
     FC_MOE_DOWN_BODY(FC_Q3K_RBLOCK_BYTES, fc_q3k_sb_lane_grp2)
 }
 
-__global__ void fc_moe_down_q4k_nx(const unsigned char *down_all,
+FC_MOE_OTHER void fc_moe_down_q4k_nx(const unsigned char *down_all,
                                    const float *hid, const int *top_idx,
                                    const float *top_wt, float *out, int k,
                                    int rows, int ff, int row_stride, int wpp) {
@@ -1284,7 +1330,7 @@ __global__ void fc_moe_down_q4k_nx(const unsigned char *down_all,
     FC_MOE_DOWN_BODY(FC_Q4K_RBLOCK_BYTES, fc_q4k_sb_lane_grp2)
 }
 
-__global__ void fc_moe_down_q6k_nx(const unsigned char *down_all,
+FC_MOE_OTHER void fc_moe_down_q6k_nx(const unsigned char *down_all,
                                    const float *hid, const int *top_idx,
                                    const float *top_wt, float *out, int k,
                                    int rows, int ff, int row_stride, int wpp) {
@@ -1292,7 +1338,7 @@ __global__ void fc_moe_down_q6k_nx(const unsigned char *down_all,
     FC_MOE_DOWN_BODY(FC_Q6K_RBLOCK_BYTES, fc_q6k_sb_lane_grp2)
 }
 
-__global__ void fc_moe_down_f16_nx(const unsigned char *down_all,
+FC_MOE_OTHER void fc_moe_down_f16_nx(const unsigned char *down_all,
                                    const float *hid, const int *top_idx,
                                    const float *top_wt, float *out, int k,
                                    int rows, int ff, int row_stride, int wpp) {
@@ -1300,7 +1346,7 @@ __global__ void fc_moe_down_f16_nx(const unsigned char *down_all,
     FC_MOE_DOWN_BODY(FC_F16_RBLOCK_BYTES, fc_f16_sb_lane_grp2)
 }
 
-__global__ void fc_moe_down_bf16_nx(const unsigned char *down_all,
+FC_MOE_OTHER void fc_moe_down_bf16_nx(const unsigned char *down_all,
                                     const float *hid, const int *top_idx,
                                     const float *top_wt, float *out, int k,
                                     int rows, int ff, int row_stride,
@@ -1309,7 +1355,7 @@ __global__ void fc_moe_down_bf16_nx(const unsigned char *down_all,
     FC_MOE_DOWN_BODY(FC_BF16_RBLOCK_BYTES, fc_bf16_sb_lane_grp2)
 }
 
-__global__ void fc_moe_down_f16_vec_nx(const unsigned char *down_all,
+FC_MOE_OTHER void fc_moe_down_f16_vec_nx(const unsigned char *down_all,
                                        const float *hid, const int *top_idx,
                                        const float *top_wt, float *out, int k,
                                        int rows, int ff, int row_stride,
@@ -1318,7 +1364,7 @@ __global__ void fc_moe_down_f16_vec_nx(const unsigned char *down_all,
     FC_MOE_DOWN_BODY(FC_F16_RBLOCK_BYTES, fc_f16_sb_lane_grp2v)
 }
 
-__global__ void fc_moe_down_bf16_vec_nx(const unsigned char *down_all,
+FC_MOE_OTHER void fc_moe_down_bf16_vec_nx(const unsigned char *down_all,
                                         const float *hid, const int *top_idx,
                                         const float *top_wt, float *out, int k,
                                         int rows, int ff, int row_stride,
@@ -1352,7 +1398,7 @@ __global__ void fc_moe_down_q80_nxp(const unsigned char *down_all,
  *
  * Launch: grid ceil(n / blockDim.x), block 256 threads, no shared memory.
  */
-__global__ void fc_moe_silu_mul(const float *a, const float *b, float *out,
+FC_MOE_OTHER void fc_moe_silu_mul(const float *a, const float *b, float *out,
                                 int n) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) {
@@ -1373,7 +1419,7 @@ __global__ void fc_moe_silu_mul(const float *a, const float *b, float *out,
 /* Batched (prefill) shared-expert scalar gate: one token per BLOCK
  * (blockIdx.x = t) on x/shexp [n_tok][n]. Same blockDim as the single
  * launch -> same reduction tree -> bit-exact per token. */
-__global__ void fc_moe_shexp_dot_gate_nx(const float *gate_w, const float *x,
+FC_MOE_OTHER void fc_moe_shexp_dot_gate_nx(const float *gate_w, const float *x,
                                          float *shexp, int n) {
     extern __shared__ float sdata[];
     int tok = blockIdx.x;
@@ -1406,7 +1452,7 @@ __global__ void fc_moe_shexp_dot_gate_nx(const float *gate_w, const float *x,
  * __fmul_rn/__fadd_rn so moe_out + shexp*sg can never contract into an FMA
  * the three separate kernels could not form. BIT-EXACT.
  * Launch: grid ntok, 256 threads, shared 256 * sizeof(float). */
-__global__ void fc_moe_shexp_gate_combine_nx(const float *gate_w,
+FC_MOE_OTHER void fc_moe_shexp_gate_combine_nx(const float *gate_w,
                                              const float *x, float *shexp,
                                              const float *moe_out,
                                              float *block_out, float *hidden,
@@ -1441,7 +1487,7 @@ __global__ void fc_moe_shexp_gate_combine_nx(const float *gate_w,
     }
 }
 
-__global__ void fc_moe_shexp_dot_gate(const float *gate_w, const float *x,
+FC_MOE_OTHER void fc_moe_shexp_dot_gate(const float *gate_w, const float *x,
                                       float *shexp, int n) {
     extern __shared__ float sdata[];
     int tid = threadIdx.x;
@@ -1566,7 +1612,7 @@ __global__ void fc_moe_shexp_dot_gate(const float *gate_w, const float *x,
  * atomicAdd race order — order-free for the gateup consumer (each request
  * writes its own hid slot). Single block; ntok*k and n_expert are both tiny.
  */
-__global__ void fc_moe_dedup_build(const int *top_idx, int *ecount, int *ereq,
+FC_MOE_OTHER void fc_moe_dedup_build(const int *top_idx, int *ecount, int *ereq,
                                    int n_expert, int k, int ntok, int maxr) {
     int tid = threadIdx.x;
     int threads = blockDim.x;
@@ -1622,7 +1668,7 @@ __device__ __forceinline__ float fc_q3k_decode_sb(const unsigned char *blk,
  * expert rows are decoded ONCE (fc_q3k_decode_sb) then applied to every
  * request in the tile — one weight stream, many tokens.
  */
-__global__ void fc_moe_gateup_q3k_dedup(const unsigned char *gate_all,
+FC_MOE_OTHER void fc_moe_gateup_q3k_dedup(const unsigned char *gate_all,
                                         const unsigned char *up_all,
                                         const float *x, const int *ecount,
                                         const int *ereq, float *hid, int k,
@@ -1818,7 +1864,7 @@ __global__ void fc_moe_gateup_q3k_dedup(const unsigned char *gate_all,
     FC_MOE_DEDUP_SHX_BODY_S(FC_MOE_SHX_STAGE_PRE, FC_MOE_SHX_STAGE_X,          \
                             E, R0, RC)
 
-__global__ void fc_moe_gateup_q3k_dedup_shx(const unsigned char *gate_all,
+FC_MOE_OTHER void fc_moe_gateup_q3k_dedup_shx(const unsigned char *gate_all,
                                             const unsigned char *up_all,
                                             const float *x, const int *ecount,
                                             const int *ereq, float *hid, int k,
@@ -1918,7 +1964,7 @@ __global__ void fc_moe_gateup_q3k_dedup_shx(const unsigned char *gate_all,
  * reduction tree, the exact defect class this tree has spent a campaign
  * deleting.
  */
-__global__ void fc_moe_dedup_build_wl(const int *ecount, int2 *wlist,
+FC_MOE_OTHER void fc_moe_dedup_build_wl(const int *ecount, int2 *wlist,
                                       int n_expert, int wmax) {
     __shared__ int sh_wbase[FC_MOE_WL_EXPERT_CAP + 1];
     int tid = threadIdx.x;
@@ -1969,7 +2015,7 @@ __global__ void fc_moe_dedup_build_wl(const int *ecount, int2 *wlist,
  * ecount is not read: rc travels in the work item, so a block still pays
  * exactly ONE dependent load before it can tell whether it has work.
  */
-__global__ void fc_moe_gateup_q3k_dedup_shxc(const unsigned char *gate_all,
+FC_MOE_OTHER void fc_moe_gateup_q3k_dedup_shxc(const unsigned char *gate_all,
                                              const unsigned char *up_all,
                                              const float *x, const int *ereq,
                                              const int2 *wlist, float *hid,
