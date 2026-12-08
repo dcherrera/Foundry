@@ -33,8 +33,10 @@
  * fc_hc_combine is the standalone combine, for a residual update that cannot wait for the
  * next mixer (the PLE layer adds to X between a combine and the next mixer).
  *
- * Weights are GGUF rows, not repacked: BF16 (what the files ship) or F32. fp32 accumulate;
- * sigmoid is 1 / (1 + expf(-x)), the CPU reference's form.
+ * Weights are GGUF rows, not repacked: BF16 (what the files ship), F32 or Q8_0. fp32
+ * accumulate; sigmoid is 1 / (1 + expf(-x)), the CPU reference's form. A Q8_0 row is read in
+ * F32's chunks of 4 weights, each weight d * code rounded once (the host's dequantization), so
+ * a Q8_0 mixer gives the same bits as its F32 widening at a quarter of the bytes.
  *
  * Target sm_37: __shfl_down (no _sync forms), dynamic shared memory, no local arrays (the
  * stream/token/chunk loops are unrolled to compile-time bounds and predicated).
@@ -47,9 +49,13 @@
 
 #define FC_HC_WT_F32 0
 #define FC_HC_WT_BF16 1
+#define FC_HC_WT_Q80 2
 
-/* Weights per vector chunk: one 16-byte load, 8 BF16 or 4 F32. */
+/* Weights per vector chunk: 8 BF16 or 4 F32 (one 16-byte load), or 4 Q8_0 (F32's chunks: two
+ * 16-bit code loads and the block's fp16 scale). */
 #define FC_HC_CHUNK(WT) ((WT) == FC_HC_WT_BF16 ? 8 : 4)
+#define FC_HC_Q8_BLOCK 32
+#define FC_HC_Q8_BYTES 34   /* fp16 scale + 32 int8 codes, GGUF block_q8_0 */
 /* Chunks a lane has in flight per round of the row loop (scheduling only: a lane's chunks
  * are summed in the same order whatever it is). */
 #ifndef FC_HC_INFLIGHT
@@ -60,7 +66,8 @@
 
 /* Mutation builds for the red proof (rule 8); 0, the default, is the production kernel.
  * 1 drops gamma on the last stream (the norm), 2 drops the last stream from the mean
- * (launch 2), 3 uses sigmoid instead of 2 * sigmoid for the combine weight (both combines). */
+ * (launch 2), 3 uses sigmoid instead of 2 * sigmoid for the combine weight (both combines),
+ * 4 reads every Q8_0 chunk with the scale of the row's first block. */
 #ifndef FC_HC_RED
 #define FC_HC_RED 0
 #endif
@@ -90,21 +97,71 @@ __device__ __forceinline__ float fc_hc_warp_sum(float v) {
     return v;
 }
 
+/* fp16 bits -> fp32, exact (subnormals included). */
+__device__ __forceinline__ float fc_hc_f16(unsigned short h) {
+    float f;
+    asm("cvt.f32.f16 %0, %1;" : "=f"(f) : "h"(h));
+    return f;
+}
+
+/* The fp16 scale of the Q8_0 block holding weight i (rows are 2-byte aligned). */
+__device__ __forceinline__ unsigned short fc_hc_q8_scale(const unsigned char *row, int i) {
+#if FC_HC_RED == 4
+    i = 0;
+#endif
+    return __ldg((const unsigned short *)(row + (size_t)(i / FC_HC_Q8_BLOCK) * FC_HC_Q8_BYTES));
+}
+
+/* Weight i of a Q8_0 row: d * code in one fp32 rounding, as the host dequantizes it. */
+__device__ __forceinline__ float fc_hc_q8_weight(unsigned short d16, int code) {
+    return __fmul_rn(fc_hc_f16(d16), (float)code);
+}
+
 template <int WT>
 __device__ __forceinline__ float fc_hc_weight(const unsigned char *row, int i) {
     if (WT == FC_HC_WT_F32)
         return __ldg((const float *)row + i);
+    if (WT == FC_HC_WT_Q80)
+        return fc_hc_q8_weight(fc_hc_q8_scale(row, i),
+                               (signed char)__ldg(row + (size_t)(i / FC_HC_Q8_BLOCK) *
+                                                            FC_HC_Q8_BYTES + 2 +
+                                                  i % FC_HC_Q8_BLOCK));
     return __uint_as_float((unsigned)__ldg((const unsigned short *)row + i) << 16);
 }
 
-/* The 16 bytes of chunk c; the row is 16-byte aligned when the host sets vec. */
+/* Chunk c of a row: its 16 bytes (F32 / BF16; the row is 16-byte aligned when the host sets
+ * vec), or for Q8_0 its 4 codes in x and the block's fp16 scale in y. */
+template <int WT>
 __device__ __forceinline__ uint4 fc_hc_chunk_load(const unsigned char *row, int c) {
+    if (WT == FC_HC_WT_Q80) {
+        const int i = c * 4;
+        const unsigned short *q = (const unsigned short *)(row + (size_t)(i / FC_HC_Q8_BLOCK) *
+                                                                     FC_HC_Q8_BYTES + 2 +
+                                                           i % FC_HC_Q8_BLOCK);
+        return make_uint4((unsigned)__ldg(q) | ((unsigned)__ldg(q + 1) << 16),
+                          (unsigned)fc_hc_q8_scale(row, i), 0u, 0u);
+    }
     return __ldg((const uint4 *)row + c);
+}
+
+/* Byte offset of weight k0 (a whole number of Q8_0 blocks) within a row. */
+template <int WT>
+__device__ __forceinline__ size_t fc_hc_row_offset(int k0) {
+    if (WT == FC_HC_WT_Q80)
+        return (size_t)(k0 / FC_HC_Q8_BLOCK) * FC_HC_Q8_BYTES;
+    return (size_t)k0 * (WT == FC_HC_WT_BF16 ? 2 : 4);
 }
 
 /* The weights of a loaded chunk. */
 template <int WT>
 __device__ __forceinline__ void fc_hc_chunk_unpack(uint4 b, float *w) {
+    if (WT == FC_HC_WT_Q80) {
+        const unsigned short d16 = (unsigned short)b.y;
+        #pragma unroll
+        for (int k = 0; k < 4; k++)
+            w[k] = fc_hc_q8_weight(d16, (signed char)(b.x >> (8 * k)));
+        return;
+    }
     if (WT == FC_HC_WT_F32) {
         w[0] = __uint_as_float(b.x);
         w[1] = __uint_as_float(b.y);
@@ -192,7 +249,7 @@ __device__ __forceinline__ void fc_hc_row_partial(const unsigned char *row, cons
             uint4 b[FC_HC_INFLIGHT];
             #pragma unroll
             for (int u = 0; u < FC_HC_INFLIGHT; u++)
-                b[u] = fc_hc_chunk_load(row, c + 32 * u);
+                b[u] = fc_hc_chunk_load<WT>(row, c + 32 * u);
             #pragma unroll
             for (int u = 0; u < FC_HC_INFLIGHT; u++) {
                 float w[FC_HC_CHUNK(WT)];
@@ -202,7 +259,7 @@ __device__ __forceinline__ void fc_hc_row_partial(const unsigned char *row, cons
         }
         for (; c < nc; c += 32) {
             float w[FC_HC_CHUNK(WT)];
-            fc_hc_chunk_unpack<WT>(fc_hc_chunk_load(row, c), w);
+            fc_hc_chunk_unpack<WT>(fc_hc_chunk_load<WT>(row, c), w);
             fc_hc_chunk_fma<WT, NT>(w, v, vstride, c, nt, d);
         }
         tail = nc * FC_HC_CHUNK(WT);
@@ -377,8 +434,8 @@ __device__ __forceinline__ void fc_hc_down_body(const float *X, const float *y,
     for (int u = 0; u < FC_HC_INFLIGHT; u++) {
         pre[u] = make_uint4(0u, 0u, 0u, 0u);
         if (pre_ok)
-            pre[u] = fc_hc_chunk_load(fc_hc_down_row(w_down, w_inj, row_stride, r0, lr),
-                                      (threadIdx.x & 31) + 32 * u);
+            pre[u] = fc_hc_chunk_load<WT>(fc_hc_down_row(w_down, w_inj, row_stride, r0, lr),
+                                          (threadIdx.x & 31) + 32 * u);
     }
     fc_hc_build_xn(X + (size_t)tok * hcd, y ? y + (size_t)tok * e : NULL,
                    inj_prev ? inj_prev + (size_t)tok * hc : NULL,
@@ -419,7 +476,6 @@ __device__ __forceinline__ void fc_hc_down_nx_body(const float *Xn, const unsign
     const int hcd = hc * e, rows = lr + (w_inj ? hc : 0);
     const int r = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
     const unsigned char *wrow = fc_hc_down_row(w_down, w_inj, row_stride, r, lr);
-    const int elt = WT == FC_HC_WT_BF16 ? 2 : 4;
     float d[FC_HC_DOWN_TILE];
     #pragma unroll
     for (int t = 0; t < FC_HC_DOWN_TILE; t++)
@@ -432,7 +488,7 @@ __device__ __forceinline__ void fc_hc_down_nx_body(const float *Xn, const unsign
         }
         __syncthreads();
         if (r < rows)
-            fc_hc_row_partial<WT, FC_HC_DOWN_TILE>(wrow + (size_t)k0 * elt, sx, FC_HC_STAGE,
+            fc_hc_row_partial<WT, FC_HC_DOWN_TILE>(wrow + fc_hc_row_offset<WT>(k0), sx, FC_HC_STAGE,
                                                    FC_HC_STAGE, 1, nt, d, NULL, 0);
     }
     if (r >= rows)
@@ -464,7 +520,7 @@ __device__ __forceinline__ void fc_hc_up_mix_body(const float *lo, const float *
     for (int s = 0; s < FC_HC_MAX_STREAMS; s++) {
         wb[s] = make_uint4(0u, 0u, 0u, 0u);
         if (one && col && s < hc && lane < nc)
-            wb[s] = fc_hc_chunk_load(w_up + (size_t)(s * e + i) * row_stride, lane);
+            wb[s] = fc_hc_chunk_load<WT>(w_up + (size_t)(s * e + i) * row_stride, lane);
         #pragma unroll
         for (int t = 0; t < NT; t++)
             xv[s][t] = col && s < hc && t < nt ? __ldg(Xn + (size_t)(t0 + t) * hcd + s * e + i)
@@ -557,6 +613,10 @@ FC_HC_UP_ENTRY(fc_hc_up_mix_bf16, FC_HC_WT_BF16, 1)
 FC_HC_UP_ENTRY(fc_hc_up_mix_bf16_nt4, FC_HC_WT_BF16, FC_HC_TILE_TOKENS)
 FC_HC_UP_ENTRY(fc_hc_up_mix_f32, FC_HC_WT_F32, 1)
 FC_HC_UP_ENTRY(fc_hc_up_mix_f32_nt4, FC_HC_WT_F32, FC_HC_TILE_TOKENS)
+FC_HC_DOWN_ENTRY(fc_hc_down_q80, FC_HC_WT_Q80)
+FC_HC_DOWN_NX_ENTRY(fc_hc_down_nx_q80, FC_HC_WT_Q80)
+FC_HC_UP_ENTRY(fc_hc_up_mix_q80, FC_HC_WT_Q80, 1)
+FC_HC_UP_ENTRY(fc_hc_up_mix_q80_nt4, FC_HC_WT_Q80, FC_HC_TILE_TOKENS)
 
 /* X[t][s][i] += 2 * sigmoid(inj[t][s]) * y[t][i], one thread per element of X. */
 extern "C" __global__ void fc_hc_combine(float *X, const float *y, const float *inj, int e,

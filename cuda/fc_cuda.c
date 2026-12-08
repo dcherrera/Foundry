@@ -651,9 +651,9 @@ struct fc_cuda_ctx {
     CUfunction kern_attn_flash_decode_rows_q4_dev_ps;
     /* Hyper-connection residual (hyper_conn.ptx): [weight type: 0 F32, 1 BF16],
      * the mixer's second launch also by token tile [1 token, 4 tokens]. */
-    CUfunction kern_hc_down[2];
-    CUfunction kern_hc_down_nx[2];      /* batches: after kern_hc_norm */
-    CUfunction kern_hc_up_mix[2][2];
+    CUfunction kern_hc_down[3];         /* by weight type: F32, BF16, Q8_0 (optional) */
+    CUfunction kern_hc_down_nx[3];      /* batches: after kern_hc_norm */
+    CUfunction kern_hc_up_mix[3][2];
     CUfunction kern_hc_combine;
     CUfunction kern_hc_norm;
 
@@ -1443,6 +1443,14 @@ static void fc_ctx_load_kernels(fc_cuda_ctx *ctx)
                     "(kernels unavailable)\n");
             for (int i = 0; i < n_hc; i++)
                 *hc_funcs[i] = NULL;
+        } else {   /* the Q8_0 weight variants: optional, absent from an older PTX */
+            const char *q8_names[] = { "fc_hc_down_q80", "fc_hc_down_nx_q80",
+                                       "fc_hc_up_mix_q80", "fc_hc_up_mix_q80_nt4" };
+            CUfunction *q8_funcs[] = { &ctx->kern_hc_down[2], &ctx->kern_hc_down_nx[2],
+                                       &ctx->kern_hc_up_mix[2][0], &ctx->kern_hc_up_mix[2][1] };
+            for (int i = 0; i < 4; i++)
+                if (p_cuModuleGetFunction(q8_funcs[i], ctx->mod_hc, q8_names[i]) != CUDA_SUCCESS)
+                    *q8_funcs[i] = NULL;
         }
     }
 }
@@ -8193,6 +8201,12 @@ int fc_hc_available_ctx(fc_cuda_ctx *ctx)
            ctx->kern_hc_up_mix[1][0] && ctx->kern_hc_up_mix[1][1] && ctx->kern_hc_combine;
 }
 
+int fc_hc_q80_available_ctx(fc_cuda_ctx *ctx)
+{
+    return fc_hc_available_ctx(ctx) && ctx->kern_hc_down[2] && ctx->kern_hc_down_nx[2] &&
+           ctx->kern_hc_up_mix[2][0] && ctx->kern_hc_up_mix[2][1];
+}
+
 static CUdeviceptr fc_hc_ptr(const fc_buffer *b)
 {
     return b ? b->dptr : 0;
@@ -8209,23 +8223,37 @@ static int fc_hc_dims_ok(const fc_hc_dims *d, int n)
            d->low_rank > 0 && n >= 1 && n <= FC_HC_GRID_Y_MAX;
 }
 
-/* 16-byte loads (8 BF16 or 4 F32 weights) need whole chunks per row and 16-byte rows. */
+/* 16-byte loads (8 BF16 or 4 F32 weights) need whole chunks per row and 16-byte rows; Q8_0
+ * chunks need whole blocks per row (16-bit loads, 2-byte rows). */
 static int fc_hc_vec_ok(int wt, int cols, int row_stride, const fc_buffer *a,
                         const fc_buffer *b)
 {
+    if (wt == 2)
+        return cols % 32 == 0 && row_stride % 2 == 0 && a->dptr % 2 == 0 &&
+               (!b || b->dptr % 2 == 0);
     return cols % (wt ? 8 : 4) == 0 && row_stride % 16 == 0 && a->dptr % 16 == 0 &&
            (!b || b->dptr % 16 == 0);
 }
 
-/* Weight type index (0 F32, 1 BF16) after checking every buffer is present and large
+/* Bytes of a row of `cols` weights of type wt (Q8_0: whole blocks only, else 0). */
+static size_t fc_hc_row_bytes(int wt, size_t cols)
+{
+    if (wt == 2)
+        return cols % 32 ? 0 : cols / 32 * 34;
+    return cols * (wt ? 2 : 4);
+}
+
+/* Weight type index (0 F32, 1 BF16, 2 Q8_0) after checking every buffer is present and large
  * enough, or -1. */
 static int fc_hc_check(const fc_hc_dims *d, const fc_hc_weights *w, const fc_hc_io *io, int n)
 {
     const size_t hcd = (size_t)d->hc * (size_t)d->n_embd, f = sizeof(float);
     const size_t e = (size_t)d->n_embd, hc = (size_t)d->hc, lr = (size_t)d->low_rank;
-    const int wt = w->wtype == 30 ? 1 : (w->wtype == 0 ? 0 : -1);
-    const size_t elt = wt ? 2 : 4;
-    if (wt < 0 || (size_t)w->down_stride < hcd * elt || (size_t)w->up_stride < lr * elt)
+    const int wt = w->wtype == 30 ? 1 : w->wtype == 0 ? 0 : w->wtype == 8 ? 2 : -1;
+    if (wt < 0)
+        return -1;
+    const size_t drow = fc_hc_row_bytes(wt, hcd), urow = fc_hc_row_bytes(wt, lr);
+    if (!drow || !urow || (size_t)w->down_stride < drow || (size_t)w->up_stride < urow)
         return -1;
     if (!fc_hc_fits(w->gamma, hcd * f) || !fc_hc_fits(w->down, lr * (size_t)w->down_stride) ||
         !fc_hc_fits(w->up, hcd * (size_t)w->up_stride) ||
@@ -8299,7 +8327,8 @@ int fc_hc_mix_ctx(fc_cuda_ctx *ctx, const fc_hc_dims *dims, const fc_hc_weights 
                                 FC_HC_MAX_STREAMS) * sizeof(float);
     const int tile = n >= FC_HC_TILE_TOKENS ? FC_HC_TILE_TOKENS : 1;
     const size_t up_shared = (size_t)tile * (size_t)lr * sizeof(float);
-    if (wt < 0 || norm_shared > FC_HC_SHARED_MAX || up_shared > FC_HC_SHARED_MAX) {
+    if (wt < 0 || norm_shared > FC_HC_SHARED_MAX || up_shared > FC_HC_SHARED_MAX ||
+        (wt == 2 && !fc_hc_q80_available_ctx(ctx))) {
         fprintf(stderr, "[fc_cuda] hc_mix: weight type, buffer or shared size refused\n");
         return -1;
     }

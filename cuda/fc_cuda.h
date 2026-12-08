@@ -1828,7 +1828,8 @@ typedef struct {
 } fc_hc_dims;
 
 /** One mixer's weights, GGUF rows as stored (not repacked). wtype is the GGUF type id of
- * down, inject and up: 30 (BF16) or 0 (F32). The merged [D ; J] tensor is passed as two
+ * down, inject and up: 30 (BF16), 0 (F32) or 8 (Q8_0: GGUF block_q8_0 rows, same bits as the
+ * F32 widening; needs fc_hc_q80_available_ctx). The merged [D ; J] tensor is passed as two
  * views of one buffer (fc_buffer_offset_view): down = its first low_rank rows, inject = the
  * rest. Strides are bytes per row. */
 typedef struct {
@@ -1860,6 +1861,13 @@ typedef struct {
  * Thread-safe: yes. Reentrant: yes. Signal-safe: no
  */
 int fc_hc_available_ctx(fc_cuda_ctx *ctx);
+
+/**
+ * Are the Q8_0 weight variants loaded too (absent from a PTX older than them)?
+ *
+ * Thread-safe: yes. Reentrant: yes. Signal-safe: no
+ */
+int fc_hc_q80_available_ctx(fc_cuda_ctx *ctx);
 
 /**
  * One gated mixer over n tokens on ctx's stream, optionally preceded by the previous block's
