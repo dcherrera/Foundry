@@ -81,6 +81,12 @@ bool fc_driver_loaded(void);
  * Reentrant: no */
 fc_cuda_ctx* fc_cuda_init_device(int device_id);
 
+/* fc_cuda_init_device with options. FC_CTX_NO_CUBLAS: no cuBLAS handle (its device memory
+ * stays free; fc_sgemm / fc_sgemv on this context then do nothing), for callers that use
+ * only foundry's kernels. */
+#define FC_CTX_NO_CUBLAS 1
+fc_cuda_ctx* fc_cuda_init_device_flags(int device_id, int flags);
+
 /* Destroy a per-device context: sync, unload modules, destroy
  * cuBLAS handle, stream and context. Safe to call with NULL. */
 void fc_cuda_ctx_free(fc_cuda_ctx *ctx);

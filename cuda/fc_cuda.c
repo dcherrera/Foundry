@@ -1481,6 +1481,11 @@ static void fc_ctx_init_cublas(fc_cuda_ctx *ctx)
 
 fc_cuda_ctx *fc_cuda_init_device(int device_id)
 {
+    return fc_cuda_init_device_flags(device_id, 0);
+}
+
+fc_cuda_ctx *fc_cuda_init_device_flags(int device_id, int flags)
+{
     fc_cuda_ctx *ctx = NULL;
     bool pushed = false;
     CUresult err;
@@ -1524,7 +1529,8 @@ fc_cuda_ctx *fc_cuda_init_device(int device_id)
         p_cuEventCreate(&ctx->sync_ev, CU_EVENT_DISABLE_TIMING) != CUDA_SUCCESS)
         ctx->sync_ev = NULL;
 
-    fc_ctx_init_cublas(ctx);
+    if (!(flags & FC_CTX_NO_CUBLAS))
+        fc_ctx_init_cublas(ctx);
     fc_ctx_load_kernels(ctx);
 
     /* Restore the caller's previous context — cuCtxCreate made ours current. */
