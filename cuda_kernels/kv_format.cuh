@@ -35,13 +35,14 @@
 #define FC_KV_FP32 0
 #define FC_KV_F16  1
 #define FC_KV_Q8   2
+#define FC_KV_Q8W  4   /* Q8_0 body + the fp16 sink / window shadow of kvq4_format.cuh */
 
 #define FC_KVQ8_BLK       32
 #define FC_KVQ8_BLK_BYTES 34
 
 /* Bytes of one row of head_dim values (head_dim % 32 == 0 for Q8). */
 __device__ __forceinline__ int fc_kv_row_bytes(int kv_type, int head_dim) {
-    return kv_type == FC_KV_Q8 ? (head_dim / FC_KVQ8_BLK) * FC_KVQ8_BLK_BYTES
+    return kv_type == FC_KV_Q8 || kv_type == FC_KV_Q8W ? (head_dim / FC_KVQ8_BLK) * FC_KVQ8_BLK_BYTES
            : kv_type == FC_KV_F16 ? head_dim * 2 : head_dim * 4;
 }
 
@@ -50,7 +51,7 @@ template <int KT>
 __device__ __forceinline__ float fc_kv_elem(const void *head, size_t r, int e, int head_dim) {
     if (KT == FC_KV_F16)
         return __half2float(((const __half *)head)[r * (size_t)head_dim + e]);
-    if (KT == FC_KV_Q8) {
+    if (KT == FC_KV_Q8 || KT == FC_KV_Q8W) {   /* Q8W: its body */
         const unsigned char *blk = (const unsigned char *)head +
                                    r * (size_t)((head_dim / FC_KVQ8_BLK) * FC_KVQ8_BLK_BYTES) +
                                    (size_t)(e / FC_KVQ8_BLK) * FC_KVQ8_BLK_BYTES;

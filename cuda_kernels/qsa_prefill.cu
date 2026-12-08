@@ -35,7 +35,8 @@
  *
  * PTX symbols (FC_PTX_QSA_PREFILL): fc_qsa_pf_pool, fc_qsa_pf_qprep, fc_qsa_pf_score,
  * fc_qsa_pf_topk, fc_qsa_pf_attn (+ _f16 / _q8 over those KV formats, kv_format.cuh; _q4 over
- * the 4-bit cache with its fp16 sink / window shadow, kvq4_format.cuh). Host drivers: fc_qsa_pf_*_ctx in cuda/fc_cuda.c.
+ * the 4-bit cache with its fp16 sink / window shadow, kvq4_format.cuh; _q8w over the Q8_0 body
+ * with the same shadow). Host drivers: fc_qsa_pf_*_ctx in cuda/fc_cuda.c.
  *
  * @status None
  * @issues None
@@ -367,14 +368,15 @@ __device__ __forceinline__ int fc_qsa_pf_key_pos(const int *sr, int j, int nb, i
 /* KV format of the attention template beyond kv_format.cuh's: the 4-bit body with its fp16
  * sink / recent-window shadow (kvq4_format.cuh). */
 #define FC_QSA_PF_KT_Q4 3
+#define FC_QSA_PF_SHADOWED(KT) ((KT) == FC_QSA_PF_KT_Q4 || (KT) == FC_KV_Q8W)
 
 /* Element e of key / value row s for a query at position p: an fp32 / f16 / Q8_0 row, or for
- * Q4 the fp16 shadow (sink, or the recent window: slot s % WMAX) else the Q4 body. */
+ * Q4 / Q8W the fp16 shadow (sink, or the recent window: slot s % WMAX) else the Q4 / Q8_0 body. */
 template <int KT>
 __device__ __forceinline__ float fc_qsa_pf_kv(const void *head, const __half *sink_h,
                                               const __half *win_h, int s, int e, int head_dim,
                                               int p, int sink, int win) {
-    if (KT != FC_QSA_PF_KT_Q4)
+    if (!FC_QSA_PF_SHADOWED(KT))
         return fc_kv_elem<KT>(head, (size_t)s, e, head_dim);
 #ifndef FC_QSA_RED_NO_SHADOW
     if (s < sink)
@@ -382,6 +384,8 @@ __device__ __forceinline__ float fc_qsa_pf_kv(const void *head, const __half *si
     if (win > 0 && s > p - win)
         return __half2float(win_h[(size_t)(s % FC_KVQ4_WMAX) * head_dim + e]);
 #endif
+    if (KT == FC_KV_Q8W)
+        return fc_kv_elem<FC_KV_Q8W>(head, (size_t)s, e, head_dim);
     return fc_kvq4_dequant_elem((const unsigned char *)head + (size_t)s * fc_kvq4_row_bytes(head_dim),
                                 e);
 }
@@ -431,7 +435,7 @@ __device__ void fc_qsa_pf_attn_body(const float *q, const void *k_cache, const v
     const size_t head_bytes = (size_t)kvh * max_seq * row_bytes;
     const void *k_head = (const char *)k_cache + head_bytes;
     const void *v_head = (const char *)v_cache + head_bytes;
-    const int q4 = KT == FC_QSA_PF_KT_Q4;
+    const int q4 = FC_QSA_PF_SHADOWED(KT);   /* the shadow pointers */
     const __half *k_sink_h = q4 ? k_sink + (size_t)kvh * FC_KVQ4_SINKMAX * head_dim : NULL;
     const __half *v_sink_h = q4 ? v_sink + (size_t)kvh * FC_KVQ4_SINKMAX * head_dim : NULL;
     const __half *k_win_h = q4 ? k_win + (size_t)kvh * FC_KVQ4_WMAX * head_dim : NULL;
@@ -566,6 +570,17 @@ __global__ void fc_qsa_pf_attn_q4(const float *q, const void *k_cache, const voi
     fc_qsa_pf_attn_body<FC_QSA_PF_KT_Q4>(q, k_cache, v_cache, k_sink, v_sink, k_win, v_win, sel,
                                          out, kv_groups, head_dim, max_seq, C, kb, pos0, row0,
                                          scale, sink, win);
+}
+
+/* fc_qsa_pf_attn_q4 with a Q8_0 body (FC_KV_Q8W; caches as fc_qsa_kv_append_kvt writes them). */
+__global__ void fc_qsa_pf_attn_q8w(const float *q, const void *k_cache, const void *v_cache,
+                                   const __half *k_sink, const __half *v_sink,
+                                   const __half *k_win, const __half *v_win, const int *sel,
+                                   float *out, int kv_groups, int head_dim, int max_seq, int C,
+                                   int kb, int pos0, int row0, float scale, int sink, int win) {
+    fc_qsa_pf_attn_body<FC_KV_Q8W>(q, k_cache, v_cache, k_sink, v_sink, k_win, v_win, sel, out,
+                                   kv_groups, head_dim, max_seq, C, kb, pos0, row0, scale, sink,
+                                   win);
 }
 
 } /* extern "C" */

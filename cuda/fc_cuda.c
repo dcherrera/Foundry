@@ -560,7 +560,7 @@ struct fc_cuda_ctx {
     CUfunction kern_qsa_select_topk;
     CUfunction kern_qsa_attn_decode_q4;
     CUfunction kern_qsa_attn_decode;
-    CUfunction kern_qsa_attn_decode_kvt[3];  /* [FC_KV_*]: [0] unused, f16, Q8_0; NULL when the
+    CUfunction kern_qsa_attn_decode_kvt[5];  /* [FC_KV_*]: [0] unused, f16, Q8_0; NULL when the
                                                 PTX predates them */
     CUfunction kern_qsa_kv_append_kvt;
 
@@ -683,7 +683,7 @@ struct fc_cuda_ctx {
     CUfunction kern_qsa_pf_score;
     CUfunction kern_qsa_pf_topk;
     CUfunction kern_qsa_pf_attn;
-    CUfunction kern_qsa_pf_attn_kvt[4];      /* [FC_KV_*]: [0] unused, f16, Q8_0, Q4 (or NULL) */
+    CUfunction kern_qsa_pf_attn_kvt[5];      /* [FC_KV_*]: [0] unused, f16, Q8_0, Q4, Q8W (or NULL) */
     CUfunction kern_ssm_gated_norm_gate;   /* optional: silu or sigmoid gate */
 };
 
@@ -1391,11 +1391,12 @@ static void fc_ctx_load_kernels(fc_cuda_ctx *ctx)
             fprintf(stderr, "[fc_cuda] QSA decode PTX load failed (kernels unavailable)\n");
         else {   /* the f16 / Q8_0 KV kernels: optional, absent from an older PTX */
             const char *kvt_names[] = { "fc_qsa_attn_decode_f16", "fc_qsa_attn_decode_q8",
-                                        "fc_qsa_kv_append_kvt" };
+                                        "fc_qsa_kv_append_kvt", "fc_qsa_attn_decode_q8w" };
             CUfunction *kvt_funcs[] = { &ctx->kern_qsa_attn_decode_kvt[FC_KV_F16],
                                         &ctx->kern_qsa_attn_decode_kvt[FC_KV_Q8],
-                                        &ctx->kern_qsa_kv_append_kvt };
-            for (int i = 0; i < 3; i++)
+                                        &ctx->kern_qsa_kv_append_kvt,
+                                        &ctx->kern_qsa_attn_decode_kvt[FC_KV_Q8W] };
+            for (int i = 0; i < 4; i++)
                 if (p_cuModuleGetFunction(kvt_funcs[i], ctx->mod_qsa, kvt_names[i]) != CUDA_SUCCESS)
                     *kvt_funcs[i] = NULL;
         }
@@ -1413,11 +1414,12 @@ static void fc_ctx_load_kernels(fc_cuda_ctx *ctx)
                     "(kernels unavailable)\n");
         else {   /* the f16 / Q8_0 KV variants: optional, absent from an older PTX */
             const char *kvt_names[] = { "fc_qsa_pf_attn_f16", "fc_qsa_pf_attn_q8",
-                                        "fc_qsa_pf_attn_q4" };
+                                        "fc_qsa_pf_attn_q4", "fc_qsa_pf_attn_q8w" };
             CUfunction *kvt_funcs[] = { &ctx->kern_qsa_pf_attn_kvt[FC_KV_F16],
                                         &ctx->kern_qsa_pf_attn_kvt[FC_KV_Q8],
-                                        &ctx->kern_qsa_pf_attn_kvt[FC_KV_Q4] };
-            for (int i = 0; i < 3; i++)
+                                        &ctx->kern_qsa_pf_attn_kvt[FC_KV_Q4],
+                                        &ctx->kern_qsa_pf_attn_kvt[FC_KV_Q8W] };
+            for (int i = 0; i < 4; i++)
                 if (p_cuModuleGetFunction(kvt_funcs[i], ctx->mod_qsa_pf, kvt_names[i]) != CUDA_SUCCESS)
                     *kvt_funcs[i] = NULL;
         }
@@ -7523,9 +7525,9 @@ int fc_qsa_pf_attn_q4_ctx(fc_cuda_ctx *ctx, const fc_qsa_shape *s, fc_buffer *q,
     const size_t row_bytes = fc_kv_row_bytes(s->kv_type, head_dim);
     const size_t cache_bytes = (size_t)s->n_head_kv * max_seq * row_bytes;
     CUfunction fn = s->kv_type == FC_KV_FP32 ? ctx->kern_qsa_pf_attn
-                    : s->kv_type >= FC_KV_F16 && s->kv_type <= FC_KV_Q4
+                    : s->kv_type >= FC_KV_F16 && s->kv_type <= FC_KV_Q8W
                         ? ctx->kern_qsa_pf_attn_kvt[s->kv_type] : NULL;
-    const int q4 = s->kv_type == FC_KV_Q4;
+    const int q4 = FC_KV_SHADOWED(s->kv_type);   /* the shadow arguments */
     const size_t sink_bytes = (size_t)s->n_head_kv * FC_KVQ4_SINKMAX_HOST * head_dim * 2;
     const size_t win_bytes = (size_t)s->n_head_kv * FC_KVQ4_WMAX_HOST * head_dim * 2;
     if (!fn || row_bytes == 0 || !fc_qsa_pf_buf_holds(q, (size_t)(row0 + nrows) * row_elems) ||
@@ -7557,7 +7559,7 @@ int fc_qsa_prefill_chunk_ctx(fc_cuda_ctx *ctx, const fc_qsa_shape *s,
                              const fc_qsa_prefill_bufs *b, int pos0, int npos)
 {
     if (!s || !b || npos <= 0 || b->scratch_rows <= 0 ||
-        (s->kv_type == FC_KV_Q4 && npos > FC_QSA_Q4_MAX_ROWS(s->win)))
+        (FC_KV_SHADOWED(s->kv_type) && npos > FC_QSA_Q4_MAX_ROWS(s->win)))
         return -1;
     if (fc_qsa_pf_pool_ctx(ctx, s, b->raw, b->tail, b->pool, b->k_norm, b->rope_freq, pos0,
                            npos) != 0)
@@ -8468,8 +8470,28 @@ int fc_qsa_attn_decode_q4_ctx(fc_cuda_ctx *ctx, fc_buffer *q, fc_buffer *z,
                               int budget_blocks, int split_len, int sink, int win,
                               float scale)
 {
+    return fc_qsa_attn_decode_sw_ctx(ctx, q, z, k_cache, v_cache, k_sink, v_sink, k_win, v_win,
+                                     sel, pos, m_scr, l_scr, acc_scr, out, n_head, n_head_kv,
+                                     head_dim, max_seq, cr, budget_blocks, split_len, sink, win,
+                                     scale, FC_KV_Q4);
+}
+
+int fc_qsa_attn_decode_sw_ctx(fc_cuda_ctx *ctx, fc_buffer *q, fc_buffer *z,
+                              fc_buffer *k_cache, fc_buffer *v_cache, fc_buffer *k_sink,
+                              fc_buffer *v_sink, fc_buffer *k_win, fc_buffer *v_win,
+                              fc_buffer *sel, fc_buffer *pos, fc_buffer *m_scr,
+                              fc_buffer *l_scr, fc_buffer *acc_scr, fc_buffer *out,
+                              int n_head, int n_head_kv, int head_dim, int max_seq, int cr,
+                              int budget_blocks, int split_len, int sink, int win,
+                              float scale, int kv_type)
+{
     if (!fc_qsa_decode_available_ctx(ctx) || !q || !z || !k_cache || !v_cache || !k_sink ||
-        !v_sink || !k_win || !v_win || !sel || !pos || !m_scr || !l_scr || !acc_scr || !out)
+        !v_sink || !k_win || !v_win || !sel || !pos || !m_scr || !l_scr || !acc_scr || !out ||
+        !FC_KV_SHADOWED(kv_type))
+        return -1;
+    CUfunction fn = kv_type == FC_KV_Q4 ? ctx->kern_qsa_attn_decode_q4
+                                        : ctx->kern_qsa_attn_decode_kvt[FC_KV_Q8W];
+    if (!fn)
         return -1;
     int splits = fc_qsa_attn_check(n_head, n_head_kv, head_dim, cr, budget_blocks, split_len);
     if (splits < 0)
@@ -8479,9 +8501,9 @@ int fc_qsa_attn_decode_q4_ctx(fc_cuda_ctx *ctx, fc_buffer *q, fc_buffer *z,
                      &k_win->dptr, &v_win->dptr, &sel->dptr, &pos->dptr, &m_scr->dptr,
                      &l_scr->dptr, &acc_scr->dptr, &groups, &head_dim, &max_seq, &cr,
                      &budget_blocks, &split_len, &sink, &win, &scale };
-    if (fc_qsa_launch(ctx, ctx->kern_qsa_attn_decode_q4, "qsa_attn_decode_q4",
+    if (fc_qsa_launch(ctx, fn, "qsa_attn_decode_sw",
                       (unsigned int)splits, (unsigned int)n_head_kv, (unsigned int)head_dim,
-                      fc_qsa_attn_shared_bytes(groups, head_dim, 1), args) != 0)
+                      fc_qsa_attn_shared_bytes(groups, head_dim, kv_type == FC_KV_Q4), args) != 0)
         return -1;
     if (fc_ctx_enter(ctx) != 0)
         return -1;
@@ -8511,7 +8533,7 @@ size_t fc_kv_row_bytes(int kv_type, int head_dim)
         return (size_t)head_dim * 4;
     if (kv_type == FC_KV_F16)
         return (size_t)head_dim * 2;
-    if (kv_type == FC_KV_Q8 && head_dim % 32 == 0)
+    if ((kv_type == FC_KV_Q8 || kv_type == FC_KV_Q8W) && head_dim % 32 == 0)
         return (size_t)head_dim / 32 * 34;
     if (kv_type == FC_KV_Q4 && head_dim % 32 == 0)
         return (size_t)head_dim / 32 * 18;
@@ -8527,7 +8549,8 @@ int fc_qsa_kv_available_ctx(fc_cuda_ctx *ctx, int kv_type)
     if (kv_type == FC_KV_Q4)
         return ctx->kern_attn_kv_append_q4 && fc_qsa_prefill_available_ctx(ctx) &&
                ctx->kern_qsa_pf_attn_kvt[FC_KV_Q4];
-    if ((kv_type != FC_KV_F16 && kv_type != FC_KV_Q8) || !fc_qsa_prefill_available_ctx(ctx))
+    if ((kv_type != FC_KV_F16 && kv_type != FC_KV_Q8 && kv_type != FC_KV_Q8W) ||
+        !fc_qsa_prefill_available_ctx(ctx))
         return 0;
     return ctx->kern_qsa_kv_append_kvt && ctx->kern_qsa_attn_decode_kvt[kv_type] &&
            ctx->kern_qsa_pf_attn_kvt[kv_type];
@@ -8537,6 +8560,25 @@ int fc_qsa_kv_append_ctx(fc_cuda_ctx *ctx, fc_buffer *k_new, fc_buffer *v_new,
                          fc_buffer *k_cache, fc_buffer *v_cache, int n_head_kv, int head_dim,
                          int max_seq, int pos0, int npos, int kv_type)
 {
+    if (kv_type == FC_KV_Q8W)   /* needs its shadow */
+        return -1;
+    return fc_qsa_kv_append_sw_ctx(ctx, k_new, v_new, k_cache, v_cache, NULL, NULL, NULL, NULL,
+                                   n_head_kv, head_dim, max_seq, pos0, npos, 0, 0, kv_type);
+}
+
+int fc_qsa_kv_append_sw_ctx(fc_cuda_ctx *ctx, fc_buffer *k_new, fc_buffer *v_new,
+                            fc_buffer *k_cache, fc_buffer *v_cache, fc_buffer *k_sink,
+                            fc_buffer *v_sink, fc_buffer *k_win, fc_buffer *v_win, int n_head_kv,
+                            int head_dim, int max_seq, int pos0, int npos, int sink, int win,
+                            int kv_type)
+{
+    const int sw = kv_type == FC_KV_Q8W;
+    const size_t sink_bytes = (size_t)n_head_kv * FC_KVQ4_SINKMAX_HOST * (size_t)head_dim * 2;
+    const size_t win_bytes = (size_t)n_head_kv * FC_KVQ4_WMAX_HOST * (size_t)head_dim * 2;
+    if (sw && (!k_sink || !v_sink || !k_win || !v_win || k_sink->size < sink_bytes ||
+               v_sink->size < sink_bytes || k_win->size < win_bytes || v_win->size < win_bytes ||
+               sink < 0 || sink > FC_KVQ4_SINKMAX_HOST || win < 0 || win > FC_KVQ4_WMAX_HOST))
+        return -1;
     const size_t row_bytes = fc_kv_row_bytes(kv_type, head_dim);
     const size_t cache_bytes = (size_t)n_head_kv * (size_t)max_seq * row_bytes;
     const size_t in_bytes = (size_t)npos * (size_t)n_head_kv * (size_t)head_dim * 4;
@@ -8554,8 +8596,11 @@ int fc_qsa_kv_append_ctx(fc_cuda_ctx *ctx, fc_buffer *k_new, fc_buffer *v_new,
     }
     if (!ctx->kern_qsa_kv_append_kvt)
         return -1;
-    void *args[] = { &k_new->dptr, &v_new->dptr, &k_cache->dptr, &v_cache->dptr, &n_head_kv,
-                     &head_dim, &max_seq, &pos0, &kv_type };
+    CUdeviceptr none = 0;
+    void *args[] = { &k_new->dptr, &v_new->dptr, &k_cache->dptr, &v_cache->dptr,
+                     sw ? &k_sink->dptr : &none, sw ? &v_sink->dptr : &none,
+                     sw ? &k_win->dptr : &none, sw ? &v_win->dptr : &none, &n_head_kv,
+                     &head_dim, &max_seq, &pos0, &sink, &win, &kv_type };
     if (fc_ctx_enter(ctx) != 0)
         return -1;
     CUresult err = fcw_cuLaunchKernel(ctx->kern_qsa_kv_append_kvt, (unsigned int)npos,

@@ -32,7 +32,8 @@
  *            Q4 (fc_attn_kv_append_q4_ctx per chunk, as a forward appends): the Q4 body byte-
  *            identical to the host's quantizer; the reference reads key s of the query at p from
  *            fp16 when s < sink or s > p - win, else from the Q4 body (the decode rule); chunks
- *            longer than FC_QSA_Q4_MAX_ROWS(win) are refused
+ *            longer than FC_QSA_Q4_MAX_ROWS(win) are refused. Q8W (fc_qsa_kv_append_sw_ctx per
+ *            chunk): the same with a Q8_0 body
  * RED arms (each must FAIL): reversed tie rule, one wrong selected block, the raw-key
  * ring dropped between chunks, a 1-ulp pooled key, the silu gate against sigmoid.
  *
@@ -334,7 +335,7 @@ static void ref_attend_row(const layer *L, int p, float *o) {
         const float *qh = L->q + ((size_t)p * s->n_head + h) * hd;
         float mx = -FLT_MAX;
         for (int j = 0; j < n_sel; j++) {
-            const int sh = s->kv_type == FC_KV_Q4 &&
+            const int sh = FC_KV_SHADOWED(s->kv_type) &&
                            (tok[j] < s->sink || (s->win > 0 && tok[j] > p - s->win));
             const float *kk = (sh ? L->kh : L->kq) + ((size_t)tok[j] * nkv + g) * hd;
             float dot = 0.0f;
@@ -351,7 +352,7 @@ static void ref_attend_row(const layer *L, int p, float *o) {
         float *oh = o + (size_t)h * hd;
         memset(oh, 0, (size_t)hd * sizeof(*oh));
         for (int j = 0; j < n_sel; j++) {
-            const int sh = s->kv_type == FC_KV_Q4 &&
+            const int sh = FC_KV_SHADOWED(s->kv_type) &&
                            (tok[j] < s->sink || (s->win > 0 && tok[j] > p - s->win));
             const float *vv = (sh ? L->vh : L->vq) + ((size_t)tok[j] * nkv + g) * hd;
             for (int i = 0; i < hd; i++)
@@ -443,7 +444,7 @@ static layer *layer_new(const fc_qsa_shape *s, int n) {
             }
         }
     }
-    if (s->kv_type == FC_KV_Q4) {
+    if (FC_KV_SHADOWED(s->kv_type)) {
         L->kh = malloc((size_t)n * kvrow * sizeof(float));
         L->vh = malloc((size_t)n * kvrow * sizeof(float));
         for (size_t i = 0; i < (size_t)n * kvrow; i++) {
@@ -539,7 +540,7 @@ static gpu *gpu_new(fc_cuda_ctx *ctx, const layer *L, int max_chunk, int scratch
     if (s->kv_type == FC_KV_FP32) {
         g->kc = up(ctx, kc, cache * 4);
         g->vc = up(ctx, vc, cache * 4);
-    } else if (s->kv_type == FC_KV_Q4) {   /* appended per chunk in gpu_run */
+    } else if (FC_KV_SHADOWED(s->kv_type)) {   /* appended per chunk in gpu_run */
         const size_t rb = fc_kv_row_bytes(s->kv_type, s->head_dim);
         g->kc = up(ctx, NULL, (size_t)s->n_head_kv * s->max_seq * rb);
         g->vc = up(ctx, NULL, (size_t)s->n_head_kv * s->max_seq * rb);
@@ -589,6 +590,23 @@ static void gpu_free(gpu *g) {
     free(g);
 }
 
+/* Q4 / Q8W: append rows pos0 .. pos0 + npos - 1 (body + fp16 shadow), as a forward does. */
+static void append_rows(gpu *g, const layer *L, int pos0, int npos) {
+    const fc_qsa_shape *s = &L->s;
+    const size_t off = (size_t)pos0 * s->n_head_kv * s->head_dim * 4;
+    fc_buffer *kn = fc_buffer_offset_view(g->knew, off), *vn = fc_buffer_offset_view(g->vnew, off);
+    if (s->kv_type == FC_KV_Q4)
+        fc_attn_kv_append_q4_ctx(g->ctx, kn, vn, g->kc, g->vc, g->ks, g->vs, g->kw, g->vw,
+                                 s->n_head_kv, s->head_dim, s->max_seq, pos0, npos, s->sink,
+                                 s->win);
+    else
+        check(fc_qsa_kv_append_sw_ctx(g->ctx, kn, vn, g->kc, g->vc, g->ks, g->vs, g->kw, g->vw,
+                                      s->n_head_kv, s->head_dim, s->max_seq, pos0, npos, s->sink,
+                                      s->win, s->kv_type) == 0, "kv append (shadow) launch");
+    fc_buffer_free_view(kn);
+    fc_buffer_free_view(vn);
+}
+
 /* Run the sequence through in chunks of `chunk`; pool_out/tail_out/out_out get the end
  * state. drop_ring: zero the raw-key ring before every chunk (red arm). */
 static int gpu_run(gpu *g, const layer *L, int chunk, int drop_ring, unsigned char *pool_out,
@@ -611,15 +629,8 @@ static int gpu_run(gpu *g, const layer *L, int chunk, int drop_ring, unsigned ch
         fc_buffer_from_cpu_n(g->raw, L->raw + (size_t)pos0 * D, (size_t)npos * D * 4);
         fc_buffer_from_cpu_n(g->qi, L->qi_raw + (size_t)pos0 * HD, (size_t)npos * HD * 4);
         fc_buffer_from_cpu_n(g->q, L->q + (size_t)pos0 * qrow, (size_t)npos * qrow * 4);
-        if (s->kv_type == FC_KV_Q4) {   /* this chunk's rows, as a forward appends them */
-            const size_t off = (size_t)pos0 * s->n_head_kv * s->head_dim * 4;
-            fc_buffer *kn = fc_buffer_offset_view(g->knew, off), *vn = fc_buffer_offset_view(g->vnew, off);
-            fc_attn_kv_append_q4_ctx(g->ctx, kn, vn, g->kc, g->vc, g->ks, g->vs, g->kw, g->vw,
-                                     s->n_head_kv, s->head_dim, s->max_seq, pos0, npos, s->sink,
-                                     s->win);
-            fc_buffer_free_view(kn);
-            fc_buffer_free_view(vn);
-        }
+        if (FC_KV_SHADOWED(s->kv_type))   /* this chunk's rows, as a forward appends them */
+            append_rows(g, L, pos0, npos);
         const double t0 = now_ms();
         rc = fc_qsa_prefill_chunk_ctx(g->ctx, s, &b, pos0, npos);
         fc_sync_ctx(g->ctx);
@@ -632,19 +643,15 @@ static int gpu_run(gpu *g, const layer *L, int chunk, int drop_ring, unsigned ch
     return rc;
 }
 
-/* Q4: append rows p - win + 1 .. p again (the same body bytes; the window ring takes them back)
- * so a single-row attention at p reads its own window after a run past the ring's WMAX rows. */
+/* Q4 / Q8W: append rows p - win + 1 .. p again (the same body bytes; the window ring takes them
+ * back) so a single-row attention at p reads its own window after a run past the ring's WMAX
+ * rows. */
 static void q4_window_at(gpu *g, const layer *L, int p) {
     const fc_qsa_shape *s = &L->s;
-    if (s->kv_type != FC_KV_Q4)
+    if (!FC_KV_SHADOWED(s->kv_type))
         return;
     const int lo = p - s->win + 1 > 0 ? p - s->win + 1 : 0;
-    const size_t off = (size_t)lo * s->n_head_kv * s->head_dim * 4;
-    fc_buffer *kn = fc_buffer_offset_view(g->knew, off), *vn = fc_buffer_offset_view(g->vnew, off);
-    fc_attn_kv_append_q4_ctx(g->ctx, kn, vn, g->kc, g->vc, g->ks, g->vs, g->kw, g->vw, s->n_head_kv,
-                             s->head_dim, s->max_seq, lo, p - lo + 1, s->sink, s->win);
-    fc_buffer_free_view(kn);
-    fc_buffer_free_view(vn);
+    append_rows(g, L, lo, p - lo + 1);
 }
 
 static float max_rel(const float *a, const float *ref, size_t n) {
@@ -693,12 +700,12 @@ static void test_layer(fc_cuda_ctx *ctx, const char *name, const fc_qsa_shape *s
 
     /* one shot vs the reference (Q4: chunks of the most rows the window ring allows, after
      * a longer chunk is refused) */
-    const int one = s->kv_type == FC_KV_Q4 ? FC_QSA_Q4_MAX_ROWS(s->win) : n;
-    if (s->kv_type == FC_KV_Q4 && one < n)
-        check(gpu_run(g, L, one + 1, 0, pool1, tail1, out1) != 0, "Q4 chunk past the ring refused");
+    const int one = FC_KV_SHADOWED(s->kv_type) ? FC_QSA_Q4_MAX_ROWS(s->win) : n;
+    if (FC_KV_SHADOWED(s->kv_type) && one < n)
+        check(gpu_run(g, L, one + 1, 0, pool1, tail1, out1) != 0, "chunk past the window ring refused");
     check(gpu_run(g, L, one, 0, pool1, tail1, out1) == 0, "one-shot launch");
     printf("%s one shot n=%d (chunk %d): %.1f ms in kernels\n", name, n, one, g_kernel_ms);
-    if (s->kv_type == FC_KV_Q4) {   /* the Q4 body vs the host's quantizer */
+    if (FC_KV_SHADOWED(s->kv_type)) {   /* the Q4 / Q8_0 body vs the host's quantizer */
         const size_t rb = fc_kv_row_bytes(s->kv_type, s->head_dim);
         unsigned char *got = malloc((size_t)s->n_head_kv * s->max_seq * rb);
         int bad = 0;
@@ -709,8 +716,9 @@ static void test_layer(fc_cuda_ctx *ctx, const char *name, const fc_qsa_shape *s
                     bad += memcmp(got + ((size_t)h * s->max_seq + t) * rb,
                                   (kv ? L->vb : L->kb) + ((size_t)t * s->n_head_kv + h) * rb, rb) != 0;
         }
-        printf("%s Q4 body: %d of %d rows differ from the host's\n", name, bad, 2 * n * s->n_head_kv);
-        check(bad == 0, "Q4 body rows differ from the host's");
+        printf("%s %s body: %d of %d rows differ from the host's\n", name,
+               s->kv_type == FC_KV_Q4 ? "Q4" : "Q8_0", bad, 2 * n * s->n_head_kv);
+        check(bad == 0, "body rows differ from the host's");
         free(got);
     }
     /* Unrotated dims follow the reference op for op: bitwise. Rotated dims carry the
@@ -1034,15 +1042,19 @@ int main(void) {
     real4.sink = 4;
     real4.win = 128;
     const int q4_chunks[] = { 64, 7 };
+    fc_qsa_shape tiny8w = tiny4, real8w = real4;   /* Q8_0 body + the same shadow */
+    tiny8w.kv_type = real8w.kv_type = FC_KV_Q8W;
     if (!fc_qsa_kv_available_ctx(ctx, FC_KV_F16) || !fc_qsa_kv_available_ctx(ctx, FC_KV_Q8) ||
-        !fc_qsa_kv_available_ctx(ctx, FC_KV_Q4))
-        check(0, "f16 / Q8_0 / Q4 KV kernels missing from the PTX");
+        !fc_qsa_kv_available_ctx(ctx, FC_KV_Q4) || !fc_qsa_kv_available_ctx(ctx, FC_KV_Q8W))
+        check(0, "f16 / Q8_0 / Q4 / Q8W KV kernels missing from the PTX");
     else {
         test_layer(ctx, "tiny-kv8", &tiny8, 66, tiny_chunks, 4, 16);
         test_layer(ctx, "qwen4-kv16", &real16, 4502, kv_chunks, 2, 256);
         test_layer(ctx, "qwen4-kv8", &real8, 4502, kv_chunks, 2, 256);
         test_layer(ctx, "tiny-kv4", &tiny4, 66, tiny_chunks, 4, 16);
         test_layer(ctx, "qwen4-kv4", &real4, 4502, q4_chunks, 2, 256);
+        test_layer(ctx, "tiny-kv8w", &tiny8w, 66, tiny_chunks, 4, 16);
+        test_layer(ctx, "qwen4-kv8w", &real8w, 4502, q4_chunks, 2, 256);
     }
     test_topk_rows(ctx, 3000, 1, 1);
     test_topk_rows(ctx, 3000, 0, 1);

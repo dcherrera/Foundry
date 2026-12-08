@@ -46,7 +46,8 @@
  *   fc_qsa_attn_decode_q4  grid (splits, n_head_kv), block head_dim (multiple of 32, <= 256,
  *     >= 16 * G);
  *     (or fc_qsa_attn_decode / _f16 / _q8 on an fp32 / f16 / Q8_0 cache, kv_format.cuh,
- *     written by fc_qsa_kv_append_kvt for f16 and Q8_0)
+ *     written by fc_qsa_kv_append_kvt for f16 and Q8_0; _q8w on a Q8_0 body with Q4's fp16
+ *     sink / window shadow, both written by fc_qsa_kv_append_kvt for FC_KV_Q8W)
  *     splits * split_len >= budget_blocks * cr + cr - 1, split_len a multiple of 16;
  *     dynamic shared = 4 * (G*hd + 32*G + 3*G + 16 + 16*ceil(row_bytes/4)) bytes, G = n_head /
  *     n_head_kv, row_bytes = hd/32*18 on Q4 and 0 on fp32 (q group, scores + probs, m/l/corr,
@@ -86,9 +87,11 @@
 /* Rounds of 32-bit V words a tile stages per thread: 16 rows of head_dim * 18 / 32 bytes over
  * head_dim threads is 2.25 words each. */
 #define FC_QSA_VSTAGE_ROUNDS  3
-/* KV format of the attention template: FC_KV_FP32 / FC_KV_F16 / FC_KV_Q8 (kv_format.cuh), or
- * the 4-bit cache with its fp16 shadow (kvq4_format.cuh). */
+/* KV format of the attention template: FC_KV_FP32 / FC_KV_F16 / FC_KV_Q8 (kv_format.cuh), the
+ * 4-bit cache with its fp16 shadow (kvq4_format.cuh), or FC_KV_Q8W: the Q8_0 body with the same
+ * shadow. */
 #define FC_QSA_KT_Q4          3
+#define FC_QSA_SHADOWED(KT)   ((KT) == FC_QSA_KT_Q4 || (KT) == FC_KV_Q8W)
 
 __device__ __forceinline__ float fc_qsa_warp_sum(float v) {
     for (int off = 16; off > 0; off >>= 1)
@@ -169,13 +172,13 @@ __device__ __forceinline__ int fc_qsa_row_of(int j, int dense, const int *sel, i
     return tail0 + (j - n_sel_tok);
 }
 
-/* K or V element e of token row r from the Q4 cache with its fp16 shadow, or from an fp32 /
- * f16 / Q8 cache. Rows are [max_seq][row_bytes] per head. */
+/* K or V element e of token row r from the Q4 or Q8W cache with its fp16 shadow, or from an
+ * fp32 / f16 / Q8 cache. Rows are [max_seq][row_bytes] per head. */
 template <int KT>
 __device__ __forceinline__ float fc_qsa_kv_elem(const void *cache, const __half *sink_buf,
                                                 const __half *win_buf, int r, int e, int hd,
                                                 int cur_pos, int sink, int win) {
-    if (KT != FC_QSA_KT_Q4)
+    if (!FC_QSA_SHADOWED(KT))
         return fc_kv_elem<KT>(cache, (size_t)r, e, hd);
 #ifndef FC_QSA_RED_NO_SHADOW
     if (r < sink)
@@ -183,6 +186,8 @@ __device__ __forceinline__ float fc_qsa_kv_elem(const void *cache, const __half 
     if (win > 0 && r > cur_pos - win)
         return __half2float(win_buf[(size_t)(r % FC_KVQ4_WMAX) * hd + e]);
 #endif
+    if (KT == FC_KV_Q8W)
+        return fc_kv_elem<FC_KV_Q8W>(cache, (size_t)r, e, hd);
     return fc_kvq4_dequant_elem((const unsigned char *)cache +
                                     (size_t)r * fc_kvq4_row_bytes(hd), e);
 }
@@ -194,8 +199,8 @@ __device__ __forceinline__ void fc_qsa_k_lane_chunk(const void *k_head, const __
                                                     const __half *win_buf, int r, int lane,
                                                     int chunk, int hd, int cur_pos, int sink,
                                                     int win, float *kreg) {
-    const bool Q4 = KT == FC_QSA_KT_Q4;
-    if (!Q4) {
+    const bool Q4 = KT == FC_QSA_KT_Q4, SH = FC_QSA_SHADOWED(KT);
+    if (!SH) {
 #pragma unroll
         for (int i = 0; i < FC_KVQ4_LANE_CHUNK_MAX; i++)
             if (i < chunk)
@@ -204,14 +209,21 @@ __device__ __forceinline__ void fc_qsa_k_lane_chunk(const void *k_head, const __
     }
     const __half *shadow = NULL;
 #ifndef FC_QSA_RED_NO_SHADOW
-    if (Q4 && r < sink)
+    if (r < sink)
         shadow = sink_buf + (size_t)r * hd;
-    else if (Q4 && win > 0 && r > cur_pos - win)
+    else if (win > 0 && r > cur_pos - win)
         shadow = win_buf + (size_t)(r % FC_KVQ4_WMAX) * hd;
 #endif
     if (Q4 && !shadow) {
         fc_kvq4_dequant_lane_chunk((const unsigned char *)k_head +
                                        (size_t)r * fc_kvq4_row_bytes(hd), lane, chunk, kreg);
+        return;
+    }
+    if (!shadow) {   /* Q8W body */
+#pragma unroll
+        for (int i = 0; i < FC_KVQ4_LANE_CHUNK_MAX; i++)
+            if (i < chunk)
+                kreg[i] = fc_kv_elem<FC_KV_Q8W>(k_head, (size_t)r, lane + i * FC_QSA_DOT_LANES, hd);
         return;
     }
 #pragma unroll
@@ -246,7 +258,7 @@ __device__ void fc_qsa_attn_decode_body(const float *q, const void *k_cache,
     const int G = kv_groups, hd = head_dim;
     const int j_lo = split * split_len;
     const int j_hi = min(n_rows, j_lo + split_len);
-    const bool Q4 = KT == FC_QSA_KT_Q4;
+    const bool Q4 = KT == FC_QSA_KT_Q4, SH = FC_QSA_SHADOWED(KT);
     const int row_bytes = Q4 ? fc_kvq4_row_bytes(hd) : 0;
     const int row_words = row_bytes / 4;
     const int vstage = Q4 && (row_bytes & 3) == 0;
@@ -281,10 +293,10 @@ __device__ void fc_qsa_attn_decode_body(const float *q, const void *k_cache,
     const size_t row_size = Q4 ? (size_t)row_bytes : (size_t)fc_kv_row_bytes(KT, hd);
     const void *k_head = (const char *)k_cache + head_rows * row_size;
     const void *v_head = (const char *)v_cache + head_rows * row_size;
-    const __half *k_sink_h = Q4 ? k_sink + (size_t)kvh * FC_KVQ4_SINKMAX * hd : NULL;
-    const __half *v_sink_h = Q4 ? v_sink + (size_t)kvh * FC_KVQ4_SINKMAX * hd : NULL;
-    const __half *k_win_h = Q4 ? k_win + (size_t)kvh * FC_KVQ4_WMAX * hd : NULL;
-    const __half *v_win_h = Q4 ? v_win + (size_t)kvh * FC_KVQ4_WMAX * hd : NULL;
+    const __half *k_sink_h = SH ? k_sink + (size_t)kvh * FC_KVQ4_SINKMAX * hd : NULL;
+    const __half *v_sink_h = SH ? v_sink + (size_t)kvh * FC_KVQ4_SINKMAX * hd : NULL;
+    const __half *k_win_h = SH ? k_win + (size_t)kvh * FC_KVQ4_WMAX * hd : NULL;
+    const __half *v_win_h = SH ? v_win + (size_t)kvh * FC_KVQ4_WMAX * hd : NULL;
     const int ky = tid / FC_QSA_DOT_LANES, lane = tid % FC_QSA_DOT_LANES;
     const int keys_per_pass = blockDim.x / FC_QSA_DOT_LANES, chunk = hd / FC_QSA_DOT_LANES;
     /* Element tid of a staged Q4 row: its block's scale and its code byte / nibble. */
@@ -693,6 +705,20 @@ __global__ void fc_qsa_attn_decode_q4(const float *q, const unsigned char *k_cac
                                   cr, budget_blocks, split_len, sink, win, scale);
 }
 
+/* As fc_qsa_attn_decode_q4 with a Q8_0 body (FC_KV_Q8W: kv_format.cuh rows) under the same fp16
+ * sink / window shadow (caches as fc_qsa_kv_append_kvt writes them for FC_KV_Q8W). */
+__global__ void fc_qsa_attn_decode_q8w(const float *q, const void *k_cache, const void *v_cache,
+                                       const __half *k_sink, const __half *v_sink,
+                                       const __half *k_win, const __half *v_win, const int *sel,
+                                       const int *pos, float *m_out, float *l_out,
+                                       float *acc_out, int kv_groups, int head_dim, int max_seq,
+                                       int cr, int budget_blocks, int split_len, int sink,
+                                       int win, float scale) {
+    fc_qsa_attn_decode_body<FC_KV_Q8W>(q, k_cache, v_cache, k_sink, v_sink, k_win, v_win, sel,
+                                       pos, m_out, l_out, acc_out, kv_groups, head_dim, max_seq,
+                                       cr, budget_blocks, split_len, sink, win, scale);
+}
+
 /* As fc_qsa_attn_decode_q4 over an fp32 cache [n_head_kv][max_seq][head_dim]. */
 __global__ void fc_qsa_attn_decode(const float *q, const float *k_cache, const float *v_cache,
                                    const int *sel, const int *pos, float *m_out, float *l_out,
@@ -726,15 +752,18 @@ __global__ void fc_qsa_attn_decode_q8(const float *q, const void *k_cache, const
 }
 
 /*
- * Append n K/V rows to an f16 or Q8_0 cache (kv_format.cuh). k_new, v_new: fp32
+ * Append n K/V rows to an f16, Q8_0 or Q8W cache (kv_format.cuh). k_new, v_new: fp32
  * [n][n_head_kv][head_dim] (post q/k norm + RoPE; V as projected); row t lands at position
  * pos0 + t of caches [n_head_kv][max_seq][row_bytes]. Grid (n, n_head_kv, 2: K then V), block
  * head_dim threads (a multiple of 32, <= 1024), dynamic shared head_dim floats. Q8: warp w
- * quantizes block w of the row.
+ * quantizes block w of the row. Q8W also writes the fp16 shadow as fc_attn_kv_append_q4 does:
+ * the sink rows [n_head_kv][FC_KVQ4_SINKMAX][head_dim] for positions < sink, and the window ring
+ * [n_head_kv][FC_KVQ4_WMAX][head_dim] at slot pos % WMAX when win > 0.
  */
 __global__ void fc_qsa_kv_append_kvt(const float *k_new, const float *v_new, void *k_cache,
-                                     void *v_cache, int n_head_kv, int head_dim, int max_seq,
-                                     int pos0, int kv_type) {
+                                     void *v_cache, __half *k_sink, __half *v_sink,
+                                     __half *k_win, __half *v_win, int n_head_kv, int head_dim,
+                                     int max_seq, int pos0, int sink, int win, int kv_type) {
     extern __shared__ float row[];
     const int t = blockIdx.x, h = blockIdx.y, e = threadIdx.x;
     const float *src = (blockIdx.z ? v_new : k_new) + ((size_t)t * n_head_kv + h) * head_dim;
@@ -742,6 +771,15 @@ __global__ void fc_qsa_kv_append_kvt(const float *k_new, const float *v_new, voi
     unsigned char *dst = (unsigned char *)(blockIdx.z ? v_cache : k_cache) +
                          r * (size_t)fc_kv_row_bytes(kv_type, head_dim);
     const float x = src[e];
+    if (kv_type == FC_KV_Q8W) {
+        const int p = pos0 + t;
+        if (p < sink)
+            (blockIdx.z ? v_sink : k_sink)[((size_t)h * FC_KVQ4_SINKMAX + p) * head_dim + e] =
+                __float2half_rn(x);
+        if (win > 0)
+            (blockIdx.z ? v_win : k_win)[((size_t)h * FC_KVQ4_WMAX + p % FC_KVQ4_WMAX) * head_dim +
+                                         e] = __float2half_rn(x);
+    }
     if (kv_type == FC_KV_F16) {
 #ifdef FC_QSA_RED_KV16_TRUNC
         ((__half *)dst)[e] = __float2half_rz(x);
