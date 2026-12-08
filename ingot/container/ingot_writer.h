@@ -50,6 +50,15 @@ typedef void (*ingot_progress_fn)(void *ctx, uint64_t done, uint64_t total);
 typedef void (*ingot_entry_fn)(void *ctx, const ingot_entry *e, uint64_t v2_bytes,
                                uint64_t prefix_bytes);
 
+/** A tensor to code in mode 3 with row access (rows decode alone; FORMAT.md mode 3). */
+typedef struct {
+    const char *name;            /* tensor name */
+    uint32_t group_rows;         /* rows per one-lane group (0: 16) */
+    const uint64_t *counts;      /* its histograms from a count pass (ingot_qtensor_row_count over
+                                    the whole tensor), or NULL: counted here (a second read of
+                                    the tensor from a file; from a pipe, held in memory) */
+} ingot_row_access;
+
 typedef struct {
     int threads;
     ingot_base_set *base;        /* NULL: no delta modes */
@@ -82,6 +91,10 @@ typedef struct {
                                     expert's) */
     int expert_block_log2;       /* plain block size of per-expert (grouped) tensors, 10..18
                                     (0: 18); small blocks = short device decode chains */
+    const ingot_row_access *row_access; /* tensors coded with row access (gathered tables such
+                                    as embeddings): read a batch of blocks at a time, never held
+                                    whole when counts are given or the input is a file */
+    int row_access_count;
     ingot_entry_fn entry_done;   /* optional */
     void *entry_ctx;
     ingot_progress_fn progress;  /* optional */

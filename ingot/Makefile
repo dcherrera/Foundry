@@ -27,6 +27,7 @@ CONTAINER_SRC := container/ingot_header.c container/ingot_layout.c container/ing
 LIB_SRC := $(CORE_SRC) $(CODEC_SRC) $(CONTAINER_SRC)
 HEADERS := $(wildcard core/*.h codec/*.h container/*.h)
 TESTS := $(B)/test_ingot_rans $(B)/test_ingot_codec $(B)/test_ingot_container $(B)/test_ingot_red \
+         $(B)/test_ingot_rows \
          $(B)/test_ingot_quant $(B)/test_ingot_stream $(B)/test_ingot_kquant \
          $(B)/test_ingot_predict $(B)/test_ingot_predict_O0 $(B)/test_ingot_match \
          $(B)/test_ingot_match_O0 $(B)/test_ingot_roles
@@ -200,6 +201,7 @@ test: $(TESTS) $(B)/ingot $(B)/test_its_zstd $(B)/test_its_container $(B)/test_i
 	./$(B)/test_ingot_container
 	./$(B)/test_ingot_red
 	./$(B)/test_ingot_quant
+	./$(B)/test_ingot_rows
 	./$(B)/test_ingot_stream
 	./$(B)/test_ingot_kquant
 	./$(B)/test_ingot_predict

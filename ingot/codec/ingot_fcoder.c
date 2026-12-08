@@ -10,6 +10,7 @@
  */
 #include "ingot_fcoder.h"
 
+#include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -127,6 +128,10 @@ int ingot_fc_tables_read(const ingot_fc_model *m, const uint8_t *src, uint64_t a
     return 0;
 }
 
+const ingot_rans_table *ingot_fc_tables_get(const ingot_fc_tables *t, uint32_t ctx) {
+    return t && ctx < t->contexts ? &t->tables[ctx] : NULL;
+}
+
 void ingot_fc_tables_free(ingot_fc_tables *t) {
     if (!t)
         return;
@@ -140,12 +145,89 @@ void ingot_fc_tables_free(ingot_fc_tables *t) {
     free(t);
 }
 
+static ingot_rans_table UNIFORM[INGOT_FC_RAW_CHUNK + 1];
+static pthread_once_t UNIFORM_ONCE = PTHREAD_ONCE_INIT;
+
+static void build_uniform(void) {
+    for (unsigned k = 1; k <= INGOT_FC_RAW_CHUNK; k++) {
+        ingot_rans_table *t = &UNIFORM[k];
+        t->alphabet = 1u << k;
+        t->used = t->alphabet;
+        for (uint32_t s = 0; s < t->alphabet; s++) {
+            t->freq[s] = INGOT_RANS_TOTAL >> k;
+            t->start[s] = s * (INGOT_RANS_TOTAL >> k);
+        }
+    }
+}
+
+const ingot_rans_table *ingot_fc_uniform_table(unsigned bits) {
+    pthread_once(&UNIFORM_ONCE, build_uniform);
+    return bits >= 1 && bits <= INGOT_FC_RAW_CHUNK ? &UNIFORM[bits] : NULL;
+}
+
 void ingot_fc_begin_count(ingot_fcoder *c, const ingot_fc_model *m, uint64_t *counts) {
-    *c = (ingot_fcoder){.mode = INGOT_FC_COUNT, .counts = counts, .cell = m->cell};
+    *c = (ingot_fcoder){.mode = INGOT_FC_COUNT, .counts = counts, .cell = m->cell,
+                        .lane_mask = INGOT_RANS_LANES - 1};
 }
 
 void ingot_fc_begin_encode(ingot_fcoder *c, const ingot_fc_tables *t) {
-    *c = (ingot_fcoder){.mode = INGOT_FC_ENCODE, .tables = t->tables};
+    *c = (ingot_fcoder){.mode = INGOT_FC_ENCODE, .tables = t->tables,
+                        .lane_mask = INGOT_RANS_LANES - 1};
+}
+
+void ingot_fc_begin_count_row(ingot_fcoder *c, const ingot_fc_model *m, uint64_t *counts) {
+    ingot_fc_begin_count(c, m, counts);
+    c->lane_mask = 0;
+    c->raw_inline = 1;
+}
+
+void ingot_fc_begin_encode_row(ingot_fcoder *c, const ingot_fc_tables *t) {
+    ingot_fc_begin_encode(c, t);
+    c->lane_mask = 0;
+    c->raw_inline = 1;
+}
+
+int ingot_fc_finish_encode_row(ingot_fcoder *c, uint16_t **words, size_t *count) {
+    int rc = c->err;
+    uint16_t *out = NULL;
+    if (!rc && !(out = malloc((c->n + 2) * sizeof(*out))))
+        rc = -INGOT_ENOMEM;
+    uint32_t state = 0;
+    size_t emitted = 0;
+    if (!rc)
+        rc = ingot_rans_encode_lanes(c->syms, c->n, 1, &state, out + 2, &emitted);
+    ingot_fc_release(c);
+    if (rc) {
+        free(out);
+        return rc;
+    }
+    out[0] = (uint16_t)(state & 0xFFFFu);
+    out[1] = (uint16_t)(state >> 16);
+    *words = out;
+    *count = emitted + 2;
+    return 0;
+}
+
+void ingot_fc_begin_decode_row(ingot_fcoder *c, const ingot_fc_tables *t, const uint16_t *words,
+                               size_t count) {
+    *c = (ingot_fcoder){.mode = INGOT_FC_DECODE,
+                        .tables = t->tables,
+                        .slots8 = (const uint8_t *const *)t->slots8,
+                        .slots16 = (const uint16_t *const *)t->slots16,
+                        .raw_inline = 1};
+    if (count < 2) {
+        c->err = -INGOT_ECORRUPT;
+        return;
+    }
+    c->x[0] = (uint32_t)words[0] | (uint32_t)words[1] << 16;
+    c->words = words + 2;
+    c->word_count = count - 2;
+}
+
+int ingot_fc_finish_decode_row(const ingot_fcoder *c) {
+    if (c->err)
+        return c->err;
+    return c->wp == c->word_count && c->x[0] == INGOT_RANS_LOW ? 0 : -INGOT_ECORRUPT;
 }
 
 void ingot_fc_grow_syms(ingot_fcoder *c) {
@@ -208,7 +290,8 @@ void ingot_fc_begin_decode(ingot_fcoder *c, const ingot_fc_tables *t, const ingo
                         .slots16 = (const uint16_t *const *)t->slots16,
                         .words = v->words,
                         .word_count = v->word_count,
-                        .raw_in = {v->raw, v->raw_bytes, 0}};
+                        .raw_in = {v->raw, v->raw_bytes, 0},
+                        .lane_mask = INGOT_RANS_LANES - 1};
     memcpy(c->x, v->states, sizeof(c->x));
 }
 

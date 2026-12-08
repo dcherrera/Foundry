@@ -105,6 +105,13 @@ int ingot_fc_tables_read(const ingot_fc_model *m, const uint8_t *src, uint64_t a
  */
 void ingot_fc_tables_free(ingot_fc_tables *t);
 
+/**
+ * Context ctx's table (NULL if ctx is out of range).
+ *
+ * Thread-safe: yes   Reentrant: yes   Signal-safe: yes
+ */
+const ingot_rans_table *ingot_fc_tables_get(const ingot_fc_tables *t, uint32_t ctx);
+
 typedef enum { INGOT_FC_COUNT = 0, INGOT_FC_ENCODE = 1, INGOT_FC_DECODE = 2 } ingot_fc_mode;
 
 /** Coder state for one block. Fields are internal; use the functions below. */
@@ -129,7 +136,15 @@ typedef struct {
     size_t word_count;
     size_t wp;
     ingot_bit_reader raw_in;
+    /* layout: INGOT_RANS_LANES - 1 (blocks), or 0 with raw_inline (row groups) */
+    uint32_t lane_mask;
+    int raw_inline;                   /* raw bits as uniform symbols of <= 8 bits on the lane */
 } ingot_fcoder;
+
+enum { INGOT_FC_RAW_CHUNK = 8 };
+
+/** Uniform table of 2^bits symbols (bits 1..INGOT_FC_RAW_CHUNK): inline raw bits. */
+const ingot_rans_table *ingot_fc_uniform_table(unsigned bits);
 
 /**
  * Start counting into counts (laid out by m->cell; accumulates).
@@ -172,6 +187,26 @@ void ingot_fc_begin_decode(ingot_fcoder *c, const ingot_fc_tables *t, const ingo
 int ingot_fc_finish_decode(const ingot_fcoder *c);
 
 /**
+ * Row-group layout (Q8_0 row access, FORMAT.md mode 3): one lane, raw bits coded inline as
+ * uniform symbols of up to INGOT_FC_RAW_CHUNK bits (LSB chunk first). A group's stream is
+ * `u16 state_lo, u16 state_hi, u16 words[]`: the decoder's start state, then the words in read
+ * order.
+ *
+ * begin_count_row counts as begin_count does (raw bits count as raw bits); begin_encode_row
+ * starts a group; finish_encode_row writes its stream to *words / *count (free(*words)).
+ * begin_decode_row starts on a stream of `count` words (>= 2); finish_decode_row checks the lane
+ * is back at 2^16 with every word read.
+ *
+ * Thread-safe: yes (caller-owned state)   Reentrant: yes   Signal-safe: begin/decode yes
+ */
+void ingot_fc_begin_count_row(ingot_fcoder *c, const ingot_fc_model *m, uint64_t *counts);
+void ingot_fc_begin_encode_row(ingot_fcoder *c, const ingot_fc_tables *t);
+int ingot_fc_finish_encode_row(ingot_fcoder *c, uint16_t **words, size_t *count);
+void ingot_fc_begin_decode_row(ingot_fcoder *c, const ingot_fc_tables *t, const uint16_t *words,
+                               size_t count);
+int ingot_fc_finish_decode_row(const ingot_fcoder *c);
+
+/**
  * Release buffers of an unfinished encode (no-op otherwise).
  *
  * Thread-safe: yes (caller-owned state)   Reentrant: yes   Signal-safe: no
@@ -200,7 +235,7 @@ INGOT_FC_INLINE uint32_t ingot_fc_search(const ingot_rans_table *t, uint32_t slo
 
 INGOT_FC_INLINE uint32_t ingot_fc_decode_sym(ingot_fcoder *c, uint32_t ctx) {
     const ingot_rans_table *t = &c->tables[ctx];
-    uint32_t *x = &c->x[c->n % INGOT_RANS_LANES];
+    uint32_t *x = &c->x[c->n & c->lane_mask];
     uint32_t slot = *x & (INGOT_RANS_TOTAL - 1u);
     if (!t->used) {
         c->err = -INGOT_ECORRUPT;
@@ -253,9 +288,42 @@ INGOT_FC_INLINE uint32_t ingot_fc_sym(ingot_fcoder *c, uint32_t ctx, uint32_t va
  *
  * Thread-safe: yes (caller-owned state)   Reentrant: yes   Signal-safe: yes
  */
+INGOT_FC_INLINE uint32_t ingot_fc_raw_inline(ingot_fcoder *c, unsigned nbits, uint32_t value) {
+    uint32_t out = 0;
+    for (unsigned at = 0; at < nbits && !c->err; at += INGOT_FC_RAW_CHUNK) {
+        unsigned k = nbits - at < INGOT_FC_RAW_CHUNK ? nbits - at : INGOT_FC_RAW_CHUNK;
+        uint32_t part = (value >> at) & ((1u << k) - 1u);
+        if (c->mode == INGOT_FC_ENCODE) {
+            if (c->n == c->sym_capacity)
+                ingot_fc_grow_syms(c);
+            if (c->err)
+                return 0;
+            c->syms[c->n++] = (ingot_rans_symbol){ingot_fc_uniform_table(k), part};
+            continue;
+        }
+        /* uniform decode: freq 2^(16 - k), start = part << (16 - k) */
+        uint32_t x = c->x[0], slot = x & (INGOT_RANS_TOTAL - 1u), low = INGOT_RANS_PROB_BITS - k;
+        part = slot >> low;
+        x = (x >> INGOT_RANS_PROB_BITS << low) + (slot & ((1u << low) - 1u));
+        if (x < INGOT_RANS_LOW) {
+            if (c->wp >= c->word_count) {
+                c->err = -INGOT_ECORRUPT;
+                return 0;
+            }
+            x = (x << 16) | c->words[c->wp++];
+        }
+        c->x[0] = x;
+        c->n++;
+        out |= part << at;
+    }
+    return c->err ? 0 : c->mode == INGOT_FC_ENCODE ? value : out;
+}
+
 INGOT_FC_INLINE uint32_t ingot_fc_raw(ingot_fcoder *c, unsigned nbits, uint32_t value) {
     if (c->err || !nbits)
         return 0;
+    if (c->raw_inline && c->mode != INGOT_FC_COUNT)
+        return ingot_fc_raw_inline(c, nbits, value);
     switch (c->mode) {
     case INGOT_FC_COUNT:
         c->raw_bits += nbits;
@@ -295,17 +363,17 @@ INGOT_FC_INLINE void ingot_fc_syms(ingot_fcoder *c, uint32_t ctx, uint32_t *rest
     const uint8_t *s8 = c->slots8[ctx];
     const uint16_t *s16 = c->slots16[ctx];
     const uint16_t *words = c->words;
-    size_t wp = c->wp, wc = c->word_count, pos = c->n;
+    size_t wp = c->wp, wc = c->word_count, pos = c->n, mask = c->lane_mask;
     int ok = t->used != 0;
     for (size_t i = 0; ok && i < n; i++, pos++) {
-        uint32_t x = c->x[pos % INGOT_RANS_LANES], slot = x & (INGOT_RANS_TOTAL - 1u);
+        uint32_t x = c->x[pos & mask], slot = x & (INGOT_RANS_TOTAL - 1u);
         uint32_t s = s8 ? s8[slot] : s16 ? s16[slot] : ingot_fc_search(t, slot);
         x = t->freq[s] * (x >> INGOT_RANS_PROB_BITS) + slot - t->start[s];
         if (x < INGOT_RANS_LOW) {
             ok = wp < wc;
             x = ok ? (x << 16) | words[wp++] : x;
         }
-        c->x[pos % INGOT_RANS_LANES] = x;
+        c->x[pos & mask] = x;
         values[i] = s;
     }
     c->wp = wp;
