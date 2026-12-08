@@ -632,6 +632,21 @@ static int gpu_run(gpu *g, const layer *L, int chunk, int drop_ring, unsigned ch
     return rc;
 }
 
+/* Q4: append rows p - win + 1 .. p again (the same body bytes; the window ring takes them back)
+ * so a single-row attention at p reads its own window after a run past the ring's WMAX rows. */
+static void q4_window_at(gpu *g, const layer *L, int p) {
+    const fc_qsa_shape *s = &L->s;
+    if (s->kv_type != FC_KV_Q4)
+        return;
+    const int lo = p - s->win + 1 > 0 ? p - s->win + 1 : 0;
+    const size_t off = (size_t)lo * s->n_head_kv * s->head_dim * 4;
+    fc_buffer *kn = fc_buffer_offset_view(g->knew, off), *vn = fc_buffer_offset_view(g->vnew, off);
+    fc_attn_kv_append_q4_ctx(g->ctx, kn, vn, g->kc, g->vc, g->ks, g->vs, g->kw, g->vw, s->n_head_kv,
+                             s->head_dim, s->max_seq, lo, p - lo + 1, s->sink, s->win);
+    fc_buffer_free_view(kn);
+    fc_buffer_free_view(vn);
+}
+
 static float max_rel(const float *a, const float *ref, size_t n) {
     float num = 0.0f, den = 0.0f;
     for (size_t i = 0; i < n; i++) {
@@ -826,6 +841,7 @@ static void test_layer(fc_cuda_ctx *ctx, const char *name, const fc_qsa_shape *s
         float *o = malloc(qrow * 4), *refo = malloc(qrow * 4);
         ref_attend_row(L, p, refo);
         int *rowsel = gk + (size_t)(nrows - 1) * kb;
+        q4_window_at(g, L, p);
         fc_buffer_from_cpu_n(g->sel, rowsel, kb * sizeof(int));
         fc_buffer_from_cpu_n(g->q, L->q + (size_t)p * qrow, qrow * 4);
         fc_qsa_pf_attn_q4_ctx(ctx, s, g->q, g->kc, g->vc, g->ks, g->vs, g->kw, g->vw, g->sel,
