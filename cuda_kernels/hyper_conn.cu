@@ -67,7 +67,8 @@
 /* Mutation builds for the red proof (rule 8); 0, the default, is the production kernel.
  * 1 drops gamma on the last stream (the norm), 2 drops the last stream from the mean
  * (launch 2), 3 uses sigmoid instead of 2 * sigmoid for the combine weight (both combines),
- * 4 reads every Q8_0 chunk with the scale of the row's first block. */
+ * 4 reads every Q8_0 chunk with the scale of the row's first block, 5 swaps the first two
+ * weights of every chunk fc_hc_widen_q80 writes (the wide path alone). */
 #ifndef FC_HC_RED
 #define FC_HC_RED 0
 #endif
@@ -628,4 +629,22 @@ extern "C" __global__ void fc_hc_combine(float *X, const float *y, const float *
     const int t = (int)(k / hcd), s = (int)((k % hcd) / e), i = (int)(k % e);
     const float wc = fc_hc_combine_weight(inj[(size_t)t * hc + s]);
     X[k] = __fadd_rn(X[k], __fmul_rn(wc, y[(size_t)t * e + i]));
+}
+
+/* Q8_0 rows -> F32 rows (cols floats each, dst rows packed), one thread per 4-weight chunk,
+ * through the Q8_0 kernels' own chunk load and unpack: the F32 kernels then give a Q8_0
+ * mixer's bits. A batch widens once per call and reads F32 per token tile. */
+extern "C" __global__ void fc_hc_widen_q80(const unsigned char *src, int src_stride,
+                                           float *dst, int cols, int rows) {
+    const int c = blockIdx.x * blockDim.x + threadIdx.x, r = blockIdx.y;
+    if (r >= rows || 4 * c >= cols)
+        return;
+    float w[4];
+    fc_hc_chunk_unpack<FC_HC_WT_Q80>(
+        fc_hc_chunk_load<FC_HC_WT_Q80>(src + (size_t)r * src_stride, c), w);
+#if FC_HC_RED == 5
+    ((float4 *)(dst + (size_t)r * cols))[c] = make_float4(w[1], w[0], w[2], w[3]);
+#else
+    ((float4 *)(dst + (size_t)r * cols))[c] = make_float4(w[0], w[1], w[2], w[3]);
+#endif
 }

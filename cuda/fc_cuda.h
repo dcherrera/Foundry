@@ -1848,7 +1848,10 @@ typedef struct {
  * down, inject and up: 30 (BF16), 0 (F32) or 8 (Q8_0: GGUF block_q8_0 rows, same bits as the
  * F32 widening; needs fc_hc_q80_available_ctx). The merged [D ; J] tensor is passed as two
  * views of one buffer (fc_buffer_offset_view): down = its first low_rank rows, inject = the
- * rest. Strides are bytes per row. */
+ * rest. Strides are bytes per row. wide (optional, Q8_0 only): F32 scratch of
+ * fc_hc_wide_bytes; a batch (n > 1) widens the rows into it once per call and runs the F32
+ * kernels, which give the same bits with fewer instructions per weight per token tile (needs
+ * fc_hc_wide_available_ctx). */
 typedef struct {
     fc_buffer *gamma;   /* [hc * n_embd] f32 */
     fc_buffer *down;    /* [low_rank][hc * n_embd] */
@@ -1857,6 +1860,7 @@ typedef struct {
     int wtype;
     int down_stride;    /* down and inject */
     int up_stride;
+    fc_buffer *wide;    /* NULL, or a Q8_0 mixer's F32 scratch for a batch */
 } fc_hc_weights;
 
 /** Activations of one mixer call over n tokens (all f32, token-major). */
@@ -1885,6 +1889,16 @@ int fc_hc_available_ctx(fc_cuda_ctx *ctx);
  * Thread-safe: yes. Reentrant: yes. Signal-safe: no
  */
 int fc_hc_q80_available_ctx(fc_cuda_ctx *ctx);
+
+/**
+ * Is the Q8_0 -> F32 widening (fc_hc_weights.wide) loaded too?
+ *
+ * Thread-safe: yes. Reentrant: yes. Signal-safe: no
+ */
+int fc_hc_wide_available_ctx(fc_cuda_ctx *ctx);
+
+/** Bytes of fc_hc_weights.wide for a mixer of these dims (with inject: the larger). */
+size_t fc_hc_wide_bytes(const fc_hc_dims *dims);
 
 /**
  * One gated mixer over n tokens on ctx's stream, optionally preceded by the previous block's
