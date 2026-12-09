@@ -68,9 +68,10 @@ static uint64_t bad_rows(const uint8_t *payload, uint64_t size, const uint8_t *s
     int no_image = ingot_q8_row_image(r, image) != 0;
     for (uint64_t i = 0; !no_image && i < rows; i++) {
         int target = 0;
-        const unsigned short *w = q80r_locate(area, blocks, i, rpb, group, &target);
-        int corrupt = q80r_row(image, (const unsigned short *)(image + Q80R_TABLES), w, target,
-                               nblk, out);
+        const unsigned short *end = 0;
+        const unsigned short *w = q80r_locate(area, blocks, i, rpb, group, &target, &end);
+        int corrupt = q80r_row(image, (const unsigned short *)(image + Q80R_TABLES), w, end,
+                               target, nblk, out);
         bad += corrupt || memcmp(out, src + i * (cols / 32 * 34), (size_t)(cols / 32 * 34));
     }
     ingot_qrow_reader_close(r);
@@ -109,6 +110,17 @@ int main(void) {
             uint64_t flipped = bad_rows(s.mem, s.pos, q, rows, cols);
             printf("  flipped word: %llu rows differ\n", (unsigned long long)flipped);
             CHECK(flipped > 0, "a flipped stream word went unnoticed");
+            /* a group stream cut short is corrupt, and nothing past its end is read */
+            uint8_t *image = malloc(INGOT_Q8_ROW_IMAGE_BYTES), out[34 * Q80R_MAX_BLK];
+            const unsigned short *w = (const unsigned short *)(s.mem + words);
+            ingot_qrow_reader_open(Q8_DTYPE, rows, cols, s.mem, s.pos, &r);
+            int cut = image && !ingot_q8_row_image(r, image) &&
+                      q80r_row(image, (const unsigned short *)(image + Q80R_TABLES), w, w + 40,
+                               3, (int)(cols / 32), out) != 0;
+            printf("  stream cut to 40 words: %s\n", cut ? "corrupt" : "NOT FLAGGED");
+            CHECK(cut, "a short stream went unnoticed");
+            ingot_qrow_reader_close(r);
+            free(image);
         }
         ingot_qtensor_plan_free(p);
         free(s.mem);

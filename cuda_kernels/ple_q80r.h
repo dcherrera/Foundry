@@ -46,8 +46,17 @@
 
 typedef struct {
     unsigned int x;
-    const unsigned short *w;
+    const unsigned short *w, *end; /* next word, one past the group's last */
+    int bad;                        /* a word wanted past the end */
 } q80r_stream;
+
+/* The next word of the group (0 past its end, marked bad: corrupt data never reads further). */
+Q80R_FN unsigned int q80r_word(q80r_stream *s) {
+    if (s->w < s->end)
+        return Q80R_LD(s->w++);
+    s->bad = 1;
+    return 0;
+}
 
 Q80R_FN unsigned int q80r_sym(q80r_stream *s, const unsigned char *tab, int ctx) {
     const unsigned char *coarse = tab + ctx * Q80R_CTX_BYTES;
@@ -57,7 +66,7 @@ Q80R_FN unsigned int q80r_sym(q80r_stream *s, const unsigned char *tab, int ctx)
         k++;
     unsigned int lo = start[k], x = (start[k + 1] - lo) * (s->x >> 16) + slot - lo;
     if (x < 65536u)
-        x = (x << 16) | Q80R_LD(s->w++);
+        x = (x << 16) | q80r_word(s);
     s->x = x;
     return k;
 }
@@ -69,7 +78,7 @@ Q80R_FN unsigned int q80r_raw(q80r_stream *s, unsigned int n) {
         unsigned int k = n - at < 8 ? n - at : 8, low = 16 - k, slot = s->x & 0xFFFFu;
         unsigned int x = ((s->x >> 16) << low) + (slot & ((1u << low) - 1u));
         if (x < 65536u)
-            x = (x << 16) | Q80R_LD(s->w++);
+            x = (x << 16) | q80r_word(s);
         s->x = x;
         out |= (slot >> low) << at;
     }
@@ -115,15 +124,18 @@ Q80R_FN unsigned int q80r_code_context(unsigned int d16, unsigned int median) {
 }
 
 /*
- * Decode rows 0..target of the group whose stream starts at w (state words first) and write
+ * Decode rows 0..target of the group whose stream is [w, end) (state words first) and write
  * row `target` to out as nblk ggml Q8_0 blocks (34 bytes each). Returns nonzero if the stream is
- * corrupt (an amax or fp16 step out of range).
+ * corrupt (an amax or fp16 step out of range, or too short); it never reads past end.
  */
 Q80R_FN int q80r_row(const unsigned char *tab, const unsigned short *scale_of,
-                     const unsigned short *w, int target, int nblk, unsigned char *out) {
+                     const unsigned short *w, const unsigned short *end, int target, int nblk,
+                     unsigned char *out) {
     q80r_stream s;
-    s.x = (unsigned int)Q80R_LD(w) | (unsigned int)Q80R_LD(w + 1) << 16;
+    s.bad = end - w < 2;
+    s.x = s.bad ? 65536u : (unsigned int)Q80R_LD(w) | (unsigned int)Q80R_LD(w + 1) << 16;
     s.w = w + 2;
+    s.end = end;
     int ref_amax = 0, ref_fp16 = 0, bad = 0;
     unsigned int d16[Q80R_MAX_BLK], sorted[Q80R_MAX_BLK];
     for (int i = 0; i <= target; i++) {
@@ -168,23 +180,32 @@ Q80R_FN int q80r_row(const unsigned char *tab, const unsigned short *scale_of,
             }
         }
     }
-    return bad;
+    return bad | s.bad;
 }
 
 /*
- * The group stream of local row r of a shard's block area (u64 offsets[blocks + 1] relative to
- * the first block, then the blocks), and r's row within its group.
+ * The group stream [w, *end) of local row r of a shard's block area (u64 offsets[blocks + 1]
+ * relative to the first block, then the blocks), and r's row within its group. Group offsets
+ * that do not fit the block give an empty stream (q80r_row reports it corrupt).
  */
 Q80R_FN const unsigned short *q80r_locate(const unsigned char *area, unsigned long long blocks,
                                           unsigned long long r, unsigned long long rows_per_block,
-                                          unsigned int group_rows, int *target) {
+                                          unsigned int group_rows, int *target,
+                                          const unsigned short **end) {
     unsigned long long b = r / rows_per_block, in = r % rows_per_block;
     const unsigned char *blk = area + 8 * (blocks + 1) +
                                Q80R_LD((const unsigned long long *)area + b);
     unsigned int raw_bytes = Q80R_LD((const unsigned int *)blk);
-    unsigned int off = Q80R_LD((const unsigned int *)(blk + Q80R_HEADER) + in / group_rows);
+    unsigned int words = Q80R_LD((const unsigned int *)blk + 1);
+    unsigned int groups = raw_bytes / 4, g = (unsigned int)(in / group_rows);
+    const unsigned int *offs = (const unsigned int *)(blk + Q80R_HEADER);
+    const unsigned short *base =
+        (const unsigned short *)(blk + Q80R_HEADER + ((raw_bytes + 1) & ~1u));
+    unsigned int off = g < groups ? Q80R_LD(offs + g) : 0;
+    unsigned int next = g + 1 < groups ? Q80R_LD(offs + g + 1) : words;
     *target = (int)(in % group_rows);
-    return (const unsigned short *)(blk + Q80R_HEADER + ((raw_bytes + 1) & ~1u)) + off;
+    *end = g < groups && off <= next && next <= words ? base + next : base + off;
+    return base + off;
 }
 
 #endif /* FC_PLE_Q80R_H */

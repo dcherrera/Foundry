@@ -156,10 +156,11 @@ __global__ void fc_ple_gather_q80r(const unsigned char *area, unsigned long long
     if (row >= row_begin && row < row_end) {
         unsigned char buf[34 * Q80R_MAX_BLK];
         int target = 0;
+        const unsigned short *end = 0;
         const unsigned short *w = q80r_locate(area, blocks, row - row_begin, rows_per_block,
-                                              group_rows, &target);
+                                              group_rows, &target, &end);
         const unsigned short *scale_of = (const unsigned short *)(image + Q80R_TABLES);
-        if (q80r_row((const unsigned char *)tab, scale_of, w, target, nblk, buf) && err)
+        if (q80r_row((const unsigned char *)tab, scale_of, w, end, target, nblk, buf) && err)
             atomicExch(err, 1);
         for (int b = 0; b < nblk; b++) {
             const unsigned char *blk = buf + b * FC_PLE_Q80_BLOCK;
@@ -200,10 +201,11 @@ __global__ void fc_q80r_check(const unsigned char *area, unsigned long long bloc
         return;
     unsigned char buf[34 * Q80R_MAX_BLK];
     int target = 0;
+    const unsigned short *end = 0;
     const unsigned short *w = q80r_locate(area, blocks, r0 + k, rows_per_block, group_rows,
-                                          &target);
+                                          &target, &end);
     int differ = q80r_row((const unsigned char *)tab, (const unsigned short *)(image + Q80R_TABLES),
-                          w, target, nblk, buf);
+                          w, end, target, nblk, buf);
     const unsigned char *ref = raw + k * (unsigned long long)(34 * nblk);
     for (int j = 0; j < 34 * nblk; j++)
         differ |= buf[j] != ref[j];
