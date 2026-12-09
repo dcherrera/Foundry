@@ -70,3 +70,4 @@ clean:
 
 # moe_q80h.cu includes moe_expert_group.cu
 moe_q80h.ptx: moe_expert_group.cu
+ple_engram.ptx: ple_q80r.h

@@ -23,6 +23,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "ingot/codec/ingot_qtensor.h"
 #include "ingot/codec/ingot_qtype.h"
 #include "ingot/core/ingot_bf16.h"
 
@@ -276,5 +277,30 @@ static void q8_code(ingot_fcoder *c, const ingot_qrows *q) {
 }
 
 static const ingot_qtype Q8_TYPE = {q8_scratch_bytes, q8_model, q8_code};
+
+int ingot_q8_row_image(const struct ingot_qrow_reader *r, uint8_t *out) {
+    if (!r || !out || ingot_qrow_reader_contexts(r) != INGOT_Q8_ROW_CONTEXTS)
+        return -INGOT_EINVAL;
+    pthread_once(&TABLES_ONCE, build_tables);
+    for (uint32_t cx = 0; cx < INGOT_Q8_ROW_CONTEXTS; cx++) {
+        const ingot_rans_table *t = ingot_qrow_reader_table(r, cx);
+        uint8_t *coarse = out + cx * INGOT_Q8_ROW_CTX_BYTES, *start = coarse + INGOT_Q8_ROW_COARSE;
+        uint32_t s = 0, a = t->alphabet < 256 ? t->alphabet : 256;
+        for (uint32_t k = 0; k < INGOT_Q8_ROW_STARTS; k++)
+            ingot_store_u32(start + 4 * k, t->used && k < a ? t->start[k] : INGOT_RANS_TOTAL);
+        for (uint32_t k = 0; k < INGOT_Q8_ROW_COARSE; k++) {
+            uint32_t slot = k * (INGOT_RANS_TOTAL / INGOT_Q8_ROW_COARSE);
+            while (t->used && s + 1 < a && t->start[s + 1] <= slot) /* skips zero widths */
+                s++;
+            coarse[k] = (uint8_t)s;
+        }
+    }
+    for (uint32_t a = 0; a < INGOT_Q8_ROW_SCALES; a++) {
+        uint8_t *p = out + INGOT_Q8_ROW_TABLE_BYTES + 2 * a;
+        p[0] = (uint8_t)SCALE_OF[a];
+        p[1] = (uint8_t)(SCALE_OF[a] >> 8);
+    }
+    return 0;
+}
 
 const ingot_qtype *ingot_q8_qtype(void) { return &Q8_TYPE; }
