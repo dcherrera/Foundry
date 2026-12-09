@@ -15,11 +15,10 @@
  * float64. Batched calls must give each token the bits of a one-token call. The launch
  * census must show 2 launches per one-token mixer (combine fused), 3 per batched mixer and
  * 1 per standalone combine. A Q8_0 mixer must give exactly the bits of the same weights
- * widened to F32 (what a loader without the Q8_0 kernels uploads), decode and batched, and
- * through the wide scratch (rows widened on the die per batch, then the F32 kernels) the bits
- * of the plain Q8_0 call.
+ * widened to F32 (what a loader without the Q8_0 kernels uploads), decode and batched (Q8_0
+ * batches use larger token tiles than F32: bits must not depend on the tile).
  *
- * Red proof: build the PTX with NVCCFLAGS_EXTRA=-DFC_HC_RED=1, 2, 3, 4 or 5 (hyper_conn.cu);
+ * Red proof: build the PTX with NVCCFLAGS_EXTRA=-DFC_HC_RED=1, 2, 3 or 4 (hyper_conn.cu);
  * each mutation must fail this test.
  *
  * Build: make USE_CUDA=1 test-hyper-conn. `test_hyper_conn --timing N` runs only the timing
@@ -458,38 +457,6 @@ static int q80_matches_f32(const hc_shape *s, int n, int with_y, const char *nam
     return same;
 }
 
-/* A Q8_0 mixer through the wide scratch against the plain Q8_0 call: every output bit for bit
- * (n = 1 never widens). */
-static int q80_wide_matches(const hc_shape *s, int n, int with_y, const char *name) {
-    hc_model mq;
-    hc_call c;
-    model_init(&mq, s);
-    call_init(&c, s, n, with_y);
-    const size_t hcd = (size_t)s->hc * s->e;
-    const fc_hc_dims d = { s->e, s->hc, s->lr, HC_EPS };
-    float *keep[5] = { malloc(n * hcd * 4), malloc((size_t)n * s->e * 4), malloc(n * hcd * 4),
-                       malloc((size_t)n * s->lr * 4), malloc((size_t)n * s->hc * 4) };
-    int same = call_run(&c, &mq) == 0;
-    memcpy(keep[0], c.Xc, n * hcd * 4);
-    memcpy(keep[1], c.m, (size_t)n * s->e * 4);
-    memcpy(keep[2], c.xn, n * hcd * 4);
-    memcpy(keep[3], c.lo, (size_t)n * s->lr * 4);
-    memcpy(keep[4], c.inj, (size_t)n * s->hc * 4);
-    mq.w.wide = fc_buffer_alloc_ctx(g_ctx, fc_hc_wide_bytes(&d));
-    same = same && mq.w.wide && call_run(&c, &mq) == 0 && !memcmp(keep[0], c.Xc, n * hcd * 4) &&
-           !memcmp(keep[1], c.m, (size_t)n * s->e * 4) && !memcmp(keep[2], c.xn, n * hcd * 4) &&
-           !memcmp(keep[3], c.lo, (size_t)n * s->lr * 4) &&
-           !memcmp(keep[4], c.inj, (size_t)n * s->hc * 4);
-    printf("    %-28s n=%-3d Q8_0 wide vs plain Q8_0: %s\n", name, n,
-           same ? "bit-identical" : "DIFFERENT");
-    fc_buffer_free(mq.w.wide);
-    for (int k = 0; k < 5; k++)
-        free(keep[k]);
-    call_free(&c);
-    model_free(&mq);
-    return same;
-}
-
 static void test_qwen4_q80(void) {
     if (!fc_hc_q80_available_ctx(g_ctx)) {
         printf("    Q8_0 HC kernels not in this PTX -- FAIL\n");
@@ -502,16 +469,10 @@ static void test_qwen4_q80(void) {
     ASSERT_TRUE(run_case(&h, 5, 1, 1, "qwen4 q80 head mixer batch") <= HC_TOL);
     ASSERT_TRUE(q80_matches_f32(&s, 1, 1, "qwen4 q80 = f32, decode"));
     ASSERT_TRUE(q80_matches_f32(&s, 9, 1, "qwen4 q80 = f32, batch"));
+    /* Q8_0 batches take larger token tiles than F32 (16 / 8 vs 8 / 4): partial tiles, a chunk */
+    ASSERT_TRUE(q80_matches_f32(&s, 37, 0, "qwen4 q80 = f32, batch"));
+    ASSERT_TRUE(q80_matches_f32(&s, 256, 1, "qwen4 q80 = f32, chunk"));
     ASSERT_TRUE(q80_matches_f32(&h, 1, 0, "qwen4 q80 = f32, head"));
-    if (!fc_hc_wide_available_ctx(g_ctx)) {
-        printf("    Q8_0 widening kernel not in this PTX -- FAIL\n");
-        ASSERT_TRUE(0);
-        return;
-    }
-    ASSERT_TRUE(q80_wide_matches(&s, 9, 1, "qwen4 q80 wide, batch"));
-    ASSERT_TRUE(q80_wide_matches(&s, 256, 0, "qwen4 q80 wide, chunk"));
-    ASSERT_TRUE(q80_wide_matches(&h, 5, 1, "qwen4 q80 wide, head"));
-    ASSERT_TRUE(q80_wide_matches(&s, 1, 1, "qwen4 q80 wide, decode"));
 }
 
 static void test_tiny_model_shape(void) {
@@ -695,23 +656,6 @@ static void test_refusals(void) {
     call_free(&c);
     model_free(&md);
     ASSERT_INT_EQ((long)(l1 - l0), 0);
-    /* a Q8_0 batch with a wide scratch one float short */
-    const hc_shape q = { 64, 4, 32, HC_GGUF_Q80, 1 };
-    model_init(&md, &q);
-    call_init(&c, &q, 2, 1);
-    d = (fc_hc_dims){ q.e, q.hc, q.lr, HC_EPS };
-    io = call_io(&c);
-    w = md.w;
-    w.wide = fc_buffer_alloc_ctx(g_ctx, fc_hc_wide_bytes(&d) - sizeof(float));
-    fc_call_census_enable(1);
-    const unsigned long long l2 = launches_now();
-    ASSERT_INT_EQ(fc_hc_mix_ctx(g_ctx, &d, &w, &io, 2), -1);
-    const unsigned long long l3 = launches_now();
-    fc_call_census_enable(0);
-    fc_buffer_free(w.wide);
-    call_free(&c);
-    model_free(&md);
-    ASSERT_INT_EQ((long)(l3 - l2), 0);
 }
 
 static double now_us(void) {
@@ -755,14 +699,11 @@ static double graph_us_per_call(int op, const fc_hc_dims *d, const fc_hc_weights
  * is the device time with launches back to back (a graph, as a captured forward runs);
  * "host" is one direct call after another, which on the bank host is bound by the
  * driver's launch cost, not the die. */
-static void time_mixer(int wtype, int wide, const char *tname) {
+static void time_mixer(int wtype, const char *tname) {
     const hc_shape s = { 2048, 4, 256, wtype, 1 };
     const int ns[4] = { 1, 8, 64, 256 }, iters = 400;   /* host calls at n = 1 */
     hc_model md;
     model_init(&md, &s);
-    const fc_hc_dims dw = { s.e, s.hc, s.lr, HC_EPS };
-    if (wide)
-        md.w.wide = fc_buffer_alloc_ctx(g_ctx, fc_hc_wide_bytes(&dw));
     const double wbytes = (double)(2 * s.lr + s.hc) * s.hc * s.e *
                           (wtype == HC_GGUF_Q80 ? 34.0 / 32.0 : wtype == HC_GGUF_F32 ? 4.0 : 2.0);
     for (int k = 0; k < 4; k++) {
@@ -792,17 +733,14 @@ static void time_mixer(int wtype, int wide, const char *tname) {
         ASSERT_INT_EQ(rc, 0);
         ASSERT_TRUE(gpu > 0.0);
     }
-    fc_buffer_free(md.w.wide);
     model_free(&md);
 }
 
 static void test_report_timing(void) {
-    time_mixer(HC_GGUF_BF16, 0, "bf16");
-    time_mixer(HC_GGUF_F32, 0, "f32");
+    time_mixer(HC_GGUF_BF16, "bf16");
+    time_mixer(HC_GGUF_F32, "f32");
     if (fc_hc_q80_available_ctx(g_ctx))
-        time_mixer(HC_GGUF_Q80, 0, "q80");
-    if (fc_hc_wide_available_ctx(g_ctx))
-        time_mixer(HC_GGUF_Q80, 1, "q80w");
+        time_mixer(HC_GGUF_Q80, "q80");
 }
 
 int main(int argc, char **argv) {
