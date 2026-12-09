@@ -9,8 +9,9 @@
  *   fc_ple_gather_q80  one engram shard: dequantize the rows it owns of each token's
  *                      n_heads row ids into a partial [n][n_heads * head_dim] + owner mask
  *   fc_ple_gather_q80r the same from an Ingot row access table (ple_q80r.h): each owned row
- *                      decoded from its group (a warp per row, the stream in shared memory),
- *                      then dequantized as fc_ple_gather_q80 does
+ *                      decoded from its group (a warp per row, the stream in shared memory;
+ *                      _rows: a thread per row, for batches), then dequantized as
+ *                      fc_ple_gather_q80 does
  *   fc_q80r_check      rows of a row access shard decoded and compared with their raw bytes
  *   fc_ple_combine     owner select across shards (exactly one owner per head, else *err)
  *   fc_ple_mix         per (stream, token): K/X group RMS, gate sigmoid(signed-sqrt(K.Q)),
@@ -198,6 +199,60 @@ __global__ void fc_ple_gather_q80r(const unsigned char *area, unsigned long long
     }
     const int t = i / n_heads, h = i % n_heads;
     if (h == 0 && lane == 0) {
+        unsigned long long m = 0;
+        for (int k = 0; k < n_heads; k++) {
+            const unsigned long long rk = rows[(size_t)t * n_heads + k];
+            if (rk >= row_begin && rk < row_end)
+                m |= 1ull << k;
+        }
+        mask[t] = m;
+    }
+}
+
+/*
+ * fc_ple_gather_q80r for a batch: a thread per (token, head) (grid ceil(n * n_heads / 128),
+ * block 128). Rows decode as serial chains either way; with many rows the warp-per-row kernel
+ * leaves 31 lanes of 32 idle, this one keeps them busy (throughput, not latency).
+ */
+__global__ void fc_ple_gather_q80r_rows(const unsigned char *area, unsigned long long blocks,
+                                        const unsigned char *image,
+                                        const unsigned long long *rows, float *out,
+                                        unsigned long long *mask, int *err, int n, int n_heads,
+                                        int head_dim, unsigned long long row_begin,
+                                        unsigned long long row_end,
+                                        unsigned long long rows_per_block,
+                                        unsigned int group_rows) {
+    __shared__ unsigned int tab[Q80R_TABLES / 4];
+    __shared__ unsigned int d16[128][Q80R_MAX_BLK];
+    fc_q80r_load_tables(tab, (const unsigned int *)image);
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n * n_heads)
+        return;
+    const int t = i / n_heads, h = i % n_heads, nblk = head_dim >> 5;
+    const unsigned long long row = rows[i];
+    float *dst = out + (size_t)i * head_dim;
+    if (row >= row_begin && row < row_end) {
+        unsigned char buf[34 * Q80R_MAX_BLK];
+        int target = 0;
+        const unsigned short *end = 0;
+        const unsigned short *w = q80r_locate(area, blocks, row - row_begin, rows_per_block,
+                                              group_rows, &target, &end);
+        const unsigned short *scale_of = (const unsigned short *)(image + Q80R_TABLES);
+        if (q80r_row((const unsigned char *)tab, scale_of, w, end, target, nblk, d16[threadIdx.x],
+                     buf) && err)
+            atomicExch(err, 1);
+        for (int b = 0; b < nblk; b++) {
+            const unsigned char *blk = buf + b * FC_PLE_Q80_BLOCK;
+            const float d = __half2float(__ushort_as_half(
+                (unsigned short)(blk[0] | (unsigned short)blk[1] << 8)));
+            for (int j = 0; j < 32; j++)
+                dst[b * 32 + j] = d * (float)(signed char)blk[2 + j];
+        }
+    } else {
+        for (int j = 0; j < head_dim; j++)
+            dst[j] = 0.0f;
+    }
+    if (h == 0) {
         unsigned long long m = 0;
         for (int k = 0; k < n_heads; k++) {
             const unsigned long long rk = rows[(size_t)t * n_heads + k];

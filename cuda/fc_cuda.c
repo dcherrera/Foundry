@@ -555,6 +555,7 @@ struct fc_cuda_ctx {
     CUfunction kern_topk_select;
     CUfunction kern_ple_gather_q80;     /* from mod_ple (ple_engram.ptx) */
     CUfunction kern_ple_gather_q80r;    /* optional: Ingot row access tables */
+    CUfunction kern_ple_gather_q80r_rows;   /* the same, a thread per row (batches) */
     CUfunction kern_q80r_check;
     CUfunction kern_ple_combine;
     CUfunction kern_ple_mix;
@@ -1390,9 +1391,12 @@ static void fc_ctx_load_kernels(fc_cuda_ctx *ctx)
         if (ctx->mod_ple &&
             (p_cuModuleGetFunction(&ctx->kern_ple_gather_q80r, ctx->mod_ple,
                                    "fc_ple_gather_q80r") != CUDA_SUCCESS ||
+             p_cuModuleGetFunction(&ctx->kern_ple_gather_q80r_rows, ctx->mod_ple,
+                                   "fc_ple_gather_q80r_rows") != CUDA_SUCCESS ||
              p_cuModuleGetFunction(&ctx->kern_q80r_check, ctx->mod_ple,
                                    "fc_q80r_check") != CUDA_SUCCESS)) {
             ctx->kern_ple_gather_q80r = NULL;
+            ctx->kern_ple_gather_q80r_rows = NULL;
             ctx->kern_q80r_check = NULL;
         }
     }
@@ -8201,8 +8205,11 @@ int fc_ple_gather_q80_ctx(fc_cuda_ctx *ctx, fc_buffer *table, fc_buffer *rows,
 
 int fc_ple_q80r_available_ctx(fc_cuda_ctx *ctx)
 {
-    return fc_cuda_ctx_available(ctx) && ctx->kern_ple_gather_q80r && ctx->kern_q80r_check;
+    return fc_cuda_ctx_available(ctx) && ctx->kern_ple_gather_q80r &&
+           ctx->kern_ple_gather_q80r_rows && ctx->kern_q80r_check;
 }
+
+#define FC_Q80R_ROWS_MIN 128   /* rows from which the thread-per-row gather runs */
 
 int fc_ple_gather_q80r_ctx(fc_cuda_ctx *ctx, const fc_q80r_shard *s, fc_buffer *rows,
                            fc_buffer *partial, fc_buffer *mask, fc_buffer *err, int n,
@@ -8222,10 +8229,14 @@ int fc_ple_gather_q80r_ctx(fc_cuda_ctx *ctx, const fc_q80r_shard *s, fc_buffer *
     void *args[] = { &s->area->dptr, &blocks, &s->image->dptr, &rows->dptr, &partial->dptr,
                      &mask->dptr, &errp, &n, &n_heads, &head_dim, &row_begin, &row_end,
                      &rpb, &group };
-    /* ple_engram.cu FC_Q80R_WARPS: a warp per gathered row, 4 per block */
-    const unsigned int threads = 128, grid = (unsigned int)((n * n_heads + 3) / 4);
-    CUresult rc = fcw_cuLaunchKernel(ctx->kern_ple_gather_q80r, grid, 1, 1, threads, 1, 1, 0,
-                                     ctx->stream, args, NULL);
+    /* few rows (a decode step): a warp per row, 4 per block (ple_engram.cu FC_Q80R_WARPS), the
+     * shortest chain; a batch: a thread per row, every lane busy */
+    const int many = n * n_heads >= FC_Q80R_ROWS_MIN;
+    const unsigned int threads = 128;
+    const unsigned int grid = (unsigned int)(many ? (n * n_heads + 127) / 128 : (n * n_heads + 3) / 4);
+    CUresult rc = fcw_cuLaunchKernel(many ? ctx->kern_ple_gather_q80r_rows
+                                          : ctx->kern_ple_gather_q80r,
+                                     grid, 1, 1, threads, 1, 1, 0, ctx->stream, args, NULL);
     fc_ctx_leave();
     if (rc != CUDA_SUCCESS) {
         fprintf(stderr, "[fc_cuda] ple_gather_q80r launch failed: %d\n", rc);
