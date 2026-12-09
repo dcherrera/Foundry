@@ -8219,7 +8219,8 @@ int fc_ple_gather_q80r_ctx(fc_cuda_ctx *ctx, const fc_q80r_shard *s, fc_buffer *
     void *args[] = { &s->area->dptr, &blocks, &s->image->dptr, &rows->dptr, &partial->dptr,
                      &mask->dptr, &errp, &n, &n_heads, &head_dim, &row_begin, &row_end,
                      &rpb, &group };
-    const unsigned int threads = 128, grid = (unsigned int)((n * n_heads + 127) / 128);
+    /* ple_engram.cu FC_Q80R_WARPS: a warp per gathered row, 4 per block */
+    const unsigned int threads = 128, grid = (unsigned int)((n * n_heads + 3) / 4);
     CUresult rc = fcw_cuLaunchKernel(ctx->kern_ple_gather_q80r, grid, 1, 1, threads, 1, 1, 0,
                                      ctx->stream, args, NULL);
     fc_ctx_leave();

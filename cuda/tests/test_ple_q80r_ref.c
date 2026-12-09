@@ -61,6 +61,7 @@ static uint64_t bad_rows(const uint8_t *payload, uint64_t size, const uint8_t *s
     if (ingot_qrow_reader_open(Q8_DTYPE, rows, cols, payload, size, &r))
         return rows;
     uint8_t *image = malloc(INGOT_Q8_ROW_IMAGE_BYTES), out[34 * Q80R_MAX_BLK];
+    unsigned int d16[Q80R_MAX_BLK];
     uint64_t rpb = ingot_qrow_reader_rows_per_block(r), blocks = (rows + rpb - 1) / rpb, bad = 0;
     uint32_t group = ingot_qrow_reader_group_rows(r);
     const uint8_t *area = payload + ingot_qrow_reader_area_offset(r);
@@ -71,7 +72,7 @@ static uint64_t bad_rows(const uint8_t *payload, uint64_t size, const uint8_t *s
         const unsigned short *end = 0;
         const unsigned short *w = q80r_locate(area, blocks, i, rpb, group, &target, &end);
         int corrupt = q80r_row(image, (const unsigned short *)(image + Q80R_TABLES), w, end,
-                               target, nblk, out);
+                               target, nblk, d16, out);
         bad += corrupt || memcmp(out, src + i * (cols / 32 * 34), (size_t)(cols / 32 * 34));
     }
     ingot_qrow_reader_close(r);
@@ -112,11 +113,12 @@ int main(void) {
             CHECK(flipped > 0, "a flipped stream word went unnoticed");
             /* a group stream cut short is corrupt, and nothing past its end is read */
             uint8_t *image = malloc(INGOT_Q8_ROW_IMAGE_BYTES), out[34 * Q80R_MAX_BLK];
+            unsigned int d16[Q80R_MAX_BLK];
             const unsigned short *w = (const unsigned short *)(s.mem + words);
             ingot_qrow_reader_open(Q8_DTYPE, rows, cols, s.mem, s.pos, &r);
             int cut = image && !ingot_q8_row_image(r, image) &&
                       q80r_row(image, (const unsigned short *)(image + Q80R_TABLES), w, w + 40,
-                               3, (int)(cols / 32), out) != 0;
+                               3, (int)(cols / 32), d16, out) != 0;
             printf("  stream cut to 40 words: %s\n", cut ? "corrupt" : "NOT FLAGGED");
             CHECK(cut, "a short stream went unnoticed");
             ingot_qrow_reader_close(r);

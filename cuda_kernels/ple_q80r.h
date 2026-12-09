@@ -16,6 +16,10 @@
  * none), that code's sign as 1 raw bit, and the other codes (code + 128) in context
  * 4 + clamp(floor((d - median) / 512) + 4, 0, 7). Raw bits are uniform symbols of <= 8 bits.
  *
+ * Stream words are read with plain loads, so a group's stream may sit in shared memory (the
+ * gather copies it there) or in global memory. The row's block scales go to a caller's scratch
+ * (shared memory on the device), never a local array.
+ *
  * Q80R_RED (test-only red proofs, never set in a shipped build): 1 the code context drops the
  * median term.
  */
@@ -53,7 +57,7 @@ typedef struct {
 /* The next word of the group (0 past its end, marked bad: corrupt data never reads further). */
 Q80R_FN unsigned int q80r_word(q80r_stream *s) {
     if (s->w < s->end)
-        return Q80R_LD(s->w++);
+        return *s->w++;
     s->bad = 1;
     return 0;
 }
@@ -123,21 +127,36 @@ Q80R_FN unsigned int q80r_code_context(unsigned int d16, unsigned int median) {
     return (unsigned int)(k < 0 ? 0 : k > 7 ? 7 : k);
 }
 
+/* The median of the row's block scales as the encoder takes it: the (nblk / 2)-th smallest. */
+Q80R_FN unsigned int q80r_median(const unsigned int *d16, int nblk) {
+    unsigned int median = 0;
+    for (int b = 0; b < nblk; b++) {
+        int lt = 0, le = 0;
+        for (int c = 0; c < nblk; c++) {
+            lt += d16[c] < d16[b];
+            le += d16[c] <= d16[b];
+        }
+        if (lt <= nblk / 2 && nblk / 2 < le)
+            median = d16[b];
+    }
+    return median;
+}
+
 /*
  * Decode rows 0..target of the group whose stream is [w, end) (state words first) and write
- * row `target` to out as nblk ggml Q8_0 blocks (34 bytes each). Returns nonzero if the stream is
- * corrupt (an amax or fp16 step out of range, or too short); it never reads past end.
+ * row `target` to out as nblk ggml Q8_0 blocks (34 bytes each); d16 is scratch for nblk scales.
+ * Returns nonzero if the stream is corrupt (an amax or fp16 step out of range, or too short); it
+ * never reads past end.
  */
 Q80R_FN int q80r_row(const unsigned char *tab, const unsigned short *scale_of,
                      const unsigned short *w, const unsigned short *end, int target, int nblk,
-                     unsigned char *out) {
+                     unsigned int *d16, unsigned char *out) {
     q80r_stream s;
     s.bad = end - w < 2;
-    s.x = s.bad ? 65536u : (unsigned int)Q80R_LD(w) | (unsigned int)Q80R_LD(w + 1) << 16;
+    s.x = s.bad ? 65536u : (unsigned int)w[0] | (unsigned int)w[1] << 16;
     s.w = w + 2;
     s.end = end;
     int ref_amax = 0, ref_fp16 = 0, bad = 0;
-    unsigned int d16[Q80R_MAX_BLK], sorted[Q80R_MAX_BLK];
     for (int i = 0; i <= target; i++) {
         for (int b = 0; b < nblk; b++) {
             unsigned int sym = q80r_sym(&s, tab, b != 0);
@@ -156,14 +175,7 @@ Q80R_FN int q80r_row(const unsigned char *tab, const unsigned short *scale_of,
                 ref_fp16 = q80r_ordered(d16[b]);
             }
         }
-        for (int b = 0; b < nblk; b++) { /* insertion sort: median = sorted[nblk / 2] */
-            unsigned int v = d16[b];
-            int k = b;
-            for (; k > 0 && sorted[k - 1] > v; k--)
-                sorted[k] = sorted[k - 1];
-            sorted[k] = v;
-        }
-        unsigned int median = sorted[nblk / 2];
+        unsigned int median = q80r_median(d16, nblk);
         for (int b = 0; b < nblk; b++) {
             unsigned int ctx = 4 + q80r_code_context(d16[b], median);
             unsigned int pos = q80r_sym(&s, tab, 3);

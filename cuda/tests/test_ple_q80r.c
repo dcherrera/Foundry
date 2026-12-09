@@ -4,7 +4,8 @@
  * Engram gather from an Ingot mode 3 Q8_0 row access table on the K80 (fc_ple_gather_q80r):
  *   - partials and owner masks bit-identical to fc_ple_gather_q80 on the raw rows, two shards
  *     split at a coded block, n = 1, 7 and 256 tokens of 16 heads (random rows plus every group,
- *     block and shard edge), no corrupt-stream flag;
+ *     block and shard edge), no corrupt-stream flag; groups of 256 rows (streams longer than the
+ *     kernel's shared-memory copy: read where they are) the same;
  *   - fc_q80r_check: every row of both shards equals its raw bytes; one flipped word in a
  *     shard's copy is caught, and restoring it clears the check;
  *   - timing: gather_q80r against gather_q80, per launch, n = 1 and n = 256.
@@ -184,6 +185,68 @@ static void test_gather_bit_identical(void) {
     }
 }
 
+/* Groups of 256 rows: each stream (~16,000 words) is longer than a warp's shared copy, so the
+ * gather reads it from global memory; partials must still equal the raw gather's. */
+static void test_gather_long_groups(void) {
+    enum { LROWS = 4096, N = 7 };
+    uint8_t *raw = mixed(LROWS, COLS);
+    ingot_qtensor_plan *p = NULL;
+    ingot_sink pay = {.fd = INGOT_SINK_MEMORY};
+    ingot_qrow_reader *rd = NULL;
+    uint8_t *image = malloc(INGOT_Q8_ROW_IMAGE_BYTES);
+    int rc = ingot_qtensor_plan_create_rows(Q8_DTYPE, raw, LROWS, COLS, 256, NULL, 2, &p);
+    if (!rc)
+        rc = ingot_qtensor_encode(p, 2, &pay);
+    ingot_qtensor_plan_free(p);
+    if (!rc)
+        rc = ingot_qrow_reader_open(Q8_DTYPE, LROWS, COLS, pay.mem, pay.pos, &rd);
+    if (!rc)
+        rc = ingot_q8_row_image(rd, image);
+    ASSERT_INT_EQ(0, rc);
+    if (rc)
+        return;
+    const uint64_t rpb = ingot_qrow_reader_rows_per_block(rd), blocks = (LROWS + rpb - 1) / rpb;
+    shard sh = {0, LROWS, NULL, NULL, NULL, 0, {0}};
+    ASSERT_INT_EQ(0, shard_area(pay.mem + ingot_qrow_reader_area_offset(rd), blocks, 0, blocks,
+                                &sh));
+    fc_buffer *img = fc_buffer_from_ptr_ctx(g_ctx, image, INGOT_Q8_ROW_IMAGE_BYTES);
+    sh.table = fc_buffer_from_ptr_ctx(g_ctx, raw, (size_t)LROWS * RB);
+    sh.area = fc_buffer_from_ptr_ctx(g_ctx, sh.area_host, sh.area_bytes);
+    sh.s = (fc_q80r_shard){sh.area, blocks, img, rpb, 256};
+    unsigned long long ids[N * HEADS];
+    for (int i = 0; i < N * HEADS; i++)   /* late rows of their groups first: the longest decodes */
+        ids[i] = i < 8 ? (unsigned long long)(256 * i + 255) : test_next() % LROWS;
+    const size_t pb = (size_t)N * HEADS * COLS * sizeof(float);
+    fc_buffer *rows = fc_buffer_from_ptr_ctx(g_ctx, ids, sizeof(ids));
+    fc_buffer *pa = fc_buffer_alloc_ctx(g_ctx, pb), *pr = fc_buffer_alloc_ctx(g_ctx, pb);
+    fc_buffer *ma = fc_buffer_alloc_ctx(g_ctx, N * 8), *mr = fc_buffer_alloc_ctx(g_ctx, N * 8);
+    int zero = 0, flag = 1;
+    fc_buffer *err = fc_buffer_from_ptr_ctx(g_ctx, &zero, sizeof(zero));
+    float *a = malloc(pb), *r = malloc(pb);
+    ASSERT_INT_EQ(0, fc_ple_gather_q80_ctx(g_ctx, sh.table, rows, pa, ma, N, HEADS, COLS, 0, LROWS));
+    ASSERT_INT_EQ(0, fc_ple_gather_q80r_ctx(g_ctx, &sh.s, rows, pr, mr, err, N, HEADS, COLS, 0,
+                                            LROWS));
+    fc_sync_ctx(g_ctx);
+    fc_buffer_to_cpu_n(pa, a, pb);
+    fc_buffer_to_cpu_n(pr, r, pb);
+    fc_buffer_to_cpu_n(err, &flag, sizeof(flag));
+    const int diff = memcmp(a, r, pb) != 0;
+    printf("  groups of 256, n %d: partials %s, corrupt flag %d\n", N,
+           diff ? "DIFFER" : "bit-identical", flag);
+    ASSERT_INT_EQ(0, diff);
+    ASSERT_INT_EQ(0, flag);
+    fc_buffer *bufs[] = {img, sh.table, sh.area, rows, pa, pr, ma, mr, err};
+    for (size_t k = 0; k < sizeof(bufs) / sizeof(bufs[0]); k++)
+        fc_buffer_free(bufs[k]);
+    free(a);
+    free(r);
+    free(sh.area_host);
+    free(image);
+    free(pay.mem);
+    free(raw);
+    ingot_qrow_reader_close(rd);
+}
+
 /* fc_q80r_check of a shard: rows that differ from raw. */
 static unsigned long long check_shard(shard *s) {
     unsigned long long init[2] = {0, ~0ull}, out[2] = {0, 0};
@@ -271,6 +334,7 @@ int main(void) {
         return 1;
     }
     RUN_TEST(gather_bit_identical);
+    RUN_TEST(gather_long_groups);
     RUN_TEST(check_every_row);
     RUN_TEST(report_timing);
     TEST_REPORT();
