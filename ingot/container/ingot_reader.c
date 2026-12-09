@@ -127,6 +127,15 @@ const ingot_entry *ingot_reader_entry(const ingot_reader *r, size_t i) {
     return (r && i < r->header.entry_count) ? &r->entries[i] : NULL;
 }
 
+const uint8_t *ingot_reader_payload(const ingot_reader *r, size_t i, uint64_t *size) {
+    const ingot_entry *e = ingot_reader_entry(r, i);
+    if (!e)
+        return NULL;
+    if (size)
+        *size = e->payload_size;
+    return r->map + e->payload_offset;
+}
+
 int ingot_reader_find(const ingot_reader *r, const char *name, size_t *index) {
     for (size_t i = 0; r && name && i < r->header.entry_count; i++) {
         if (r->entries[i].name[0] && !strcmp(r->entries[i].name, name)) {

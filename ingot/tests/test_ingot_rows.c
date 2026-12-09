@@ -343,9 +343,12 @@ static void test_rows_file(void) {
     ingot_reader_close(rp);
     free(file_p);
     ingot_qrow_reader *q = NULL;
-    ASSERT_INT_EQ(0, ingot_qrow_reader_open(Q8_DTYPE, R, C,
-                                            file + e->payload_offset + INGOT_PAYLOAD_FRAME_BYTES,
-                                            e->payload_size - INGOT_PAYLOAD_FRAME_BYTES, &q));
+    uint64_t psize = 0;
+    const uint8_t *payload = ingot_reader_payload(r, at, &psize); /* the reader's mapping */
+    ASSERT_TRUE(payload && psize == e->payload_size &&
+                !memcmp(payload, file + e->payload_offset, (size_t)psize));
+    ASSERT_INT_EQ(0, ingot_qrow_reader_open(Q8_DTYPE, R, C, payload + INGOT_PAYLOAD_FRAME_BYTES,
+                                            psize - INGOT_PAYLOAD_FRAME_BYTES, &q));
     int bad = 0;
     for (uint64_t i = 0; q && i < R; i++)
         bad += ingot_qrow_reader_row(q, i, row) != 0 || memcmp(row, table + i * rb, (size_t)rb);
