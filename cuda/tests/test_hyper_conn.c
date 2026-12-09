@@ -15,7 +15,8 @@
  * float64. Batched calls must give each token the bits of a one-token call. The launch
  * census must show 2 launches per one-token mixer (combine fused), 3 per batched mixer and
  * 1 per standalone combine. A Q8_0 mixer must give exactly the bits of the same weights
- * widened to F32 (what a loader without the Q8_0 kernels uploads), decode and batched.
+ * widened to F32 (what a loader without the Q8_0 kernels uploads), decode and batched (Q8_0
+ * batches use larger token tiles than F32: bits must not depend on the tile).
  *
  * Red proof: build the PTX with NVCCFLAGS_EXTRA=-DFC_HC_RED=1, 2, 3 or 4 (hyper_conn.cu);
  * each mutation must fail this test.
@@ -468,6 +469,9 @@ static void test_qwen4_q80(void) {
     ASSERT_TRUE(run_case(&h, 5, 1, 1, "qwen4 q80 head mixer batch") <= HC_TOL);
     ASSERT_TRUE(q80_matches_f32(&s, 1, 1, "qwen4 q80 = f32, decode"));
     ASSERT_TRUE(q80_matches_f32(&s, 9, 1, "qwen4 q80 = f32, batch"));
+    /* Q8_0 batches take larger token tiles than F32 (16 / 8 vs 8 / 4): partial tiles, a chunk */
+    ASSERT_TRUE(q80_matches_f32(&s, 37, 0, "qwen4 q80 = f32, batch"));
+    ASSERT_TRUE(q80_matches_f32(&s, 256, 1, "qwen4 q80 = f32, chunk"));
     ASSERT_TRUE(q80_matches_f32(&h, 1, 0, "qwen4 q80 = f32, head"));
 }
 
