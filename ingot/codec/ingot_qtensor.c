@@ -595,6 +595,12 @@ uint64_t ingot_qrow_reader_rows_per_block(const ingot_qrow_reader *r) {
 
 uint64_t ingot_qrow_reader_area_offset(const ingot_qrow_reader *r) { return r->area_offset; }
 
+const uint8_t *ingot_qrow_reader_area(const ingot_qrow_reader *r, uint64_t *blocks) {
+    if (blocks)
+        *blocks = r->area.block_count;
+    return r->area.offsets;
+}
+
 uint32_t ingot_qrow_reader_contexts(const ingot_qrow_reader *r) {
     return r->dec->shape.model.contexts;
 }

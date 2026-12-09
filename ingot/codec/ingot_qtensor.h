@@ -203,13 +203,15 @@ int ingot_qrow_reader_open(ingot_dtype dtype, uint64_t rows, uint64_t cols,
 
 /**
  * Layout for a device decoder: rows per group and per coded block, where the block area starts
- * (relative to payload), the context count and each context's table.
+ * (relative to payload; ingot_qrow_reader_area: its address and block count), the context count
+ * and each context's table.
  *
  * Thread-safe: yes   Reentrant: yes   Signal-safe: yes
  */
 uint32_t ingot_qrow_reader_group_rows(const ingot_qrow_reader *r);
 uint64_t ingot_qrow_reader_rows_per_block(const ingot_qrow_reader *r);
 uint64_t ingot_qrow_reader_area_offset(const ingot_qrow_reader *r);
+const uint8_t *ingot_qrow_reader_area(const ingot_qrow_reader *r, uint64_t *blocks);
 uint32_t ingot_qrow_reader_contexts(const ingot_qrow_reader *r);
 const ingot_rans_table *ingot_qrow_reader_table(const ingot_qrow_reader *r, uint32_t ctx);
 
