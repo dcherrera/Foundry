@@ -1892,7 +1892,7 @@ int fc_hc_q80_available_ctx(fc_cuda_ctx *ctx);
  * then the mixer runs on X_out. One token takes exactly two launches, so a decode layer's
  * mixers are four: mix(attn, combining the previous MoE output), block, mix(ffn, combining
  * the block output), MoE. A batch (n > 1, hc * n_embd a multiple of 1024, 16-byte rows)
- * takes three, reading each weight once per 8 tokens (Q8_0: per 16 in [D;J], 8 in U). Each token's results are
+ * takes three, reading each weight once per 8 tokens. Each token's results are
  * bit-identical whatever n is.
  *
  * @param n  tokens, 1..65535
