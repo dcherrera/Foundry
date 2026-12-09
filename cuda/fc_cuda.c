@@ -1450,7 +1450,7 @@ static void fc_ctx_load_kernels(fc_cuda_ctx *ctx)
                 *hc_funcs[i] = NULL;
         } else {   /* the Q8_0 weight variants: optional, absent from an older PTX */
             const char *q8_names[] = { "fc_hc_down_q80", "fc_hc_down_nx_q80",
-                                       "fc_hc_up_mix_q80", "fc_hc_up_mix_q80_nt8" };
+                                       "fc_hc_up_mix_q80", "fc_hc_up_mix_q80_nt4" };
             CUfunction *q8_funcs[] = { &ctx->kern_hc_down[2], &ctx->kern_hc_down_nx[2],
                                        &ctx->kern_hc_up_mix[2][0], &ctx->kern_hc_up_mix[2][1] };
             for (int i = 0; i < 4; i++)
@@ -8283,9 +8283,6 @@ int fc_ple_apply_ctx(fc_cuda_ctx *ctx, const fc_ple_weights *w, fc_buffer *e, fc
 #define FC_HC_TILE_TOKENS 4     /* hyper_conn.cu FC_HC_TILE_TOKENS */
 #define FC_HC_DOWN_TILE 8       /* hyper_conn.cu FC_HC_DOWN_TILE */
 #define FC_HC_STAGE 1024        /* hyper_conn.cu FC_HC_STAGE */
-#define FC_HC_Q8_UP_TILE 8      /* hyper_conn.cu FC_HC_Q8_UP_TILE */
-#define FC_HC_Q8_DOWN_TILE 16   /* hyper_conn.cu FC_HC_Q8_DOWN_TILE */
-#define FC_HC_Q8_STAGE 512      /* hyper_conn.cu FC_HC_Q8_STAGE */
 #define FC_HC_THREADS 256       /* 8 warps: one [D;J] row or one output column each */
 #define FC_HC_WARPS (FC_HC_THREADS / 32)
 #define FC_HC_SHARED_MAX (48 * 1024)
@@ -8393,9 +8390,7 @@ static int fc_hc_launch_down(fc_cuda_ctx *ctx, int wt, fc_hc_args *a, size_t nor
 {
     const int rows = a->lr + (a->wj ? a->hc : 0);
     const unsigned row_blocks = (unsigned)((rows + FC_HC_WARPS - 1) / FC_HC_WARPS);
-    const int dtile = wt == 2 ? FC_HC_Q8_DOWN_TILE : FC_HC_DOWN_TILE;
-    const int stage = wt == 2 ? FC_HC_Q8_STAGE : FC_HC_STAGE;
-    if (a->n == 1 || !a->dvec || (a->hc * a->e) % stage != 0) {
+    if (a->n == 1 || !a->dvec || (a->hc * a->e) % FC_HC_STAGE != 0) {
         void *args[] = { &a->X, &a->y, &a->injp, &a->Xo, &a->gamma, &a->wd, &a->wj, &a->ds,
                          &a->lo, &a->inj, &a->xn, &a->e, &a->hc, &a->lr, &a->eps, &a->dvec };
         return fc_hc_launch(ctx, ctx->kern_hc_down[wt], row_blocks, (unsigned)a->n,
@@ -8409,8 +8404,9 @@ static int fc_hc_launch_down(fc_cuda_ctx *ctx, int wt, fc_hc_args *a, size_t nor
                      "hc_norm") != 0)
         return -1;
     return fc_hc_launch(ctx, ctx->kern_hc_down_nx[wt], row_blocks,
-                        (unsigned)((a->n + dtile - 1) / dtile),
-                        (size_t)dtile * (size_t)stage * sizeof(float), dargs, "hc_down_nx");
+                        (unsigned)((a->n + FC_HC_DOWN_TILE - 1) / FC_HC_DOWN_TILE),
+                        (size_t)FC_HC_DOWN_TILE * FC_HC_STAGE * sizeof(float), dargs,
+                        "hc_down_nx");
 }
 
 int fc_hc_mix_ctx(fc_cuda_ctx *ctx, const fc_hc_dims *dims, const fc_hc_weights *w,
@@ -8424,7 +8420,7 @@ int fc_hc_mix_ctx(fc_cuda_ctx *ctx, const fc_hc_dims *dims, const fc_hc_weights 
     const int e = dims->n_embd, hc = dims->hc, lr = dims->low_rank, hcd = hc * e;
     const size_t norm_shared = ((size_t)hcd + FC_HC_MAX_STREAMS * (size_t)FC_HC_WARPS +
                                 FC_HC_MAX_STREAMS) * sizeof(float);
-    const int tile = n < FC_HC_TILE_TOKENS ? 1 : wt == 2 ? FC_HC_Q8_UP_TILE : FC_HC_TILE_TOKENS;
+    const int tile = n >= FC_HC_TILE_TOKENS ? FC_HC_TILE_TOKENS : 1;
     const size_t up_shared = (size_t)tile * (size_t)lr * sizeof(float);
     if (wt < 0 || norm_shared > FC_HC_SHARED_MAX || up_shared > FC_HC_SHARED_MAX ||
         (wt == 2 && !fc_hc_q80_available_ctx(ctx))) {
