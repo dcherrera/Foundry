@@ -62,7 +62,7 @@ SAN := -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-f
 FUZZ_CC ?= /opt/homebrew/opt/llvm/bin/clang -isysroot $(shell xcrun --show-sdk-path)
 
 .PHONY: all test clean bench its its-test its-asan its-fuzz
-.PHONY: its2 its2-test its2-asan its2-tsan its2-fuzz its-enc-test its-enc-fuzz
+.PHONY: its2 its2-test its2-asan its2-tsan its2-fuzz its-enc-test its-enc-fuzz ingot-fuzz
 bench: $(B)/bench_ingot_qtensor $(B)/bench_ingot_plain_blocks
 all: $(B)/ingot $(TESTS)
 
@@ -164,6 +164,13 @@ its2-tsan: $(B)/test_its_threads_tsan $(B)/test_its_enc_dict_tsan $(B)/test_its_
 	./$(B)/test_its_enc_high_tsan tests/data
 
 its2-fuzz: $(B)/fuzz_its_shard
+
+# .ingot header and directory parsers under libFuzzer (tests/fuzz_ingot_header.c).
+$(B)/fuzz_ingot_header: tests/fuzz_ingot_header.c $(LIB_SRC) $(HEADERS) | $(B)
+	$(FUZZ_CC) $(subst -O2,,$(CFLAGS)) -g -O1 -fsanitize=fuzzer,address,undefined -o $@ \
+	    tests/fuzz_ingot_header.c $(LIB_SRC) $(LDLIBS)
+
+ingot-fuzz: $(B)/fuzz_ingot_header
 
 $(B)/test_ingot_%: tests/test_ingot_%.c tests/ingot_test_files.h $(LIB_SRC) $(HEADERS) | $(B)
 	$(CC) $(CFLAGS) -o $@ $< $(LIB_SRC) $(LDLIBS)

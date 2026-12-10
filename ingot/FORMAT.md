@@ -42,6 +42,11 @@ Then the source header region verbatim (safetensors: 8-byte length + JSON; GGUF:
 before the tensor data, alignment padding included), padded to 8; then the directory, padded to
 8; then one payload per entry in entry order, each starting 8-aligned.
 
+Readers refuse a header whose source header or directory lies outside `this file's size`, whose
+directory is larger than 256 MiB (`INGOT_MAX_DIR_BYTES`; real directories take ~150 bytes per
+tensor), or whose entry count exceeds `directory size / 54` (each entry's fixed fields), before
+allocating anything sized from those fields. The writer refuses to write such a directory.
+
 ## Directory entry
 
 | Type | Field |
