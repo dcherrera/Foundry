@@ -81,6 +81,12 @@ bool fc_driver_loaded(void);
  * Reentrant: no */
 fc_cuda_ctx* fc_cuda_init_device(int device_id);
 
+/* fc_cuda_init_device with options. FC_CTX_NO_CUBLAS: no cuBLAS handle (its device memory
+ * stays free; fc_sgemm / fc_sgemv on this context then do nothing), for callers that use
+ * only foundry's kernels. */
+#define FC_CTX_NO_CUBLAS 1
+fc_cuda_ctx* fc_cuda_init_device_flags(int device_id, int flags);
+
 /* Destroy a per-device context: sync, unload modules, destroy
  * cuBLAS handle, stream and context. Safe to call with NULL. */
 void fc_cuda_ctx_free(fc_cuda_ctx *ctx);
@@ -685,6 +691,17 @@ int fc_repack_weight_q80_parity(const void *src, void *dst, long rows, int cols,
 size_t fc_moe_repack_row_bytes(int gguf_quant, int cols);
 int fc_moe_repack_weight(int gguf_quant, const void *src, void *dst,
                          long rows, int cols);
+
+/* Q8_0 experts in the half-scale layout: 272-B super-blocks [8 x f16 d][256 x s8]
+ * (the file's 8 x 34 bytes regrouped; 5.6% smaller than 288-B on the die). Upload with
+ * these and pass gguf type 8 with this row stride to the same fc_moe_* calls: a launch
+ * whose row stride is fc_moe_repack_q80h_row_bytes(cols) runs the moe_q80h module's
+ * kernels, which give the 288-B layout's bits. fc_moe_q80h_available_ctx loads that
+ * module into ctx on its first call (1 when its kernels are there; the dedup kernel is
+ * optional, as for 288-B). cols % 256 == 0 (else 0 / -1). */
+size_t fc_moe_repack_q80h_row_bytes(int cols);
+int fc_moe_repack_q80h_weight(const void *src, void *dst, long rows, int cols);
+int fc_moe_q80h_available_ctx(fc_cuda_ctx *ctx);
 
 /* Partial NEOX rotary position embedding, in place.
  * data: [n_heads * head_dim] float32. Only the first rope_dim dims of
@@ -1828,7 +1845,8 @@ typedef struct {
 } fc_hc_dims;
 
 /** One mixer's weights, GGUF rows as stored (not repacked). wtype is the GGUF type id of
- * down, inject and up: 30 (BF16) or 0 (F32). The merged [D ; J] tensor is passed as two
+ * down, inject and up: 30 (BF16), 0 (F32) or 8 (Q8_0: GGUF block_q8_0 rows, same bits as the
+ * F32 widening; needs fc_hc_q80_available_ctx). The merged [D ; J] tensor is passed as two
  * views of one buffer (fc_buffer_offset_view): down = its first low_rank rows, inject = the
  * rest. Strides are bytes per row. */
 typedef struct {
@@ -1860,6 +1878,13 @@ typedef struct {
  * Thread-safe: yes. Reentrant: yes. Signal-safe: no
  */
 int fc_hc_available_ctx(fc_cuda_ctx *ctx);
+
+/**
+ * Are the Q8_0 weight variants loaded too (absent from a PTX older than them)?
+ *
+ * Thread-safe: yes. Reentrant: yes. Signal-safe: no
+ */
+int fc_hc_q80_available_ctx(fc_cuda_ctx *ctx);
 
 /**
  * One gated mixer over n tokens on ctx's stream, optionally preceded by the previous block's

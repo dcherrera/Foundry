@@ -19,7 +19,7 @@ ARCH = sm_37
 # On-die causal GQA flash attention lives in attention.cu (kernels
 # fc_attn_qz_split, fc_attn_kv_append, fc_attn_flash_prefill).
 # Hyper-connection residual mixer + combine (Qwen4) lives in hyper_conn.cu.
-KERNELS = elementwise normalization matvec_q8 matvec_q3k matvec_kquants rope moe_routing moe_expert_group ssm_gated_delta fused_layer topk_logits attention ple_engram qsa_decode qsa_prefill hyper_conn
+KERNELS = elementwise normalization matvec_q8 matvec_q3k matvec_kquants rope moe_routing moe_expert_group ssm_gated_delta fused_layer topk_logits attention ple_engram qsa_decode qsa_prefill hyper_conn moe_q80h
 PTX_FILES = $(KERNELS:=.ptx)
 PTX_HEADER = ../cuda/fc_cuda_ptx.h
 
@@ -56,6 +56,7 @@ $(PTX_HEADER): $(PTX_FILES)
 	@echo '' >> $(PTX_HEADER)
 	@for f in $(PTX_FILES); do \
 		name=$$(echo $$f | sed 's/\.ptx//' | tr 'a-z' 'A-Z'); \
+		echo "#define FC_PTX_HAVE_$$name 1" >> $(PTX_HEADER); \
 		echo "static const char FC_PTX_$$name[] =" >> $(PTX_HEADER); \
 		sed 's/\\/\\\\/g; s/"/\\"/g; s/^/    "/; s/$$/\\n"/' $$f >> $(PTX_HEADER); \
 		echo '    ;' >> $(PTX_HEADER); \
@@ -66,3 +67,6 @@ $(PTX_HEADER): $(PTX_FILES)
 
 clean:
 	rm -f $(PTX_FILES)
+
+# moe_q80h.cu includes moe_expert_group.cu
+moe_q80h.ptx: moe_expert_group.cu

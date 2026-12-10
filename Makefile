@@ -707,6 +707,12 @@ test-moe-q80-rowsplit: cuda/tests/test_moe_q80_rowsplit
 cuda/tests/test_moe_q80_rowsplit: cuda/tests/test_moe_q80_rowsplit.c cuda/fc_cuda.c cuda/fc_cuda.h cuda/fc_cuda_ptx.h
 	$(CC) $(CFLAGS) -o $@ cuda/tests/test_moe_q80_rowsplit.c cuda/fc_cuda.c -lm -ldl
 
+test-moe-q80h: cuda/tests/test_moe_q80h
+	./cuda/tests/test_moe_q80h
+
+cuda/tests/test_moe_q80h: cuda/tests/test_moe_q80h.c cuda/fc_cuda.c cuda/fc_cuda.h cuda/fc_cuda_ptx.h
+	$(CC) $(CFLAGS) -o $@ cuda/tests/test_moe_q80h.c cuda/fc_cuda.c -lm -ldl
+
 test-moe-q80-dedup: cuda/tests/test_moe_q80_dedup
 	./cuda/tests/test_moe_q80_dedup
 
