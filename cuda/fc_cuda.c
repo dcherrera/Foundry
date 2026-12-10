@@ -662,6 +662,8 @@ struct fc_cuda_ctx {
     CUfunction kern_hc_down[3];         /* by weight type: F32, BF16, Q8_0 (optional) */
     CUfunction kern_hc_down_nx[3];      /* batches: after kern_hc_norm */
     CUfunction kern_hc_up_mix[3][2];
+    CUfunction kern_hc_down_rx[3];      /* large batches: 4 rows per warp, 16-token tiles */
+    CUfunction kern_hc_up_mix_t[3];     /* large batches: 8-token tiles, warp sums at once */
     CUfunction kern_hc_combine;
     CUfunction kern_hc_norm;
 
@@ -1448,13 +1450,17 @@ static void fc_ctx_load_kernels(fc_cuda_ctx *ctx)
                                    "fc_hc_up_mix_f32", "fc_hc_up_mix_f32_nt4",
                                    "fc_hc_up_mix_bf16", "fc_hc_up_mix_bf16_nt4",
                                    "fc_hc_combine", "fc_hc_norm",
-                                   "fc_hc_down_nx_f32", "fc_hc_down_nx_bf16" };
+                                   "fc_hc_down_nx_f32", "fc_hc_down_nx_bf16",
+                                   "fc_hc_down_rx_f32", "fc_hc_down_rx_bf16",
+                                   "fc_hc_up_mix_f32_nt8", "fc_hc_up_mix_bf16_nt8" };
         CUfunction *hc_funcs[] = {
             &ctx->kern_hc_down[0], &ctx->kern_hc_down[1],
             &ctx->kern_hc_up_mix[0][0], &ctx->kern_hc_up_mix[0][1],
             &ctx->kern_hc_up_mix[1][0], &ctx->kern_hc_up_mix[1][1],
             &ctx->kern_hc_combine, &ctx->kern_hc_norm,
-            &ctx->kern_hc_down_nx[0], &ctx->kern_hc_down_nx[1]
+            &ctx->kern_hc_down_nx[0], &ctx->kern_hc_down_nx[1],
+            &ctx->kern_hc_down_rx[0], &ctx->kern_hc_down_rx[1],
+            &ctx->kern_hc_up_mix_t[0], &ctx->kern_hc_up_mix_t[1]
         };
         const int n_hc = (int)(sizeof(hc_funcs) / sizeof(hc_funcs[0]));
         if (fc_load_ptx_module(FC_PTX_HYPER_CONN, &ctx->mod_hc, hc_names, hc_funcs, n_hc) != 0) {
@@ -1464,10 +1470,12 @@ static void fc_ctx_load_kernels(fc_cuda_ctx *ctx)
                 *hc_funcs[i] = NULL;
         } else {   /* the Q8_0 weight variants: optional, absent from an older PTX */
             const char *q8_names[] = { "fc_hc_down_q80", "fc_hc_down_nx_q80",
-                                       "fc_hc_up_mix_q80", "fc_hc_up_mix_q80_nt4" };
+                                       "fc_hc_up_mix_q80", "fc_hc_up_mix_q80_nt4",
+                                       "fc_hc_down_rx_q80", "fc_hc_up_mix_q80_nt8" };
             CUfunction *q8_funcs[] = { &ctx->kern_hc_down[2], &ctx->kern_hc_down_nx[2],
-                                       &ctx->kern_hc_up_mix[2][0], &ctx->kern_hc_up_mix[2][1] };
-            for (int i = 0; i < 4; i++)
+                                       &ctx->kern_hc_up_mix[2][0], &ctx->kern_hc_up_mix[2][1],
+                                       &ctx->kern_hc_down_rx[2], &ctx->kern_hc_up_mix_t[2] };
+            for (int i = 0; i < 6; i++)
                 if (p_cuModuleGetFunction(q8_funcs[i], ctx->mod_hc, q8_names[i]) != CUDA_SUCCESS)
                     *q8_funcs[i] = NULL;
         }
@@ -8362,6 +8370,10 @@ int fc_ple_apply_ctx(fc_cuda_ctx *ctx, const fc_ple_weights *w, fc_buffer *e, fc
 #define FC_HC_TILE_TOKENS 4     /* hyper_conn.cu FC_HC_TILE_TOKENS */
 #define FC_HC_DOWN_TILE 8       /* hyper_conn.cu FC_HC_DOWN_TILE */
 #define FC_HC_STAGE 1024        /* hyper_conn.cu FC_HC_STAGE */
+#define FC_HC_ROWS 4            /* hyper_conn.cu FC_HC_ROWS */
+#define FC_HC_ROWS_TILE 16      /* hyper_conn.cu FC_HC_ROWS_TILE */
+#define FC_HC_ROWS_STAGE 512    /* hyper_conn.cu FC_HC_ROWS_STAGE */
+#define FC_HC_UP_TILE 8         /* hyper_conn.cu FC_HC_UP_TILE */
 #define FC_HC_THREADS 256       /* 8 warps: one [D;J] row or one output column each */
 #define FC_HC_WARPS (FC_HC_THREADS / 32)
 #define FC_HC_SHARED_MAX (48 * 1024)
@@ -8372,13 +8384,39 @@ int fc_hc_available_ctx(fc_cuda_ctx *ctx)
     return fc_cuda_ctx_available(ctx) && ctx->kern_hc_down[0] && ctx->kern_hc_down[1] &&
            ctx->kern_hc_down_nx[0] && ctx->kern_hc_down_nx[1] && ctx->kern_hc_norm &&
            ctx->kern_hc_up_mix[0][0] && ctx->kern_hc_up_mix[0][1] &&
-           ctx->kern_hc_up_mix[1][0] && ctx->kern_hc_up_mix[1][1] && ctx->kern_hc_combine;
+           ctx->kern_hc_up_mix[1][0] && ctx->kern_hc_up_mix[1][1] && ctx->kern_hc_combine &&
+           ctx->kern_hc_down_rx[0] && ctx->kern_hc_down_rx[1] && ctx->kern_hc_up_mix_t[0] &&
+           ctx->kern_hc_up_mix_t[1];
 }
 
 int fc_hc_q80_available_ctx(fc_cuda_ctx *ctx)
 {
     return fc_hc_available_ctx(ctx) && ctx->kern_hc_down[2] && ctx->kern_hc_down_nx[2] &&
-           ctx->kern_hc_up_mix[2][0] && ctx->kern_hc_up_mix[2][1];
+           ctx->kern_hc_up_mix[2][0] && ctx->kern_hc_up_mix[2][1] && ctx->kern_hc_down_rx[2] &&
+           ctx->kern_hc_up_mix_t[2];
+}
+
+/* Batches of at least this many tokens take the large-batch kernels (fc_hc_down_rx_*,
+ * fc_hc_up_mix_*_nt8; same bits). FC_HC_BATCH_MIN_N=<n> moves it; 0 = never (the 8-token
+ * [D;J] and 4-token U tiles at every n). */
+#define FC_HC_BATCH_MIN_N_DEFAULT 16
+
+static int fc_hc_batch_min_n(void)
+{
+    static int v = -1;
+    if (v < 0) {
+        const char *e = getenv("FC_HC_BATCH_MIN_N");
+        v = e ? atoi(e) : FC_HC_BATCH_MIN_N_DEFAULT;
+        if (v < 0)
+            v = 0;
+    }
+    return v;
+}
+
+static int fc_hc_large_batch(int n)
+{
+    const int min_n = fc_hc_batch_min_n();
+    return min_n && n >= min_n && n > 1;
 }
 
 static CUdeviceptr fc_hc_ptr(const fc_buffer *b)
@@ -8482,6 +8520,14 @@ static int fc_hc_launch_down(fc_cuda_ctx *ctx, int wt, fc_hc_args *a, size_t nor
     if (fc_hc_launch(ctx, ctx->kern_hc_norm, (unsigned)a->n, 1, norm_shared, nargs,
                      "hc_norm") != 0)
         return -1;
+    if (fc_hc_large_batch(a->n) && (a->hc * a->e) % FC_HC_ROWS_STAGE == 0) {
+        const int groups = (rows + FC_HC_ROWS - 1) / FC_HC_ROWS;
+        return fc_hc_launch(ctx, ctx->kern_hc_down_rx[wt],
+                            (unsigned)((a->n + FC_HC_ROWS_TILE - 1) / FC_HC_ROWS_TILE),
+                            (unsigned)((groups + FC_HC_WARPS - 1) / FC_HC_WARPS),
+                            (size_t)FC_HC_ROWS_TILE * FC_HC_ROWS_STAGE * sizeof(float), dargs,
+                            "hc_down_rx");
+    }
     return fc_hc_launch(ctx, ctx->kern_hc_down_nx[wt], row_blocks,
                         (unsigned)((a->n + FC_HC_DOWN_TILE - 1) / FC_HC_DOWN_TILE),
                         (size_t)FC_HC_DOWN_TILE * FC_HC_STAGE * sizeof(float), dargs,
@@ -8499,7 +8545,8 @@ int fc_hc_mix_ctx(fc_cuda_ctx *ctx, const fc_hc_dims *dims, const fc_hc_weights 
     const int e = dims->n_embd, hc = dims->hc, lr = dims->low_rank, hcd = hc * e;
     const size_t norm_shared = ((size_t)hcd + FC_HC_MAX_STREAMS * (size_t)FC_HC_WARPS +
                                 FC_HC_MAX_STREAMS) * sizeof(float);
-    const int tile = n >= FC_HC_TILE_TOKENS ? FC_HC_TILE_TOKENS : 1;
+    const int big = fc_hc_large_batch(n);
+    const int tile = big ? FC_HC_UP_TILE : n >= FC_HC_TILE_TOKENS ? FC_HC_TILE_TOKENS : 1;
     const size_t up_shared = (size_t)tile * (size_t)lr * sizeof(float);
     if (wt < 0 || norm_shared > FC_HC_SHARED_MAX || up_shared > FC_HC_SHARED_MAX ||
         (wt == 2 && !fc_hc_q80_available_ctx(ctx))) {
@@ -8518,10 +8565,14 @@ int fc_hc_mix_ctx(fc_cuda_ctx *ctx, const fc_hc_dims *dims, const fc_hc_weights 
     if (fc_ctx_enter(ctx) != 0)
         return -1;
     int rc = fc_hc_launch_down(ctx, wt, &a, norm_shared);
-    if (rc == 0)
-        rc = fc_hc_launch(ctx, ctx->kern_hc_up_mix[wt][tile > 1],
-                          (unsigned)((e + FC_HC_WARPS - 1) / FC_HC_WARPS),
-                          (unsigned)((n + tile - 1) / tile), up_shared, up_args, "hc_up_mix");
+    const unsigned cols = (unsigned)((e + FC_HC_WARPS - 1) / FC_HC_WARPS);
+    const unsigned tiles = (unsigned)((n + tile - 1) / tile);
+    if (rc == 0 && big)   /* tiles first (fc_hc_up_mix_*_nt8) */
+        rc = fc_hc_launch(ctx, ctx->kern_hc_up_mix_t[wt], tiles, cols, up_shared, up_args,
+                          "hc_up_mix");
+    else if (rc == 0)
+        rc = fc_hc_launch(ctx, ctx->kern_hc_up_mix[wt][tile > 1], cols, tiles, up_shared,
+                          up_args, "hc_up_mix");
     fc_ctx_leave();
     return rc;
 }

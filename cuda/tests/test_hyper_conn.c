@@ -16,13 +16,16 @@
  * census must show 2 launches per one-token mixer (combine fused), 3 per batched mixer and
  * 1 per standalone combine. A Q8_0 mixer must give exactly the bits of the same weights
  * widened to F32 (what a loader without the Q8_0 kernels uploads), decode and batched (partial
- * token tiles and a full prefill chunk included).
+ * token tiles and a full prefill chunk included). Batches of FC_HC_BATCH_MIN_N tokens or more
+ * (default 16) take the large-batch kernels: the "large batch" and "chunk" cases check their
+ * bits against one-token calls; run the suite again with FC_HC_BATCH_MIN_N=2 to put every
+ * batch through them, and with FC_HC_BATCH_MIN_N=0 for none.
  *
  * Red proof: build the PTX with NVCCFLAGS_EXTRA=-DFC_HC_RED=1, 2, 3 or 4 (hyper_conn.cu);
  * each mutation must fail this test.
  *
  * Build: make USE_CUDA=1 test-hyper-conn. `test_hyper_conn --timing N` runs only the timing
- * at n = N (1, 8, 64 or 256), for a profiler.
+ * at n = N (1, 8, 16, 64 or 256), for a profiler.
  */
 
 #include "lib/test.h"
@@ -414,17 +417,21 @@ static void test_qwen4_bf16_batch_bits(void) {
     const hc_shape s = { 2048, 4, 256, HC_GGUF_BF16, 1 };
     ASSERT_TRUE(run_case(&s, 7, 1, 1, "qwen4 bf16 batch") <= HC_TOL);
     ASSERT_TRUE(run_case(&s, 3, 0, 1, "qwen4 bf16 batch < tile") <= HC_TOL);
+    ASSERT_TRUE(run_case(&s, 37, 1, 1, "qwen4 bf16 large batch") <= HC_TOL);
 }
 
 static void test_qwen4_head_mixer(void) {
     const hc_shape s = { 2048, 4, 256, HC_GGUF_BF16, 0 };
     ASSERT_TRUE(run_case(&s, 1, 1, 0, "qwen4 head mixer") <= HC_TOL);
     ASSERT_TRUE(run_case(&s, 5, 1, 1, "qwen4 head mixer batch") <= HC_TOL);
+    ASSERT_TRUE(run_case(&s, 21, 1, 1, "qwen4 head mixer large batch") <= HC_TOL);
 }
 
 static void test_qwen4_f32(void) {
     const hc_shape s = { 2048, 4, 256, HC_GGUF_F32, 1 };
     ASSERT_TRUE(run_case(&s, 6, 1, 1, "qwen4 f32") <= HC_TOL);
+    ASSERT_TRUE(run_case(&s, 40, 0, 1, "qwen4 f32 large batch") <= HC_TOL);
+    ASSERT_TRUE(run_case(&s, 256, 1, 1, "qwen4 f32 chunk") <= HC_TOL);
 }
 
 /* A Q8_0 mixer against its F32 widening on the same inputs: every output bit for bit. */
@@ -467,6 +474,7 @@ static void test_qwen4_q80(void) {
     ASSERT_TRUE(run_case(&s, 1, 1, 0, "qwen4 q80 combine+mix") <= HC_TOL);
     ASSERT_TRUE(run_case(&s, 7, 1, 1, "qwen4 q80 batch") <= HC_TOL);
     ASSERT_TRUE(run_case(&h, 5, 1, 1, "qwen4 q80 head mixer batch") <= HC_TOL);
+    ASSERT_TRUE(run_case(&s, 33, 1, 1, "qwen4 q80 large batch") <= HC_TOL);
     ASSERT_TRUE(q80_matches_f32(&s, 1, 1, "qwen4 q80 = f32, decode"));
     ASSERT_TRUE(q80_matches_f32(&s, 9, 1, "qwen4 q80 = f32, batch"));
     /* partial token tiles, a prefill chunk */
@@ -479,6 +487,7 @@ static void test_tiny_model_shape(void) {
     const hc_shape s = { 64, 4, 8, HC_GGUF_BF16, 1 }, h = { 64, 4, 8, HC_GGUF_BF16, 0 };
     ASSERT_TRUE(run_case(&s, 5, 1, 1, "tiny bf16") <= HC_TOL);
     ASSERT_TRUE(run_case(&h, 2, 0, 1, "tiny head mixer") <= HC_TOL);
+    ASSERT_TRUE(run_case(&s, 17, 1, 1, "tiny bf16 large batch") <= HC_TOL);
 }
 
 /* The CPU reference's worked example (4 streams of 4, rank 2, F32), expected values from
@@ -701,12 +710,12 @@ static double graph_us_per_call(int op, const fc_hc_dims *d, const fc_hc_weights
  * driver's launch cost, not the die. */
 static void time_mixer(int wtype, const char *tname) {
     const hc_shape s = { 2048, 4, 256, wtype, 1 };
-    const int ns[4] = { 1, 8, 64, 256 }, iters = 400;   /* host calls at n = 1 */
+    const int ns[5] = { 1, 8, 16, 64, 256 }, iters = 400;   /* host calls at n = 1 */
     hc_model md;
     model_init(&md, &s);
     const double wbytes = (double)(2 * s.lr + s.hc) * s.hc * s.e *
                           (wtype == HC_GGUF_Q80 ? 34.0 / 32.0 : wtype == HC_GGUF_F32 ? 4.0 : 2.0);
-    for (int k = 0; k < 4; k++) {
+    for (int k = 0; k < 5; k++) {
         if (g_timing_only && ns[k] != g_timing_only)
             continue;
         hc_call c;
