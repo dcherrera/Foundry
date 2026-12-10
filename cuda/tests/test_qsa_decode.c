@@ -17,7 +17,11 @@
  *                 (relative) of the budget-th score (the rank-512 tie rule); exact on the
  *                 planted-ties case (equal scores must go to the lower block index)
  *   attention     |d| <= 1e-4 * max|ref| over the rows the device selected, read as the
- *                 device reads them (Q4_0 body, fp16 sink + recent window)
+ *                 device reads them (Q4_0 body, fp16 sink + recent window; f16 / Q8_0 rows)
+ *   KV bytes      f16 / Q8_0 / Q8W caches (fc_qsa_kv_append_ctx / _sw_ctx): every row
+ *                 byte-identical to the host's rounding / Q8_0 quantization of the same values
+ *                 (qsa_decode_ref.h); Q8W also its fp16 sink rows and window ring
+ *   Q8W           the Q8_0 body under Q4's fp16 sink / window shadow (fc_qsa_attn_decode_sw_ctx)
  * Times per check (mean of 100 replays after 20 warm-up): the whole sequence, then score,
  * select and attention + combine alone (launch overhead included).
  *
@@ -66,19 +70,33 @@ typedef struct {
     int n_tokens;
     int n_checks; /* 0: every position */
     int checks[QSA_MAX_CHECKS];
+    int kvt;      /* q4 = 0: the cache format, FC_KV_FP32 / FC_KV_F16 / FC_KV_Q8 / FC_KV_Q8W
+                     (sink / win its shadow) */
 } QsaCase;
 
 static const QsaCase qsa_cases[] = {
-    { "real-n100", 16, 2, 256, 4, 128, 64, 4, 512, 1, 4, 128, 1, 0, 100, 1, { 99 } },
+    { "real-n100", 16, 2, 256, 4, 128, 64, 4, 512, 1, 4, 128, 1, 0, 100, 1, { 99 }, FC_KV_FP32 },
     { "real-n3k", 16, 2, 256, 4, 128, 64, 4, 512, 1, 4, 128, 1, 0, 3000, 6,
-      { 2049, 2050, 2051, 2052, 2054, 2999 } },
-    { "real-n40k", 16, 2, 256, 4, 128, 64, 4, 512, 1, 4, 128, 1, 0, 40000, 2, { 39997, 39999 } },
+      { 2049, 2050, 2051, 2052, 2054, 2999 }, FC_KV_FP32 },
+    { "real-n40k", 16, 2, 256, 4, 128, 64, 4, 512, 1, 4, 128, 1, 0, 40000, 2, { 39997, 39999 },
+      FC_KV_FP32 },
     { "real-n3k-fp32", 16, 2, 256, 4, 128, 64, 4, 512, 0, 0, 0, 0, 0, 3000, 3,
-      { 2050, 2053, 2999 } },
+      { 2050, 2053, 2999 }, FC_KV_FP32 },
     { "real-n3k-planted-ties", 16, 2, 256, 4, 128, 64, 4, 512, 1, 4, 128, 1, 1, 3000, 1,
-      { 2999 } },
-    { "tiny-q4", 4, 2, 32, 2, 32, 8, 4, 2, 1, 4, 8, 1, 0, 64, 0, { 0 } },
-    { "tiny-fp32", 4, 2, 32, 2, 32, 8, 4, 2, 0, 0, 0, 0, 0, 40, 0, { 0 } },
+      { 2999 }, FC_KV_FP32 },
+    { "tiny-q4", 4, 2, 32, 2, 32, 8, 4, 2, 1, 4, 8, 1, 0, 64, 0, { 0 }, FC_KV_FP32 },
+    { "tiny-fp32", 4, 2, 32, 2, 32, 8, 4, 2, 0, 0, 0, 0, 0, 40, 0, { 0 }, FC_KV_FP32 },
+    { "real-n3k-f16", 16, 2, 256, 4, 128, 64, 4, 512, 0, 0, 0, 1, 0, 3000, 3,
+      { 2050, 2053, 2999 }, FC_KV_F16 },
+    { "real-n3k-q8", 16, 2, 256, 4, 128, 64, 4, 512, 0, 0, 0, 1, 0, 3000, 3,
+      { 2050, 2053, 2999 }, FC_KV_Q8 },
+    { "real-n40k-q8", 16, 2, 256, 4, 128, 64, 4, 512, 0, 0, 0, 1, 0, 40000, 1, { 39999 },
+      FC_KV_Q8 },
+    { "tiny-f16", 4, 2, 32, 2, 32, 8, 4, 2, 0, 0, 0, 1, 0, 40, 0, { 0 }, FC_KV_F16 },
+    { "tiny-q8", 4, 2, 32, 2, 32, 8, 4, 2, 0, 0, 0, 1, 0, 40, 0, { 0 }, FC_KV_Q8 },
+    { "tiny-q8w", 4, 2, 32, 2, 32, 8, 4, 2, 0, 4, 8, 1, 0, 64, 0, { 0 }, FC_KV_Q8W },
+    { "real-n3k-q8w", 16, 2, 256, 4, 128, 64, 4, 512, 0, 4, 128, 1, 0, 3000, 3,
+      { 2050, 2053, 2999 }, FC_KV_Q8W },
 };
 
 /* Host data of one case. */
@@ -174,7 +192,7 @@ static void qsa_make_device(fc_cuda_ctx *ctx, const QsaCase *c, const QsaHost *h
     const int n = c->n_tokens, hd = c->head_dim, nkv = c->n_head_kv;
     const size_t kv = (size_t)n * nkv * hd;
     const size_t row = c->q4 ? (size_t)(hd / QSA_REF_Q4_BLK) * QSA_REF_Q4_BLK_BYTES
-                             : (size_t)hd * sizeof(float);
+                             : fc_kv_row_bytes(c->kvt, hd);
     int *positions = malloc((size_t)n * sizeof(*positions));
     if (!positions)
         exit(2);
@@ -245,9 +263,13 @@ static void qsa_append(fc_cuda_ctx *ctx, const QsaCase *c, QsaDevice *d, int fro
         fc_attn_kv_append_q4_ctx(ctx, k_new, v_new, d->k_cache, d->v_cache, d->k_sink,
                                  d->v_sink, d->k_win, d->v_win, nkv, hd, c->n_tokens, from,
                                  npos, c->sink, c->win);
+    else if (c->kvt == FC_KV_Q8W)
+        QSA_LAUNCH(fc_qsa_kv_append_sw_ctx(ctx, k_new, v_new, d->k_cache, d->v_cache, d->k_sink,
+                                           d->v_sink, d->k_win, d->v_win, nkv, hd, c->n_tokens,
+                                           from, npos, c->sink, c->win, c->kvt));
     else
-        fc_attn_kv_append_ctx(ctx, k_new, v_new, d->k_cache, d->v_cache, nkv, hd, c->n_tokens,
-                              from, npos);
+        QSA_LAUNCH(fc_qsa_kv_append_ctx(ctx, k_new, v_new, d->k_cache, d->v_cache, nkv, hd,
+                                        c->n_tokens, from, npos, c->kvt));
     fc_buffer_free_view(k_new);
     fc_buffer_free_view(v_new);
     for (int p = from; p <= to; p++) {
@@ -283,11 +305,17 @@ static void qsa_decode(fc_cuda_ctx *ctx, const QsaCase *c, QsaDevice *d, fc_buff
                                              d->l, d->acc, d->out, c->n_head, c->n_head_kv,
                                              c->head_dim, c->n_tokens, c->cr, c->budget_blocks,
                                              split_len, c->sink, c->win, scale));
+    else if (c->kvt == FC_KV_Q8W)
+        QSA_LAUNCH(fc_qsa_attn_decode_sw_ctx(ctx, d->q, d->z, d->k_cache, d->v_cache, d->k_sink,
+                                             d->v_sink, d->k_win, d->v_win, d->sel, pos, d->m,
+                                             d->l, d->acc, d->out, c->n_head, c->n_head_kv,
+                                             c->head_dim, c->n_tokens, c->cr, c->budget_blocks,
+                                             split_len, c->sink, c->win, scale, c->kvt));
     else
-        QSA_LAUNCH(fc_qsa_attn_decode_ctx(ctx, d->q, d->z, d->k_cache, d->v_cache, d->sel, pos,
-                                          d->m, d->l, d->acc, d->out, c->n_head, c->n_head_kv,
-                                          c->head_dim, c->n_tokens, c->cr, c->budget_blocks,
-                                          split_len, scale));
+        QSA_LAUNCH(fc_qsa_attn_decode_kvt_ctx(ctx, d->q, d->z, d->k_cache, d->v_cache, d->sel,
+                                              pos, d->m, d->l, d->acc, d->out, c->n_head,
+                                              c->n_head_kv, c->head_dim, c->n_tokens, c->cr,
+                                              c->budget_blocks, split_len, scale, c->kvt));
 }
 
 /* Mean microseconds of the given stages over QSA_TIMING_REPS replays, after
@@ -433,12 +461,84 @@ static float qsa_kv_value(const QsaCase *c, const float *src, const unsigned cha
                           int r, int g, int e, int p) {
     const int hd = c->head_dim;
     const float x = src[((size_t)r * c->n_head_kv + g) * hd + e];
+    if (!c->q4 && c->kvt == FC_KV_F16)
+        return qsa_ref_round_f16(x);
+    if (!c->q4 && c->kvt == FC_KV_Q8W && (r < c->sink || (c->win > 0 && r > p - c->win)))
+        return qsa_ref_round_f16(x);
+    if (!c->q4 && (c->kvt == FC_KV_Q8 || c->kvt == FC_KV_Q8W))
+        return qsa_ref_q8_elem(cache + ((size_t)g * c->n_tokens + r) * fc_kv_row_bytes(c->kvt, hd),
+                               e);
     if (!c->q4)
         return x;
     if (r < c->sink || (c->win > 0 && r > p - c->win))
         return qsa_ref_round_f16(x);
     const size_t row = (size_t)(hd / QSA_REF_Q4_BLK) * QSA_REF_Q4_BLK_BYTES;
     return qsa_ref_q4_elem(cache + ((size_t)g * c->n_tokens + r) * row, e);
+}
+
+/* Rows 0..p of the device's f16 / Q8_0 K and V caches against the host's rounding /
+ * quantization of the same values. Returns the count of differing rows (printed). */
+static int qsa_check_kv_bytes(const QsaCase *c, const QsaHost *h, const unsigned char *kc,
+                              const unsigned char *vc, int p) {
+    const int hd = c->head_dim, nkv = c->n_head_kv;
+    const size_t row = fc_kv_row_bytes(c->kvt, hd);
+    unsigned char want[1024 * 2];
+    int bad = 0;
+    for (int kv = 0; kv < 2; kv++)
+        for (int g = 0; g < nkv; g++)
+            for (int r = 0; r <= p; r++) {
+                const float *x = (kv ? h->v : h->k) + ((size_t)r * nkv + g) * hd;
+                if (c->kvt == FC_KV_Q8 || c->kvt == FC_KV_Q8W)
+                    qsa_ref_q8_row(x, hd, want);
+                else
+                    for (int e = 0; e < hd; e++) {
+                        const uint16_t b = qsa_ref_f32_to_f16(x[e]);
+                        want[2 * e] = (unsigned char)(b & 0xffu);
+                        want[2 * e + 1] = (unsigned char)(b >> 8);
+                    }
+                bad += memcmp(want, (kv ? vc : kc) + ((size_t)g * c->n_tokens + r) * row, row) != 0;
+            }
+    if (bad)
+        printf("%-22s p=%-6d KV bytes: %d row(s) differ from the host's\n", c->name, p, bad);
+    return bad;
+}
+
+/* Q8W: the fp16 sink rows (positions < sink) and the window ring (positions p - WMAX + 1 .. p,
+ * slot r % WMAX) against the host's f16 rounding. Returns the count of differing rows. */
+static int qsa_check_shadow(const QsaCase *c, const QsaHost *h, const QsaDevice *d, int p) {
+    const int hd = c->head_dim, nkv = c->n_head_kv;
+    const size_t sink_n = (size_t)nkv * QSA_SINKMAX * hd, win_n = (size_t)nkv * QSA_WMAX * hd;
+    uint16_t *sk = malloc(sink_n * 2), *sv = malloc(sink_n * 2);
+    uint16_t *wk = malloc(win_n * 2), *wv = malloc(win_n * 2);
+    if (!sk || !sv || !wk || !wv)
+        exit(2);
+    fc_buffer_to_cpu_n(d->k_sink, sk, sink_n * 2);
+    fc_buffer_to_cpu_n(d->v_sink, sv, sink_n * 2);
+    fc_buffer_to_cpu_n(d->k_win, wk, win_n * 2);
+    fc_buffer_to_cpu_n(d->v_win, wv, win_n * 2);
+    int bad = 0;
+    for (int kv = 0; kv < 2; kv++)
+        for (int g = 0; g < nkv; g++)
+            for (int r = 0; r <= p; r++) {
+                const float *x = (kv ? h->v : h->k) + ((size_t)r * nkv + g) * hd;
+                const uint16_t *s = r < c->sink ? (kv ? sv : sk) + ((size_t)g * QSA_SINKMAX + r) * hd
+                                                : NULL;
+                const uint16_t *w = (kv ? wv : wk) + ((size_t)g * QSA_WMAX + r % QSA_WMAX) * hd;
+                int differ = 0;
+                for (int e = 0; e < hd; e++) {
+                    const uint16_t b = qsa_ref_f32_to_f16(x[e]);
+                    differ |= r < c->sink && s[e] != b;
+                    differ |= c->win > 0 && r > p - QSA_WMAX && w[e] != b;
+                }
+                bad += differ;
+            }
+    if (bad)
+        printf("%-22s p=%-6d shadow: %d row(s) differ from the host's\n", c->name, p, bad);
+    free(sk);
+    free(sv);
+    free(wk);
+    free(wv);
+    return bad;
 }
 
 /* Attention output vs the reference over the device-selected rows. */
@@ -451,9 +551,10 @@ static int qsa_check_attn(const QsaCase *c, const QsaHost *h, const QsaDevice *d
         exit(2);
     const int n_rows = qsa_ref_rows(p, c->cr, c->budget_blocks, dev_sel, rows);
     unsigned char *kc = NULL, *vc = NULL;
-    if (c->q4) {
-        const size_t bytes = (size_t)nkv * c->n_tokens * (hd / QSA_REF_Q4_BLK) *
-                             QSA_REF_Q4_BLK_BYTES;
+    if (c->q4 || c->kvt != FC_KV_FP32) {
+        const size_t bytes = (size_t)nkv * c->n_tokens *
+                             (c->q4 ? (size_t)(hd / QSA_REF_Q4_BLK) * QSA_REF_Q4_BLK_BYTES
+                                    : fc_kv_row_bytes(c->kvt, hd));
         kc = malloc(bytes);
         vc = malloc(bytes);
         if (!kc || !vc)
@@ -481,6 +582,12 @@ static int qsa_check_attn(const QsaCase *c, const QsaHost *h, const QsaDevice *d
         if (err > *attn_err || err != err)
             *attn_err = err != err ? INFINITY : err;
     }
+    /* f16 / Q8_0: the device's rows of positions 0..p, byte for byte (a wrong byte counts
+     * as an infinite attention error) */
+    if (!c->q4 && c->kvt != FC_KV_FP32 && qsa_check_kv_bytes(c, h, kc, vc, p) != 0)
+        *attn_err = INFINITY;
+    if (c->kvt == FC_KV_Q8W && qsa_check_shadow(c, h, d, p) != 0)
+        *attn_err = INFINITY;
     free(rows);
     free(kc);
     free(vc);
@@ -548,8 +655,10 @@ int main(void) {
         return 2;
     }
     fc_cuda_ctx *ctx = fc_default_ctx();
-    if (!fc_qsa_decode_available_ctx(ctx) || !fc_attn_flash_q4_available_ctx(ctx)) {
-        fprintf(stderr, "QSA decode or Q4 KV kernels missing from the PTX\n");
+    if (!fc_qsa_decode_available_ctx(ctx) || !fc_attn_flash_q4_available_ctx(ctx) ||
+        !fc_qsa_kv_available_ctx(ctx, FC_KV_F16) || !fc_qsa_kv_available_ctx(ctx, FC_KV_Q8) ||
+        !fc_qsa_kv_available_ctx(ctx, FC_KV_Q8W)) {
+        fprintf(stderr, "QSA decode, Q4 KV or f16 / Q8_0 / Q8W KV kernels missing from the PTX\n");
         return 2;
     }
     const int split_len = qsa_env_int("QSA_SPLIT_LEN", 64);

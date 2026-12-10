@@ -94,6 +94,35 @@ static inline float qsa_ref_q4_elem(const unsigned char *row, int e) {
     return (float)(code - 8) * d;
 }
 
+#define QSA_REF_Q8_BLK 32
+#define QSA_REF_Q8_BLK_BYTES 34
+
+/* One row of n values (n % 32 == 0) as Q8_0 blocks (kv_format.cuh): amax, d = amax / 127,
+ * id = d ? 1 / d : 0, code = roundf(x * id), d stored binary16 little-endian. */
+static inline void qsa_ref_q8_row(const float *x, int n, unsigned char *out) {
+    for (int b = 0; b < n / QSA_REF_Q8_BLK; b++) {
+        const float *v = x + (size_t)b * QSA_REF_Q8_BLK;
+        unsigned char *blk = out + (size_t)b * QSA_REF_Q8_BLK_BYTES;
+        float amax = 0.0f;
+        for (int j = 0; j < QSA_REF_Q8_BLK; j++)
+            amax = fmaxf(amax, fabsf(v[j]));
+        const float d = amax / 127.0f;
+        const float id = d != 0.0f ? 1.0f / d : 0.0f;
+        const uint16_t dh = qsa_ref_f32_to_f16(d);
+        blk[0] = (unsigned char)(dh & 0xffu);
+        blk[1] = (unsigned char)(dh >> 8);
+        for (int j = 0; j < QSA_REF_Q8_BLK; j++)
+            blk[2 + j] = (unsigned char)(signed char)(int)roundf(v[j] * id);
+    }
+}
+
+/* Element e of a Q8_0 row. */
+static inline float qsa_ref_q8_elem(const unsigned char *row, int e) {
+    const unsigned char *blk = row + (e / QSA_REF_Q8_BLK) * QSA_REF_Q8_BLK_BYTES;
+    const float d = qsa_ref_f16_to_f32((uint16_t)(blk[0] | (blk[1] << 8)));
+    return (float)(signed char)blk[2 + e % QSA_REF_Q8_BLK] * d;
+}
+
 /* RMS norm of one head in place, times gamma. */
 static inline void qsa_ref_head_norm(float *x, int d, const float *gamma, float eps) {
     float ss = 0.0f;
