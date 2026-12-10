@@ -33,6 +33,8 @@ enum {
     INGOT_SHA256_BYTES = 32,
     INGOT_MAX_DIMS = 8,
     INGOT_ENTRY_FIXED_BYTES = 2 + 4 + 6 * 8, /* plus name and 8 bytes per dim */
+    INGOT_MAX_DIR_BYTES = 1 << 28, /* readers refuse a larger directory (real ones: ~150 bytes
+                                      per tensor) */
     INGOT_PAYLOAD_FRAME_BYTES = 16, /* version 2 coded payloads: u64 prefix size, u64 blocks */
 };
 

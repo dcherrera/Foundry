@@ -358,15 +358,35 @@ static int decode_coded(stream_state *s, size_t i, uint8_t *dst) {
     return rc;
 }
 
+/* Read the directory bytes into *out. The size is the header's claim, which a stream cannot
+ * check against the real input, so the buffer grows as bytes arrive: a short input costs only
+ * what it holds. */
+static int read_dir_bytes(stream_state *s, uint64_t size, uint8_t **out) {
+    uint64_t cap = size < COPY_CHUNK ? size : COPY_CHUNK, have = cap;
+    uint8_t *dir = malloc((size_t)(cap ? cap : 1));
+    int rc = dir ? ingot_input_read(s->in, dir, (size_t)cap) : -INGOT_ENOMEM;
+    while (!rc && have < size) {
+        cap = cap < size / 2 ? 2 * cap : size;
+        uint8_t *grown = realloc(dir, (size_t)cap);
+        rc = grown ? ingot_input_read(s->in, grown + have, (size_t)(cap - have)) : -INGOT_ENOMEM;
+        dir = grown ? grown : dir;
+        have = cap;
+    }
+    if (rc) {
+        free(dir);
+        dir = NULL;
+    }
+    *out = dir;
+    return rc;
+}
+
 /* Directory, entry checks, and (version 3) what each predict entry will need held. */
 static int read_directory(stream_state *s, ingot_entry **entries) {
     const ingot_file_header *h = &s->header;
+    uint8_t *dir = NULL;
     int rc = skip_to(s, h->dir_offset);
-    uint8_t *dir = rc ? NULL : malloc((size_t)(h->dir_size ? h->dir_size : 1));
-    if (!rc && !dir)
-        rc = -INGOT_ENOMEM;
     if (!rc)
-        rc = ingot_input_read(s->in, dir, (size_t)h->dir_size);
+        rc = read_dir_bytes(s, h->dir_size, &dir);
     uint64_t used = h->dir_size;
     if (!rc)
         rc = h->version >= 4

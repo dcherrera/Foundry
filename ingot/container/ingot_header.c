@@ -23,11 +23,14 @@ size_t ingot_header_size(uint32_t version) {
            : version >= 2 && version <= 5 ? INGOT_HEADER_BYTES : 0;
 }
 
+/* Every range inside the file, and a directory size that bounds what a reader allocates: at most
+ * INGOT_MAX_DIR_BYTES, with room for each entry's fixed fields. */
 static int check_ranges(const ingot_file_header *h) {
     if (h->source_header_offset > h->file_size ||
         h->source_header_size > h->file_size - h->source_header_offset ||
         h->dir_offset > h->file_size || h->dir_size > h->file_size - h->dir_offset ||
-        h->source_header_size > h->source_size)
+        h->source_header_size > h->source_size || h->dir_size > INGOT_MAX_DIR_BYTES ||
+        h->entry_count > h->dir_size / INGOT_ENTRY_FIXED_BYTES)
         return -INGOT_EFORMAT;
     return 0;
 }
@@ -161,6 +164,8 @@ int ingot_directory_parse_used(const uint8_t *dir, uint64_t size, size_t count,
                                ingot_entry **entries, uint64_t *used_bytes) {
     if (!dir || !entries || !used_bytes)
         return -INGOT_EINVAL;
+    if (count > size / INGOT_ENTRY_FIXED_BYTES)
+        return -INGOT_EFORMAT; /* each entry needs its fixed fields: refuse before allocating */
     ingot_entry *list = calloc(count ? count : 1, sizeof(*list));
     if (!list)
         return -INGOT_ENOMEM;
