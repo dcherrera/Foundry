@@ -1962,6 +1962,34 @@ int fc_ple_gather_q80_ctx(fc_cuda_ctx *ctx, fc_buffer *table, fc_buffer *rows,
                           int head_dim, unsigned long long row_begin,
                           unsigned long long row_end);
 
+/* One engram shard as an Ingot mode 3 Q8_0 row access table (ingot/FORMAT.md): area = its
+ * block area (u64 offsets[blocks + 1] relative to its first block, then the blocks; the shard
+ * starts at a coded block), image = ingot_q8_row_image (INGOT_Q8_ROW_IMAGE_BYTES). */
+typedef struct {
+    fc_buffer *area;
+    unsigned long long blocks;
+    fc_buffer *image;
+    unsigned long long rows_per_block;
+    unsigned int group_rows;
+} fc_q80r_shard;
+
+/* 1 when the row access kernels loaded (fc_ple_gather_q80r, fc_q80r_check). */
+int fc_ple_q80r_available_ctx(fc_cuda_ctx *ctx);
+
+/* fc_ple_gather_q80_ctx on a row access shard (row_begin a multiple of rows_per_block,
+ * head_dim <= 256): every owned row decoded on the die, same output bits. err (optional, int)
+ * is set to 1 on a corrupt stream. */
+int fc_ple_gather_q80r_ctx(fc_cuda_ctx *ctx, const fc_q80r_shard *s, fc_buffer *rows,
+                           fc_buffer *partial, fc_buffer *mask, fc_buffer *err, int n,
+                           int n_heads, int head_dim, unsigned long long row_begin,
+                           unsigned long long row_end);
+
+/* Local rows [r0, r0 + n) of a row access shard decoded and compared with raw (their Q8_0
+ * bytes, nblk blocks per row, row r0 first). bad = u64[2], set by the caller to {0, ~0}:
+ * mismatching rows are counted in bad[0], the lowest in bad[1]. */
+int fc_q80r_check_ctx(fc_cuda_ctx *ctx, const fc_q80r_shard *s, fc_buffer *raw,
+                      unsigned long long r0, unsigned long long n, int nblk, fc_buffer *bad);
+
 /* out [n][n_heads * head_dim] = each head taken from the one shard whose mask
  * owns it (partials/masks: n_shards same-die buffers). A head with zero or two
  * owners is written as 0 and sets *err_flag (int, device) to 1; the flag is

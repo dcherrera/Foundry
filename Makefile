@@ -710,6 +710,36 @@ cuda/tests/test_moe_q80_rowsplit: cuda/tests/test_moe_q80_rowsplit.c cuda/fc_cud
 test-moe-q80h: cuda/tests/test_moe_q80h
 	./cuda/tests/test_moe_q80h
 
+# Ingot codec objects with the codec's own flags (never -ffast-math), for tests that code
+# Ingot tables (the engram row access gather).
+INGOT_TEST_SRC = $(wildcard ingot/core/*.c ingot/codec/*.c ingot/container/*.c) \
+	tt/convert/ft_sha256.c safetensors/safetensors.c
+INGOT_TEST_OBJ = $(patsubst %.c,build/ingot_test/%.o,$(INGOT_TEST_SRC))
+INGOT_TEST_CFLAGS = -std=c11 -O2 -Wall -Wextra -pthread -I. -D_DARWIN_C_SOURCE -D_DEFAULT_SOURCE
+build/ingot_test/%.o: %.c $(wildcard ingot/*/*.h)
+	@mkdir -p $(dir $@)
+	$(CC) $(INGOT_TEST_CFLAGS) -c $< -o $@
+
+# Row access decoder (cuda_kernels/ple_q80r.h) on the CPU vs the codec (no CUDA needed); the
+# -red build (code context without the median) must fail.
+test-ple-q80r-ref: cuda/tests/test_ple_q80r_ref
+	./cuda/tests/test_ple_q80r_ref
+
+test-ple-q80r-ref-red: $(INGOT_TEST_OBJ)
+	$(CC) $(INGOT_TEST_CFLAGS) -DQ80R_RED=1 -o cuda/tests/test_ple_q80r_ref_red \
+		cuda/tests/test_ple_q80r_ref.c $(INGOT_TEST_OBJ) -lm
+	! ./cuda/tests/test_ple_q80r_ref_red
+
+cuda/tests/test_ple_q80r_ref: cuda/tests/test_ple_q80r_ref.c cuda_kernels/ple_q80r.h $(INGOT_TEST_OBJ)
+	$(CC) $(INGOT_TEST_CFLAGS) -o $@ cuda/tests/test_ple_q80r_ref.c $(INGOT_TEST_OBJ) -lm
+
+# Engram gather from an Ingot row access table on the K80: bit-identical to the raw gather.
+test-ple-q80r: cuda/tests/test_ple_q80r
+	./cuda/tests/test_ple_q80r
+
+cuda/tests/test_ple_q80r: cuda/tests/test_ple_q80r.c cuda/fc_cuda.c cuda/fc_cuda.h cuda/fc_cuda_ptx.h $(INGOT_TEST_OBJ)
+	$(CC) $(CFLAGS) -o $@ cuda/tests/test_ple_q80r.c cuda/fc_cuda.c $(INGOT_TEST_OBJ) -lm -ldl -lpthread
+
 cuda/tests/test_moe_q80h: cuda/tests/test_moe_q80h.c cuda/fc_cuda.c cuda/fc_cuda.h cuda/fc_cuda_ptx.h
 	$(CC) $(CFLAGS) -o $@ cuda/tests/test_moe_q80h.c cuda/fc_cuda.c -lm -ldl
 

@@ -22,16 +22,18 @@ enum {
     HEADER_BYTES = 48,
     TARGET_WEIGHTS = 1 << INGOT_BLOCK_LOG2,
     FLAG_BASE = 1,
+    FLAG_ROW_ACCESS = 2,
     UNIT_WEIGHTS = 32, /* block delta: flag units of at least this many weights */
 };
 
-/* Everything both sides derive from (mode, dtype, cols). */
+/* Everything both sides derive from (mode, dtype, cols, group rows). */
 typedef struct {
     const ingot_qtype *type;
     uint32_t ggml_type;
     uint32_t block_weights; /* coder unit geometry */
     uint32_t block_bytes;
     int with_base;
+    uint32_t group_rows;    /* row access: rows per one-lane group, else 0 */
     uint64_t rows;
     uint64_t cols;
     uint64_t row_bytes;
@@ -73,7 +75,7 @@ static int shape_unit(ingot_mode mode, uint32_t type, uint64_t cols, qtensor_sha
 }
 
 static int shape_init(ingot_mode mode, ingot_dtype dtype, uint64_t rows, uint64_t cols,
-                      qtensor_shape *s) {
+                      uint32_t group_rows, qtensor_shape *s) {
     *s = (qtensor_shape){0};
     if (ingot_dtype_ggml_type(dtype, &s->ggml_type) || !rows)
         return -INGOT_EINVAL;
@@ -86,12 +88,21 @@ static int shape_init(ingot_mode mode, ingot_dtype dtype, uint64_t rows, uint64_
     s->row_bytes = cols / s->block_weights * s->block_bytes;
     s->rows_per_block = cols >= TARGET_WEIGHTS ? 1 : TARGET_WEIGHTS / cols;
     s->block_count = (size_t)((rows + s->rows_per_block - 1) / s->rows_per_block);
+    s->group_rows = group_rows;
+    if (group_rows && (mode != INGOT_MODE_QUANT || group_rows > INGOT_QTENSOR_MAX_GROUP_ROWS ||
+                       s->rows_per_block % group_rows))
+        return -INGOT_EINVAL;
     return s->type->model(&s->model, s->with_base);
 }
 
 int ingot_qtensor_fits(ingot_mode mode, ingot_dtype dtype, uint64_t cols) {
     qtensor_shape s;
-    return shape_init(mode, dtype, 1, cols, &s) == 0;
+    return shape_init(mode, dtype, 1, cols, 0, &s) == 0;
+}
+
+int ingot_qtensor_row_fits(ingot_dtype dtype, uint64_t cols, uint32_t group_rows) {
+    qtensor_shape s;
+    return group_rows && shape_init(INGOT_MODE_QUANT, dtype, 1, cols, group_rows, &s) == 0;
 }
 
 static void block_rows(const qtensor_shape *s, size_t b, uint64_t *r0, uint64_t *r1) {
@@ -106,6 +117,44 @@ static ingot_qrows rows_of(const qtensor_shape *s, size_t b, void *scratch) {
                          .block_bytes = s->block_bytes, .scratch = scratch};
 }
 
+/* Row access: the groups of a block, and group g's rows as a qrows (src/dst unset). */
+static size_t block_groups(const qtensor_shape *s, size_t b) {
+    uint64_t r0 = 0, r1 = 0;
+    block_rows(s, b, &r0, &r1);
+    return (size_t)((r1 - r0 + s->group_rows - 1) / s->group_rows);
+}
+
+static ingot_qrows group_of(const qtensor_shape *s, size_t b, size_t g, void *scratch) {
+    ingot_qrows q = rows_of(s, b, scratch);
+    uint64_t first = (uint64_t)g * s->group_rows;
+    q.rows = q.rows - first < s->group_rows ? q.rows - first : s->group_rows;
+    return q;
+}
+
+/* Count rows [0, rows) of data, starting at a coded block (or, row access, a group). */
+static int count_rows(const qtensor_shape *s, const uint8_t *data, const uint8_t *base,
+                      uint64_t rows, uint64_t *counts, uint64_t *raw_bits) {
+    void *scratch = malloc(s->type->scratch_bytes(s->cols));
+    if (!scratch)
+        return -INGOT_ENOMEM;
+    ingot_fcoder c;
+    if (s->group_rows)
+        ingot_fc_begin_count_row(&c, &s->model, counts);
+    else
+        ingot_fc_begin_count(&c, &s->model, counts);
+    uint64_t step = s->group_rows ? s->group_rows : s->rows_per_block;
+    for (uint64_t r = 0; r < rows && !c.err; r += step) {
+        ingot_qrows q = {.rows = rows - r < step ? rows - r : step, .cols = s->cols,
+                         .block_weights = s->block_weights, .block_bytes = s->block_bytes,
+                         .scratch = scratch, .src = data + r * s->row_bytes,
+                         .base = base ? base + r * s->row_bytes : NULL};
+        s->type->code(&c, &q);
+    }
+    free(scratch);
+    *raw_bits += c.raw_bits;
+    return c.err;
+}
+
 struct ingot_qtensor_plan {
     qtensor_shape shape;
     const uint8_t *data;
@@ -113,6 +162,12 @@ struct ingot_qtensor_plan {
     ingot_fc_tables *tables;
     double coded_bits;
     uint64_t raw_bits;
+    /* encode from an input: the rows of the current batch of blocks */
+    ingot_input *in;
+    ingot_hash64_state *hash;
+    uint8_t *window;
+    size_t window_bytes;
+    size_t window_first;
 };
 
 typedef struct {
@@ -126,21 +181,14 @@ static int count_chunk(void *ctx, size_t k) {
     count_job *job = ctx;
     const qtensor_shape *s = &job->plan->shape;
     size_t first = k * s->block_count / job->chunks, end = (k + 1) * s->block_count / job->chunks;
-    void *scratch = malloc(s->type->scratch_bytes(s->cols));
-    if (!scratch)
-        return -INGOT_ENOMEM;
-    ingot_fcoder c;
-    ingot_fc_begin_count(&c, &s->model, job->counts + k * s->model.cell[s->model.contexts]);
-    for (size_t b = first; b < end; b++) {
-        ingot_qrows q = rows_of(s, b, scratch);
-        uint64_t at = (uint64_t)b * s->rows_per_block * s->row_bytes;
-        q.src = job->plan->data + at;
-        q.base = job->plan->base ? job->plan->base + at : NULL;
-        s->type->code(&c, &q);
-    }
-    free(scratch);
-    job->raw_bits[k] = c.raw_bits;
-    return c.err;
+    if (first >= end)
+        return 0;
+    uint64_t r0 = (uint64_t)first * s->rows_per_block, r1 = 0, unused = 0;
+    block_rows(s, end - 1, &unused, &r1);
+    uint64_t at = r0 * s->row_bytes;
+    return count_rows(s, job->plan->data + at, job->plan->base ? job->plan->base + at : NULL,
+                      r1 - r0, job->counts + k * s->model.cell[s->model.contexts],
+                      &job->raw_bits[k]);
 }
 
 static int plan_count(ingot_qtensor_plan *p, int threads) {
@@ -175,8 +223,50 @@ int ingot_qtensor_plan_create(ingot_mode mode, ingot_dtype dtype, const uint8_t 
         return -INGOT_ENOMEM;
     p->data = data;
     p->base = mode == INGOT_MODE_QUANT ? NULL : base;
-    int rc = shape_init(mode, dtype, rows, cols, &p->shape);
+    int rc = shape_init(mode, dtype, rows, cols, 0, &p->shape);
     if (!rc)
+        rc = plan_count(p, threads);
+    if (rc) {
+        ingot_qtensor_plan_free(p);
+        return rc;
+    }
+    *out = p;
+    return 0;
+}
+
+int ingot_qtensor_row_cells(ingot_dtype dtype, uint64_t cols, uint32_t group_rows,
+                            size_t *cells) {
+    qtensor_shape s;
+    int rc = cells && group_rows ? shape_init(INGOT_MODE_QUANT, dtype, 1, cols, group_rows, &s)
+                                 : -INGOT_EINVAL;
+    if (!rc)
+        *cells = s.model.cell[s.model.contexts];
+    return rc;
+}
+
+int ingot_qtensor_row_count(ingot_dtype dtype, const uint8_t *data, uint64_t rows, uint64_t cols,
+                            uint32_t group_rows, uint64_t *counts) {
+    qtensor_shape s;
+    uint64_t raw = 0;
+    int rc = data && counts && group_rows
+                 ? shape_init(INGOT_MODE_QUANT, dtype, rows, cols, group_rows, &s)
+                 : -INGOT_EINVAL;
+    return rc ? rc : count_rows(&s, data, NULL, rows, counts, &raw);
+}
+
+int ingot_qtensor_plan_create_rows(ingot_dtype dtype, const uint8_t *data, uint64_t rows,
+                                   uint64_t cols, uint32_t group_rows, const uint64_t *counts,
+                                   int threads, ingot_qtensor_plan **out) {
+    if (!out || !group_rows || (!data && !counts))
+        return -INGOT_EINVAL;
+    ingot_qtensor_plan *p = calloc(1, sizeof(*p));
+    if (!p)
+        return -INGOT_ENOMEM;
+    p->data = data;
+    int rc = shape_init(INGOT_MODE_QUANT, dtype, rows, cols, group_rows, &p->shape);
+    if (!rc && counts)
+        rc = ingot_fc_tables_build(&p->shape.model, counts, &p->tables, &p->coded_bits);
+    else if (!rc)
         rc = plan_count(p, threads);
     if (rc) {
         ingot_qtensor_plan_free(p);
@@ -193,20 +283,75 @@ uint64_t ingot_qtensor_plan_prefix_bytes(const ingot_qtensor_plan *p) {
 size_t ingot_qtensor_plan_blocks(const ingot_qtensor_plan *p) { return p->shape.block_count; }
 
 uint64_t ingot_qtensor_plan_bytes(const ingot_qtensor_plan *p) {
-    uint64_t framing = (uint64_t)p->shape.block_count * (INGOT_BLOCK_HEADER_BYTES + 8 + 8) + 8;
+    const qtensor_shape *s = &p->shape;
+    uint64_t framing = (uint64_t)s->block_count * (INGOT_BLOCK_HEADER_BYTES + 8 + 8) + 8;
+    if (s->group_rows) /* per group: a u32 offset and the two state words */
+        framing += (s->rows + s->group_rows - 1) / s->group_rows * 8;
     return ingot_qtensor_plan_prefix_bytes(p) + framing + (p->raw_bits + 7) / 8 +
            (uint64_t)(p->coded_bits / 8.0);
+}
+
+/* Block b of the plan's tensor: in memory, or the batch window (encode from an input). */
+static const uint8_t *block_src(const ingot_qtensor_plan *p, size_t b) {
+    const qtensor_shape *s = &p->shape;
+    if (p->in)
+        return p->window + (uint64_t)(b - p->window_first) * s->rows_per_block * s->row_bytes;
+    return p->data + (uint64_t)b * s->rows_per_block * s->row_bytes;
+}
+
+/* Row access: every group a one-lane stream; raw = the groups' word offsets (u32). */
+static int encode_block_rows(const ingot_qtensor_plan *p, size_t b, ingot_block_buf *out) {
+    const qtensor_shape *s = &p->shape;
+    size_t groups = block_groups(s, b), total = 0;
+    uint16_t **gw = calloc(groups, sizeof(*gw)), *words = NULL;
+    size_t *gn = calloc(groups, sizeof(*gn));
+    uint8_t *raw = malloc(4 * groups);
+    void *scratch = malloc(s->type->scratch_bytes(s->cols));
+    int rc = gw && gn && raw && scratch ? 0 : -INGOT_ENOMEM;
+    const uint8_t *src = block_src(p, b);
+    for (size_t g = 0; !rc && g < groups; g++) {
+        ingot_qrows q = group_of(s, b, g, scratch);
+        q.src = src + (uint64_t)g * s->group_rows * s->row_bytes;
+        ingot_fcoder c;
+        ingot_fc_begin_encode_row(&c, p->tables);
+        s->type->code(&c, &q);
+        rc = ingot_fc_finish_encode_row(&c, &gw[g], &gn[g]);
+        if (!rc && total + gn[g] > UINT32_MAX)
+            rc = -INGOT_EINVAL;
+        if (!rc)
+            ingot_store_u32(raw + 4 * g, (uint32_t)total);
+        total += rc ? 0 : gn[g];
+    }
+    if (!rc && !(words = malloc((total ? total : 1) * sizeof(*words))))
+        rc = -INGOT_ENOMEM;
+    for (size_t g = 0, at = 0; !rc && g < groups; at += gn[g], g++)
+        memcpy(words + at, gw[g], gn[g] * sizeof(*words));
+    uint32_t states[INGOT_RANS_LANES];
+    for (int l = 0; l < INGOT_RANS_LANES; l++)
+        states[l] = INGOT_RANS_LOW;
+    if (!rc)
+        rc = ingot_block_serialize(states, raw, 4 * groups, words, total, out);
+    for (size_t g = 0; gw && g < groups; g++)
+        free(gw[g]);
+    free(gw);
+    free(gn);
+    free(raw);
+    free(words);
+    free(scratch);
+    return rc;
 }
 
 static int encode_block(void *ctx, size_t b, ingot_block_buf *out) {
     const ingot_qtensor_plan *p = ctx;
     const qtensor_shape *s = &p->shape;
+    if (s->group_rows)
+        return encode_block_rows(p, b, out);
     void *scratch = malloc(s->type->scratch_bytes(s->cols));
     if (!scratch)
         return -INGOT_ENOMEM;
     ingot_qrows q = rows_of(s, b, scratch);
     uint64_t at = (uint64_t)b * s->rows_per_block * s->row_bytes;
-    q.src = p->data + at;
+    q.src = block_src(p, b);
     q.base = p->base ? p->base + at : NULL;
     ingot_fcoder c;
     ingot_fc_begin_encode(&c, p->tables);
@@ -215,26 +360,72 @@ static int encode_block(void *ctx, size_t b, ingot_block_buf *out) {
     return ingot_fc_finish_encode(&c, out);
 }
 
-int ingot_qtensor_encode(const ingot_qtensor_plan *p, int threads, ingot_sink *sink) {
-    if (!p || !sink || sink->pos % 8)
-        return -INGOT_EINVAL;
+static int write_prefix(const ingot_qtensor_plan *p, ingot_sink *sink) {
     const qtensor_shape *s = &p->shape;
     uint64_t prefix = ingot_qtensor_plan_prefix_bytes(p);
     uint8_t *buf = calloc(1, (size_t)prefix);
     if (!buf)
         return -INGOT_ENOMEM;
     ingot_store_u32(buf, s->ggml_type);
-    ingot_store_u32(buf + 4, s->with_base ? FLAG_BASE : 0);
+    ingot_store_u32(buf + 4,
+                    (s->with_base ? FLAG_BASE : 0) | (s->group_rows ? FLAG_ROW_ACCESS : 0));
     ingot_store_u64(buf + 8, s->rows);
     ingot_store_u64(buf + 16, s->cols);
     ingot_store_u64(buf + 24, s->rows_per_block);
     ingot_store_u64(buf + 32, s->block_count);
     ingot_store_u32(buf + 40, s->model.contexts);
+    ingot_store_u32(buf + 44, s->group_rows);
     ingot_fc_tables_write(p->tables, buf + HEADER_BYTES);
     int rc = ingot_sink_write(sink, buf, (size_t)prefix);
     free(buf);
+    return rc;
+}
+
+int ingot_qtensor_encode(const ingot_qtensor_plan *p, int threads, ingot_sink *sink) {
+    if (!p || !p->data || !sink || sink->pos % 8)
+        return -INGOT_EINVAL;
+    int rc = write_prefix(p, sink);
     if (!rc)
-        rc = ingot_block_area_write(sink, s->block_count, threads, encode_block, (void *)p);
+        rc = ingot_block_area_write(sink, p->shape.block_count, threads, encode_block, (void *)p);
+    return rc;
+}
+
+/* Read blocks [first, first + count) of the tensor from the plan's input into the window. */
+static int feed_window(void *ctx, size_t first, size_t count) {
+    ingot_qtensor_plan *p = ctx;
+    const qtensor_shape *s = &p->shape;
+    uint64_t r0 = (uint64_t)first * s->rows_per_block, r1 = 0, unused = 0;
+    block_rows(s, first + count - 1, &unused, &r1);
+    size_t bytes = (size_t)((r1 - r0) * s->row_bytes);
+    if (bytes > p->window_bytes) {
+        uint8_t *w = realloc(p->window, bytes);
+        if (!w)
+            return -INGOT_ENOMEM;
+        p->window = w;
+        p->window_bytes = bytes;
+    }
+    p->window_first = first;
+    int rc = ingot_input_read(p->in, p->window, bytes);
+    if (!rc && p->hash)
+        ingot_hash64_update(p->hash, p->window, bytes);
+    return rc;
+}
+
+int ingot_qtensor_encode_input(ingot_qtensor_plan *p, int threads, ingot_input *in,
+                               ingot_hash64_state *hash, ingot_sink *sink) {
+    if (!p || !in || !sink || sink->pos % 8)
+        return -INGOT_EINVAL;
+    p->in = in;
+    p->hash = hash;
+    int rc = write_prefix(p, sink);
+    if (!rc)
+        rc = ingot_block_area_write_fed(sink, p->shape.block_count, threads, feed_window,
+                                        encode_block, p);
+    free(p->window);
+    p->window = NULL;
+    p->window_bytes = 0;
+    p->in = NULL;
+    p->hash = NULL;
     return rc;
 }
 
@@ -242,6 +433,7 @@ void ingot_qtensor_plan_free(ingot_qtensor_plan *p) {
     if (!p)
         return;
     ingot_fc_tables_free(p->tables);
+    free(p->window);
     free(p);
 }
 
@@ -259,13 +451,19 @@ int ingot_qtensor_decoder_open(ingot_mode mode, ingot_dtype dtype, uint64_t rows
     if (!d)
         return -INGOT_ENOMEM;
     qtensor_shape *s = &d->shape;
-    int rc = shape_init(mode, dtype, rows, cols, s) ? -INGOT_EFORMAT : 0;
-    if (!rc && (ingot_load_u32(prefix) != s->ggml_type ||
-                ingot_load_u32(prefix + 4) != (s->with_base ? (uint32_t)FLAG_BASE : 0u) ||
+    uint32_t flags = ingot_load_u32(prefix + 4);
+    uint32_t group_rows = flags & FLAG_ROW_ACCESS ? ingot_load_u32(prefix + 44) : 0;
+    int rc = (flags & FLAG_ROW_ACCESS) && !group_rows ? -INGOT_EFORMAT : 0;
+    if (!rc && shape_init(mode, dtype, rows, cols, group_rows, s))
+        rc = -INGOT_EFORMAT;
+    uint32_t want = (s->with_base ? (uint32_t)FLAG_BASE : 0u) |
+                    (group_rows ? (uint32_t)FLAG_ROW_ACCESS : 0u);
+    if (!rc && (ingot_load_u32(prefix) != s->ggml_type || flags != want ||
                 ingot_load_u64(prefix + 8) != rows || ingot_load_u64(prefix + 16) != cols ||
                 ingot_load_u64(prefix + 24) != s->rows_per_block ||
                 ingot_load_u64(prefix + 32) != s->block_count ||
-                ingot_load_u32(prefix + 40) != s->model.contexts || ingot_load_u32(prefix + 44)))
+                ingot_load_u32(prefix + 40) != s->model.contexts ||
+                ingot_load_u32(prefix + 44) != group_rows))
         rc = -INGOT_EFORMAT;
     uint64_t used = 0;
     if (!rc)
@@ -295,6 +493,36 @@ void ingot_qtensor_decoder_range(const ingot_qtensor_decoder *d, size_t b, uint6
     *hi = r1 * d->shape.row_bytes;
 }
 
+/* Row access: words [*lo, *hi) of group g of a block view (offsets ascending from 0, the
+ * last group ending at the block's last word, every lane state 2^16). */
+static int group_words(const qtensor_shape *s, size_t b, const ingot_block_view *v, size_t g,
+                       size_t *lo, size_t *hi) {
+    size_t groups = block_groups(s, b);
+    if (v->raw_bytes != 4 * groups || g >= groups || ingot_load_u32(v->raw) != 0)
+        return -INGOT_ECORRUPT;
+    for (int l = 0; l < INGOT_RANS_LANES; l++)
+        if (v->states[l] != INGOT_RANS_LOW)
+            return -INGOT_ECORRUPT;
+    *lo = ingot_load_u32(v->raw + 4 * g);
+    *hi = g + 1 < groups ? ingot_load_u32(v->raw + 4 * (g + 1)) : v->word_count;
+    return *lo <= *hi && *hi <= v->word_count ? 0 : -INGOT_ECORRUPT;
+}
+
+/* Decode group g of block b into dst (its rows). */
+static int decode_group(const qtensor_shape *s, const ingot_fc_tables *t, size_t b,
+                        const ingot_block_view *v, size_t g, void *scratch, uint8_t *dst) {
+    size_t lo = 0, hi = 0;
+    int rc = group_words(s, b, v, g, &lo, &hi);
+    if (rc)
+        return rc;
+    ingot_qrows q = group_of(s, b, g, scratch);
+    q.dst = dst;
+    ingot_fcoder c;
+    ingot_fc_begin_decode_row(&c, t, v->words + lo, hi - lo);
+    s->type->code(&c, &q);
+    return ingot_fc_finish_decode_row(&c);
+}
+
 int ingot_qtensor_decoder_block(const ingot_qtensor_decoder *d, size_t b,
                                 const ingot_block_view *v, const uint8_t *base, uint8_t *out) {
     const qtensor_shape *s = &d->shape;
@@ -303,6 +531,15 @@ int ingot_qtensor_decoder_block(const ingot_qtensor_decoder *d, size_t b,
     void *scratch = malloc(s->type->scratch_bytes(s->cols));
     if (!scratch)
         return -INGOT_ENOMEM;
+    int rc = 0;
+    if (s->group_rows) {
+        size_t groups = block_groups(s, b);
+        for (size_t g = 0; !rc && g < groups; g++)
+            rc = decode_group(s, d->tables, b, v, g, scratch,
+                              out + (uint64_t)g * s->group_rows * s->row_bytes);
+        free(scratch);
+        return rc;
+    }
     ingot_qrows q = rows_of(s, b, scratch);
     q.dst = out;
     q.base = s->with_base ? base : NULL;
@@ -318,4 +555,82 @@ void ingot_qtensor_decoder_close(ingot_qtensor_decoder *d) {
         return;
     ingot_fc_tables_free(d->tables);
     free(d);
+}
+
+struct ingot_qrow_reader {
+    ingot_qtensor_decoder *dec;
+    ingot_block_area area;
+    uint64_t area_offset;
+};
+
+int ingot_qrow_reader_open(ingot_dtype dtype, uint64_t rows, uint64_t cols,
+                           const uint8_t *payload, uint64_t size, ingot_qrow_reader **out) {
+    if (!payload || !out)
+        return -INGOT_EINVAL;
+    ingot_qrow_reader *r = calloc(1, sizeof(*r));
+    if (!r)
+        return -INGOT_ENOMEM;
+    int rc = ingot_qtensor_decoder_open(INGOT_MODE_QUANT, dtype, rows, cols, payload, size,
+                                        &r->dec, &r->area_offset);
+    if (!rc && !r->dec->shape.group_rows)
+        rc = -INGOT_EFORMAT;
+    if (!rc)
+        rc = ingot_block_area_open(payload + r->area_offset, size - r->area_offset,
+                                   r->dec->shape.block_count, &r->area);
+    if (rc) {
+        ingot_qrow_reader_close(r);
+        return rc;
+    }
+    *out = r;
+    return 0;
+}
+
+uint32_t ingot_qrow_reader_group_rows(const ingot_qrow_reader *r) {
+    return r->dec->shape.group_rows;
+}
+
+uint64_t ingot_qrow_reader_rows_per_block(const ingot_qrow_reader *r) {
+    return r->dec->shape.rows_per_block;
+}
+
+uint64_t ingot_qrow_reader_area_offset(const ingot_qrow_reader *r) { return r->area_offset; }
+
+const uint8_t *ingot_qrow_reader_area(const ingot_qrow_reader *r, uint64_t *blocks) {
+    if (blocks)
+        *blocks = r->area.block_count;
+    return r->area.offsets;
+}
+
+uint32_t ingot_qrow_reader_contexts(const ingot_qrow_reader *r) {
+    return r->dec->shape.model.contexts;
+}
+
+const ingot_rans_table *ingot_qrow_reader_table(const ingot_qrow_reader *r, uint32_t ctx) {
+    return ingot_fc_tables_get(r->dec->tables, ctx);
+}
+
+int ingot_qrow_reader_row(const ingot_qrow_reader *r, uint64_t row, uint8_t *out) {
+    const qtensor_shape *s = &r->dec->shape;
+    if (!out || row >= s->rows)
+        return -INGOT_EINVAL;
+    size_t b = (size_t)(row / s->rows_per_block);
+    size_t g = (size_t)(row % s->rows_per_block / s->group_rows);
+    ingot_block_view v;
+    void *scratch = malloc(s->type->scratch_bytes(s->cols));
+    uint8_t *rows = malloc((size_t)(s->group_rows * s->row_bytes));
+    int rc = scratch && rows ? ingot_block_view_get(&r->area, b, &v) : -INGOT_ENOMEM;
+    if (!rc)
+        rc = decode_group(s, r->dec->tables, b, &v, g, scratch, rows);
+    if (!rc)
+        memcpy(out, rows + row % s->group_rows * s->row_bytes, (size_t)s->row_bytes);
+    free(scratch);
+    free(rows);
+    return rc == -INGOT_EFORMAT ? -INGOT_ECORRUPT : rc;
+}
+
+void ingot_qrow_reader_close(ingot_qrow_reader *r) {
+    if (!r)
+        return;
+    ingot_qtensor_decoder_close(r->dec);
+    free(r);
 }

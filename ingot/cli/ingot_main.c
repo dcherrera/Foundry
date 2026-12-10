@@ -24,13 +24,27 @@
 
 #include "ingot/cli/ingot_cli.h"
 #include "ingot/codec/ingot_plain.h"
+#include "ingot/codec/ingot_qtensor.h"
+#include "ingot/container/ingot_layout.h"
 #include "ingot/container/ingot_base.h"
 #include "ingot/container/ingot_reader.h"
 #include "ingot/container/ingot_stream.h"
 #include "ingot/container/ingot_writer.h"
 #include "ingot/core/ingot_error.h"
 
-enum { MAX_BASES = 64, MAX_ARGS = 4, COMPARE_CHUNK = 1 << 20, MAX_POOL_LAYERS = 8 };
+enum {
+    MAX_BASES = 64,
+    MAX_ARGS = 4,
+    COMPARE_CHUNK = 1 << 20,
+    MAX_POOL_LAYERS = 8,
+    MAX_ROW_ACCESS = 8,
+    ROW_GROUP_DEFAULT = 16,
+    ROW_COUNT_ROWS = 1 << 16, /* rowcount: rows per read */
+};
+
+/* Row access counts file (ingot rowcount): "IRWC", u32 version 1, u32 dtype, u32 group_rows,
+ * u64 cols, u64 cells, u64 counts[cells], little-endian. */
+#define ROWCOUNT_MAGIC "IRWC"
 
 typedef struct {
     int threads;
@@ -47,6 +61,10 @@ typedef struct {
     int expert_pool;
     long search_layers;
     int expert_block_log2;
+    const char *row_names[MAX_ROW_ACCESS];
+    int row_name_count;
+    int row_group;
+    const char *row_counts; /* counts file for the first --row-access tensor */
     uint8_t base_sha256[32];
     int has_base_sha256;
     int check_base;
@@ -125,6 +143,15 @@ static int parse_options(int argc, char **argv, cli_options *o) {
             if (o->expert_block_log2 < INGOT_PLAIN_BLOCK_LOG2_MIN ||
                 o->expert_block_log2 > INGOT_BLOCK_LOG2)
                 return -1;
+        } else if (!strcmp(a, "--row-access") && has_value &&
+                   o->row_name_count < MAX_ROW_ACCESS) {
+            o->row_names[o->row_name_count++] = argv[++i];
+        } else if (!strcmp(a, "--row-group") && has_value) {
+            o->row_group = atoi(argv[++i]);
+            if (o->row_group < 1 || o->row_group > INGOT_QTENSOR_MAX_GROUP_ROWS)
+                return -1;
+        } else if (!strcmp(a, "--row-counts") && has_value) {
+            o->row_counts = argv[++i];
         } else if (!strcmp(a, "--twin-offset") && has_value) {
             o->twin_offset = atol(argv[++i]);
             if (o->twin_offset < 0)
@@ -245,12 +272,127 @@ static void print_encode_stats(const char *src, const ingot_encode_stats *st, do
                                                (double)st->coded_elements[m] : 0.0);
 }
 
+enum { ROWCOUNT_HEADER = 32, ROWCOUNT_MAX_CELLS = 1 << 20 };
+
+/* A counts file (ROWCOUNT_MAGIC) into *counts (malloc). 0 or -1. */
+static int read_counts(const char *path, uint32_t *group, uint64_t *cells, uint64_t **counts) {
+    FILE *f = fopen(path, "rb");
+    uint8_t h[ROWCOUNT_HEADER];
+    *counts = NULL;
+    if (f && fread(h, 1, sizeof(h), f) == sizeof(h) && !memcmp(h, ROWCOUNT_MAGIC, 4) &&
+        ingot_load_u32(h + 4) == 1) {
+        *group = ingot_load_u32(h + 12);
+        *cells = ingot_load_u64(h + 24);
+        if (*cells && *cells <= ROWCOUNT_MAX_CELLS)
+            *counts = malloc((size_t)*cells * 8);
+    }
+    for (uint64_t i = 0; *counts && i < *cells; i++) {
+        uint8_t b[8];
+        if (fread(b, 1, 8, f) != 8) {
+            free(*counts);
+            *counts = NULL;
+            break;
+        }
+        (*counts)[i] = ingot_load_u64(b);
+    }
+    if (f)
+        fclose(f);
+    return *counts ? 0 : -1;
+}
+
+/* ingot rowcount SRC NAME OUT: the row access histograms of tensor NAME, read once front to
+ * back (SRC may be "-"), for `encode --row-access NAME --row-counts OUT` from a pipe. */
+static int cmd_rowcount(const cli_options *o) {
+    if (o->arg_count != 3)
+        return 2;
+    uint32_t group = o->row_group ? (uint32_t)o->row_group : ROW_GROUP_DEFAULT;
+    ingot_input *in = NULL;
+    ingot_layout *l = NULL;
+    size_t at = 0, cells = 0;
+    uint64_t *counts = NULL, rows = 0, cols = 0;
+    uint8_t *buf = NULL;
+    int rc = ingot_input_open_path(o->args[0], &in);
+    if (!rc)
+        rc = ingot_layout_read(in, &l);
+    if (!rc)
+        rc = ingot_layout_find(l, o->args[1], &at);
+    const ingot_layout_tensor *t = rc ? NULL : ingot_layout_tensor_at(l, at);
+    if (t) {
+        cols = t->shape[t->ndim - 1];
+        rows = cols ? ingot_layout_elements(t) / cols : 0;
+        rc = rows ? ingot_qtensor_row_cells(t->dtype, cols, group, &cells) : -INGOT_EINVAL;
+    }
+    uint64_t row_bytes = t && rows ? t->size / rows : 0;
+    if (!rc && !(counts = calloc(cells, sizeof(*counts))))
+        rc = -INGOT_ENOMEM;
+    if (!rc && !(buf = malloc((size_t)(ROW_COUNT_ROWS * row_bytes))))
+        rc = -INGOT_ENOMEM;
+    if (!rc)
+        rc = ingot_input_skip(in, t->offset - ingot_input_pos(in));
+    for (uint64_t r = 0; !rc && r < rows; r += ROW_COUNT_ROWS) {
+        uint64_t n = rows - r < ROW_COUNT_ROWS ? rows - r : ROW_COUNT_ROWS;
+        rc = ingot_input_read(in, buf, (size_t)(n * row_bytes));
+        if (!rc)
+            rc = ingot_qtensor_row_count(t->dtype, buf, n, cols, group, counts);
+        if (!rc && !o->quiet)
+            ingot_cli_progress((void *)"rowcount", r + n, rows);
+    }
+    ingot_cli_progress_end();
+    FILE *f = rc ? NULL : fopen(o->args[2], "wb");
+    if (!rc && f) {
+        uint8_t h[ROWCOUNT_HEADER] = {0};
+        memcpy(h, ROWCOUNT_MAGIC, 4);
+        ingot_store_u32(h + 4, 1);
+        ingot_store_u32(h + 8, (uint32_t)t->dtype);
+        ingot_store_u32(h + 12, group);
+        ingot_store_u64(h + 16, cols);
+        ingot_store_u64(h + 24, cells);
+        int ok = fwrite(h, 1, sizeof(h), f) == sizeof(h);
+        for (size_t i = 0; ok && i < cells; i++) {
+            uint8_t b[8];
+            ingot_store_u64(b, counts[i]);
+            ok = fwrite(b, 1, 8, f) == 8;
+        }
+        rc = fclose(f) || !ok ? -INGOT_EIO : 0;
+    } else if (!rc) {
+        rc = -INGOT_EIO;
+    }
+    if (rc)
+        ingot_cli_error("rowcount", o->args[0], rc);
+    else
+        printf("rowcount\t%s\t%s\trows %" PRIu64 "\tcols %" PRIu64 "\tgroup %u\tcells %zu\n",
+               o->args[0], o->args[1], rows, cols, group, cells);
+    free(buf);
+    free(counts);
+    ingot_layout_free(l);
+    ingot_input_close(in);
+    return rc ? 1 : 0;
+}
+
 static int cmd_encode(const cli_options *o) {
     ingot_base_set *base = NULL, *refs = NULL;
     const char *dst = NULL;
     char *owned = NULL;
     if (o->arg_count < 1 || o->arg_count > 2)
         return 2;
+    ingot_row_access rows[MAX_ROW_ACCESS];
+    uint64_t *counts = NULL, cells = 0;
+    uint32_t counts_group = 0;
+    if (o->row_counts && (!o->row_name_count ||
+                          read_counts(o->row_counts, &counts_group, &cells, &counts))) {
+        fprintf(stderr, "ingot encode: %s: not a row counts file (or no --row-access)\n",
+                o->row_counts);
+        return 2;
+    }
+    uint32_t group = o->row_group ? (uint32_t)o->row_group : ROW_GROUP_DEFAULT;
+    if (counts && counts_group != group) {
+        fprintf(stderr, "ingot encode: %s counts groups of %u rows, not %u\n", o->row_counts,
+                counts_group, group);
+        free(counts);
+        return 2;
+    }
+    for (int k = 0; k < o->row_name_count; k++)
+        rows[k] = (ingot_row_access){o->row_names[k], group, k == 0 ? counts : NULL};
     if (strcmp(o->args[0], "-") && ingot_reader_probe(o->args[0], NULL) == 1) {
         fprintf(stderr, "ingot encode: %s is already an .ingot file\n", o->args[0]);
         return 2;
@@ -259,6 +401,7 @@ static int cmd_encode(const cli_options *o) {
         open_refs(o, &refs)) {
         ingot_base_set_close(base);
         free(owned);
+        free(counts);
         return 2;
     }
     ingot_encode_options opt = {.threads = o->threads, .base = base, .policy = o->policy,
@@ -275,6 +418,8 @@ static int cmd_encode(const cli_options *o) {
                                 .match_expert_pool = o->expert_pool,
                                 .match_search_layers = o->search_layers,
                                 .expert_block_log2 = o->expert_block_log2,
+                                .row_access = rows,
+                                .row_access_count = o->row_name_count,
                                 .exact_v2 = o->measure || o->tensor_log != NULL,
                                 .progress = o->quiet ? NULL : ingot_cli_progress,
                                 .progress_ctx = (void *)"encode"};
@@ -284,6 +429,7 @@ static int cmd_encode(const cli_options *o) {
         ingot_base_set_close(base);
         ingot_base_set_close(refs);
         free(owned);
+        free(counts);
         return 2;
     }
     if (log) {
@@ -304,6 +450,7 @@ static int cmd_encode(const cli_options *o) {
     ingot_base_set_close(base);
     ingot_base_set_close(refs);
     free(owned);
+    free(counts);
     return rc ? 1 : 0;
 }
 
@@ -452,6 +599,8 @@ static void usage(void) {
             "       ingot verify [opts] SRC [ORIG]  decode without writing; check every hash,\n"
             "                                       the sha256, and ORIG byte for byte if given\n"
             "       ingot info SRC                  header and per-tensor sizes\n"
+            "       ingot rowcount [opts] SRC NAME OUT  row access histograms of tensor NAME\n"
+            "                                       (one pass; SRC may be -) for --row-counts\n"
             "opts:  -j N                 threads (default 4)\n"
             "       --base PATH          base model for delta files (file, dir, .ingot; repeat)\n"
             "       --base-sha256 HEX    encode: the base file's known sha256 (skips hashing)\n"
@@ -476,6 +625,11 @@ static void usage(void) {
             "                            tensor decodes in parallel; slightly larger)\n"
             "       --expert-pool        encode: per-expert tensors also pool the earlier experts\n"
             "                            of the same layer (default: their own expert's only)\n"
+            "       --row-access NAME    encode: code tensor NAME (Q8_0 / K-quant) with row access:\n"
+            "                            each row decodes alone (gathered tables; repeat)\n"
+            "       --row-group N        rows per row access group (default 16)\n"
+            "       --row-counts FILE    encode: the first --row-access tensor's histograms (from\n"
+            "                            rowcount): from a pipe it is then never held whole\n"
             "       --tensor-log FILE    encode: one line per entry (mode, payload, v2 bytes)\n"
             "       -q                   no progress line\n"
             "Encode writes SRC.ingot and decode strips .ingot unless DST is given; an existing\n"
@@ -500,6 +654,8 @@ int main(int argc, char **argv) {
         return cmd_decode(&o);
     if (!strcmp(argv[1], "verify"))
         return cmd_verify(&o);
+    if (!strcmp(argv[1], "rowcount"))
+        return cmd_rowcount(&o);
     usage();
     return 2;
 }

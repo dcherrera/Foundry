@@ -95,6 +95,17 @@ typedef int (*ingot_block_encode_fn)(void *ctx, size_t index, ingot_block_buf *o
 int ingot_block_area_write(ingot_sink *s, size_t block_count, int threads,
                            ingot_block_encode_fn fn, void *ctx);
 
+/** Called on one thread before blocks [first, first + count) are encoded (e.g. to read them). */
+typedef int (*ingot_block_feed_fn)(void *ctx, size_t first, size_t count);
+
+/**
+ * ingot_block_area_write with feed (NULL: none) called before each batch.
+ *
+ * Thread-safe: no (one sink per caller)   Reentrant: yes   Signal-safe: no
+ */
+int ingot_block_area_write_fed(ingot_sink *s, size_t block_count, int threads,
+                               ingot_block_feed_fn feed, ingot_block_encode_fn fn, void *ctx);
+
 /** Parsed view of one block (pointers into the payload). */
 typedef struct {
     uint32_t states[INGOT_RANS_LANES];

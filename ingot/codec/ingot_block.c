@@ -157,6 +157,11 @@ static int write_batch(ingot_sink *s, batch_job *job, size_t count, uint64_t are
 
 int ingot_block_area_write(ingot_sink *s, size_t block_count, int threads,
                            ingot_block_encode_fn fn, void *ctx) {
+    return ingot_block_area_write_fed(s, block_count, threads, NULL, fn, ctx);
+}
+
+int ingot_block_area_write_fed(ingot_sink *s, size_t block_count, int threads,
+                               ingot_block_feed_fn feed, ingot_block_encode_fn fn, void *ctx) {
     if (!s || !fn)
         return -INGOT_EINVAL;
     size_t table_bytes = 8 * (block_count + 1);
@@ -171,6 +176,8 @@ int ingot_block_area_write(ingot_sink *s, size_t block_count, int threads,
     for (size_t first = 0; !rc && first < block_count; first += batch) {
         size_t count = block_count - first < batch ? block_count - first : batch;
         batch_job job = {fn, ctx, first, bufs};
+        if (feed && (rc = feed(ctx, first, count)) != 0)
+            break;
         rc = ingot_parallel_for(count, threads, batch_item, &job);
         int wrc = write_batch(s, &job, count, area_start, offsets);
         rc = rc ? rc : wrc;
