@@ -27,6 +27,7 @@
 
 /* Blocks decoded per thread per batch, and the raw-copy chunk. */
 enum { BATCH_PER_THREAD = 2, COPY_CHUNK = 1 << 20, MAX_WRITE = 1 << 30 };
+#define NO_PLACE UINT64_MAX /* output in order, not at an offset */
 
 /* An entry decoded ahead of its place in the output, or kept for the predict entries that
  * need it (version 3). */
@@ -34,7 +35,9 @@ typedef struct {
     uint8_t *data;       /* decoded bytes, or NULL */
     uint32_t dependents; /* later predict entries that still need it */
     int verified;        /* its hash checked: only then may a dependent use it */
-    int emitted;
+    int emitted;         /* in order: written (or caught up) and hashed into the file sha256 */
+    int written;         /* placed at its offset ahead of the output (write_at), not yet hashed */
+    int reloaded;        /* data read back from the output for the entry being decoded */
 } held_entry;
 
 typedef struct {
@@ -51,10 +54,16 @@ typedef struct {
     held_entry *held; /* [entry_count] */
     ingot_dir_tail tail; /* version 4 */
     held_entry *refs;    /* [tail.ref_count]: loaded external refs */
+    uint64_t held_now, held_peak; /* decoded entry bytes in memory */
+    uint32_t reloaded[INGOT_MATCH_MAX_SOURCES]; /* read back for the entry being decoded */
+    uint32_t reloaded_count;
 } stream_state;
 
+/* The next n output bytes, in order: placed (write_at), observed by the write callback, hashed. */
 static int emit(stream_state *s, const uint8_t *p, size_t n) {
-    int rc = s->write(s->write_ctx, p, n);
+    int rc = s->opt->write_at ? s->opt->write_at(s->opt->write_at_ctx, s->out_pos, p, n) : 0;
+    if (!rc)
+        rc = s->write(s->write_ctx, p, n);
     if (rc)
         return rc;
     ft_sha256_update(&s->sha, p, n);
@@ -64,6 +73,33 @@ static int emit(stream_state *s, const uint8_t *p, size_t n) {
     return 0;
 }
 
+/* Output bytes already placed ahead, reached in order: read back to be observed and hashed. */
+static int catch_up(stream_state *s, uint64_t n) {
+    while (n) {
+        size_t step = (size_t)(n < COPY_CHUNK ? n : COPY_CHUNK);
+        int rc = s->opt->read_back(s->opt->read_back_ctx, s->out_pos, s->chunk, step);
+        if (!rc)
+            rc = s->write(s->write_ctx, s->chunk, step);
+        if (rc)
+            return rc;
+        ft_sha256_update(&s->sha, s->chunk, step);
+        s->out_pos += step;
+        n -= step;
+        if (s->opt->progress)
+            s->opt->progress(s->opt->progress_ctx, s->out_pos, s->header.source_size);
+    }
+    return 0;
+}
+
+/* Output bytes for *at (advanced) when placing ahead (*at != NO_PLACE), else in order. */
+static int put(stream_state *s, uint64_t *at, const uint8_t *p, size_t n) {
+    if (*at == NO_PLACE)
+        return emit(s, p, n);
+    int rc = s->opt->write_at(s->opt->write_at_ctx, *at, p, n);
+    *at += n;
+    return rc;
+}
+
 static int skip_to(stream_state *s, uint64_t at) {
     uint64_t pos = ingot_input_pos(s->in);
     if (at < pos)
@@ -71,8 +107,48 @@ static int skip_to(stream_state *s, uint64_t at) {
     return ingot_input_skip(s->in, at - pos);
 }
 
-/* Copy n input bytes to the output, or into dst when given; *hash = ingot_hash64 of them. */
-static int copy_through(stream_state *s, uint64_t n, uint8_t *dst, uint64_t *hash) {
+/* Memory for entry i's decoded bytes, counted in held_now / held_peak. */
+static int hold(stream_state *s, size_t i) {
+    held_entry *h = &s->held[i];
+    uint64_t n = s->entries[i].source_size;
+    if (!(h->data = malloc((size_t)(n ? n : 1))))
+        return -INGOT_ENOMEM;
+    s->held_now += n;
+    s->held_peak = s->held_now > s->held_peak ? s->held_now : s->held_peak;
+    return 0;
+}
+
+static void unhold(stream_state *s, size_t i) {
+    held_entry *h = &s->held[i];
+    if (!h->data)
+        return;
+    free(h->data);
+    h->data = NULL;
+    h->reloaded = 0;
+    s->held_now -= s->entries[i].source_size;
+}
+
+/* An earlier entry, written and checked, read back from the output for a dependent. */
+static int reload(stream_state *s, size_t i) {
+    const ingot_entry *e = &s->entries[i];
+    int rc = hold(s, i);
+    if (!rc)
+        rc = s->opt->read_back(s->opt->read_back_ctx, e->source_offset, s->held[i].data,
+                               (size_t)e->source_size);
+    if (!rc && ingot_hash64(s->held[i].data, (size_t)e->source_size) != e->hash)
+        rc = -INGOT_ECORRUPT;
+    if (rc)
+        unhold(s, i);
+    else if (s->reloaded_count < INGOT_MATCH_MAX_SOURCES) {
+        s->held[i].reloaded = 1;
+        s->reloaded[s->reloaded_count++] = (uint32_t)i;
+    }
+    return rc;
+}
+
+/* Copy n input bytes to the output (in order, or placed at `at`), or into dst when given;
+ * *hash = ingot_hash64 of them. */
+static int copy_through(stream_state *s, uint64_t n, uint8_t *dst, uint64_t *hash, uint64_t at) {
     ingot_hash64_state h;
     ingot_hash64_begin(&h, n);
     while (n) {
@@ -80,7 +156,7 @@ static int copy_through(stream_state *s, uint64_t n, uint8_t *dst, uint64_t *has
         uint8_t *p = dst ? dst : s->chunk;
         int rc = ingot_input_read(s->in, p, step);
         if (!rc && !dst)
-            rc = emit(s, p, step);
+            rc = put(s, &at, p, step);
         if (rc)
             return rc;
         ingot_hash64_update(&h, p, step);
@@ -139,6 +215,7 @@ typedef struct {
     const ingot_entry *e;
     size_t index;      /* directory index */
     uint8_t *dst;      /* decode into this buffer instead of the output, or NULL */
+    uint64_t at;       /* output offset when placed ahead (write_at), else NO_PLACE */
     ingot_tensor_decoder *dec;
     size_t blocks;
     uint8_t *offsets;
@@ -201,7 +278,7 @@ static int run_batch(stream_state *s, coded_entry *c, size_t first, size_t n) {
         uint64_t lo = 0, hi = 0;
         ingot_tensor_decoder_range(c->dec, first + i, &lo, &hi);
         ingot_hash64_update(&c->hash, out[i], (size_t)(hi - lo));
-        rc = c->dst ? 0 : emit(s, out[i], (size_t)(hi - lo));
+        rc = c->dst ? 0 : put(s, &c->at, out[i], (size_t)(hi - lo));
     }
     return rc == -INGOT_EUNSUPPORTED ? -INGOT_EBASE : rc;
 }
@@ -289,8 +366,11 @@ static int bind_partners(stream_state *s, coded_entry *c) {
                                                s->refs[index[j] - count].data);
             continue;
         }
-        const held_entry *h = index[j] < c->index ? &s->held[index[j]] : NULL;
-        rc = h && h->data && h->verified
+        held_entry *h = index[j] < c->index ? &s->held[index[j]] : NULL;
+        if (h && !h->data && h->verified && (h->emitted || h->written) && s->opt->read_back)
+            rc = reload(s, index[j]);
+        rc = rc       ? rc
+             : h && h->data && h->verified
                  ? ingot_tensor_decoder_bind(c->dec, j, &s->entries[index[j]], h->data)
                  : -INGOT_EFORMAT;
     }
@@ -335,9 +415,9 @@ static int open_coded(stream_state *s, coded_entry *c, uint8_t **prefix) {
 }
 
 /* Decode coded entry i to the output, or into dst (e->source_size bytes) when given. */
-static int decode_coded(stream_state *s, size_t i, uint8_t *dst) {
+static int decode_coded(stream_state *s, size_t i, uint8_t *dst, uint64_t at) {
     const ingot_entry *e = &s->entries[i];
-    coded_entry c = {.e = e, .index = i, .dst = dst};
+    coded_entry c = {.e = e, .index = i, .dst = dst, .at = at};
     uint8_t *prefix = NULL;
     int rc = open_coded(s, &c, &prefix);
     ingot_hash64_begin(&c.hash, e->source_size);
@@ -443,11 +523,11 @@ static int check_base_identity(stream_state *s) {
     return memcmp(digest, s->header.base_sha256, 32) ? -INGOT_EBASE : 0;
 }
 
-static void release_if_done(held_entry *h) {
-    if (h->emitted && !h->dependents) {
-        free(h->data);
-        h->data = NULL;
-    }
+/* Written and needed by no later entry, or readable back from the output: memory freed. */
+static void release_if_done(stream_state *s, size_t i) {
+    const held_entry *h = &s->held[i];
+    if ((h->emitted || h->written) && (!h->dependents || s->opt->read_back))
+        unhold(s, i);
 }
 
 static void release_sources(stream_state *s, size_t i) {
@@ -456,7 +536,7 @@ static void release_sources(stream_state *s, size_t i) {
     for (uint32_t j = 0; j < m; j++) {
         if (list[j] < i) {
             s->held[list[j]].dependents--;
-            release_if_done(&s->held[list[j]]);
+            release_if_done(s, list[j]);
         } else if (list[j] != INGOT_MATCH_SELF_REF) {
             held_entry *r = &s->refs[list[j] - s->header.entry_count];
             if (--r->dependents == 0) {
@@ -474,46 +554,60 @@ static int flush_held(stream_state *s) {
         found = 0;
         for (size_t i = 0; !rc && i < s->header.entry_count; i++) {
             held_entry *h = &s->held[i];
-            if (!h->data || h->emitted || s->entries[i].source_offset != s->out_pos)
+            if ((!h->data && !h->written) || h->emitted || s->entries[i].source_offset != s->out_pos)
                 continue;
-            rc = emit(s, h->data, (size_t)s->entries[i].source_size);
+            rc = h->data ? emit(s, h->data, (size_t)s->entries[i].source_size)
+                         : catch_up(s, s->entries[i].source_size);
             h->emitted = 1;
-            release_if_done(h);
+            release_if_done(s, i);
             found = 1;
         }
     }
     return rc;
 }
 
-/* Decode entry i: straight to the output when it continues it and nothing needs it later,
- * else into memory (version 3). */
+/* Decode entry i: straight to the output when it continues it (or to its offset ahead, with
+ * write_at) and nothing needs it later (or dependents can read it back), else into memory. */
 static int decode_entry(stream_state *s, size_t i) {
     const ingot_entry *e = &s->entries[i];
     held_entry *h = &s->held[i];
-    int direct = e->source_offset == s->out_pos && !h->dependents && !reads_itself(s, i);
-    uint64_t hash = 0;
-    if (e->source_offset < s->out_pos || (!direct && s->header.version < 3))
+    int in_order = e->source_offset == s->out_pos;
+    int direct = (in_order || s->opt->write_at) && (!h->dependents || s->opt->read_back) &&
+                 !reads_itself(s, i);
+    uint64_t hash = 0, at = direct && !in_order ? e->source_offset : NO_PLACE;
+    if (e->source_offset < s->out_pos || (!in_order && s->header.version < 3))
         return -INGOT_EFORMAT; /* overlaps, or out of order in a version 2 file */
     int rc = skip_to(s, e->payload_offset);
-    if (!rc && !direct && !(h->data = malloc((size_t)(e->source_size ? e->source_size : 1))))
-        rc = -INGOT_ENOMEM;
+    if (!rc && !direct)
+        rc = hold(s, i);
     if (!rc && e->mode == INGOT_MODE_RAW) {
-        rc = copy_through(s, e->payload_size, h->data, &hash);
+        rc = copy_through(s, e->payload_size, h->data, &hash, at);
         if (!rc && hash != e->hash)
             rc = -INGOT_ECORRUPT;
     } else if (!rc) {
-        rc = decode_coded(s, i, h->data);
+        rc = decode_coded(s, i, h->data, at);
     }
     uint32_t index[2] = {0};
     uint32_t n = e->mode == INGOT_MODE_PREDICT ? ingot_partner_list(e->base_hash, index) : 0;
     for (uint32_t j = 0; !rc && j < n; j++) {
         s->held[index[j]].dependents--;
-        release_if_done(&s->held[index[j]]);
+        release_if_done(s, index[j]);
     }
     if (!rc)
         release_sources(s, i);
+    for (uint32_t j = 0; j < s->reloaded_count; j++)
+        if (s->held[s->reloaded[j]].reloaded)
+            unhold(s, s->reloaded[j]);
+    s->reloaded_count = 0;
     h->verified = !rc;
-    h->emitted = direct;
+    h->emitted = direct && in_order;
+    h->written = direct && !in_order;
+    if (!rc && h->data && !in_order && s->opt->write_at) { /* decoded in memory: place it now */
+        rc = s->opt->write_at(s->opt->write_at_ctx, e->source_offset, h->data,
+                              (size_t)e->source_size);
+        h->written = !rc;
+        release_if_done(s, i);
+    }
     return rc ? rc : flush_held(s);
 }
 
@@ -533,14 +627,14 @@ static int stream_run(stream_state *s, ingot_stream_result *result) {
     if (!rc)
         rc = check_base_present(s);
     if (!rc)
-        rc = copy_through(s, s->header.source_header_size, NULL, NULL);
+        rc = copy_through(s, s->header.source_header_size, NULL, NULL, NO_PLACE);
     if (!rc)
         rc = read_directory(s, &entries);
     s->entries = entries;
     if (!rc)
         rc = decode_entries(s);
     for (size_t i = 0; s->held && i < s->header.entry_count; i++)
-        free(s->held[i].data);
+        unhold(s, i);
     free(s->held);
     for (uint32_t r = 0; s->refs && r < s->tail.ref_count; r++)
         free(s->refs[r].data);
@@ -559,7 +653,7 @@ static int stream_run(stream_state *s, ingot_stream_result *result) {
         rc = check_base_identity(s);
     if (!rc && result) {
         *result = (ingot_stream_result){.kind = s->header.kind, .source_bytes = s->out_pos,
-                                        .coded_bytes = s->coded_bytes};
+                                        .coded_bytes = s->coded_bytes, .held_peak = s->held_peak};
         memcpy(result->sha256, digest, sizeof(digest));
     }
     return rc;
@@ -567,7 +661,7 @@ static int stream_run(stream_state *s, ingot_stream_result *result) {
 
 int ingot_stream_decode(ingot_input *in, ingot_write_fn write, void *write_ctx,
                         const ingot_stream_options *opt, ingot_stream_result *result) {
-    if (!in || !write || ingot_input_pos(in))
+    if (!in || !write || ingot_input_pos(in) || (opt && opt->write_at && !opt->read_back))
         return -INGOT_EINVAL;
     ingot_stream_options defaults = {.threads = 1};
     stream_state s = {.in = in, .write = write, .write_ctx = write_ctx,
@@ -592,14 +686,57 @@ static int write_fd(void *ctx, const void *buf, size_t n) {
     return 0;
 }
 
+static int read_back_fd(void *ctx, uint64_t offset, void *buf, size_t n) {
+    int fd = *(const int *)ctx;
+    uint8_t *p = buf;
+    while (n) {
+        ssize_t r = pread(fd, p, n < MAX_WRITE ? n : MAX_WRITE, (off_t)offset);
+        if (r <= 0)
+            return -INGOT_EIO;
+        p += r;
+        n -= (size_t)r;
+        offset += (uint64_t)r;
+    }
+    return 0;
+}
+
+static int write_at_fd(void *ctx, uint64_t offset, const void *buf, size_t n) {
+    int fd = *(const int *)ctx;
+    const uint8_t *p = buf;
+    while (n) {
+        ssize_t w = pwrite(fd, p, n < MAX_WRITE ? n : MAX_WRITE, (off_t)offset);
+        if (w <= 0)
+            return -INGOT_EIO;
+        p += w;
+        n -= (size_t)w;
+        offset += (uint64_t)w;
+    }
+    return 0;
+}
+
+static int observe_only(void *ctx, const void *buf, size_t n) {
+    (void)ctx;
+    (void)buf;
+    (void)n;
+    return 0;
+}
+
 int ingot_stream_decode_to_file(ingot_input *in, const char *dst_path,
                                 const ingot_stream_options *opt, ingot_stream_result *result) {
     if (!in || !dst_path)
         return -INGOT_EINVAL;
-    int fd = open(dst_path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    int fd = open(dst_path, O_RDWR | O_CREAT | O_TRUNC, 0644);
     if (fd < 0)
         return -INGOT_EIO;
-    int rc = ingot_stream_decode(in, write_fd, &fd, opt, result);
+    ingot_stream_options o = opt ? *opt : (ingot_stream_options){.threads = 1};
+    int own_read_back = !o.read_back;
+    if (own_read_back) {
+        o.read_back = read_back_fd;
+        o.read_back_ctx = &fd;
+        o.write_at = write_at_fd;
+        o.write_at_ctx = &fd;
+    }
+    int rc = ingot_stream_decode(in, own_read_back ? observe_only : write_fd, &fd, &o, result);
     if (close(fd) && !rc)
         rc = -INGOT_EIO;
     if (rc)
