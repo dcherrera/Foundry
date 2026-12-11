@@ -252,6 +252,10 @@ uint64_t fc_buffer_device_address(const fc_buffer *b);
 
 typedef struct fc_module fc_module;
 
+/* Ingot's decode kernels (ingot/cuda/ingot_cuda_kernels.cu) as embedded
+ * PTX text for fc_module_load_ctx, or NULL when fc_cuda_ptx.h predates them. */
+const char *fc_ptx_ingot_decode(void);
+
 /* Load a NUL-terminated PTX image into ctx. NULL on failure (message on
  * stderr). */
 fc_module *fc_module_load_ctx(fc_cuda_ctx *ctx, const char *ptx);

@@ -43,6 +43,10 @@ struct ingot_fc_experts {
 };
 
 int ingot_fc_open(fc_cuda_ctx *ctx, const char *ptx, ingot_fc **out) {
+    if (!ptx)
+        ptx = fc_ptx_ingot_decode();
+    if (!ptx)
+        return -INGOT_EIO;
     ingot_fc *k = calloc(1, sizeof(*k));
     if (!k)
         return -INGOT_ENOMEM;
@@ -82,6 +86,60 @@ static fc_buffer *device_copy(fc_cuda_ctx *ctx, const void *src, size_t bytes, u
     }
     *total += bytes;
     return b;
+}
+
+int ingot_fc_decode(ingot_fc *k, const ingot_entry *e, const uint8_t *payload, uint64_t size,
+                    fc_buffer *out) {
+    if (!k || !e || !payload || !out)
+        return -INGOT_EINVAL;
+    const int q8 = (int)e->dtype == INGOT_DTYPE_GGML + 8 && e->mode == INGOT_MODE_QUANT;
+    const int plain = e->dtype == INGOT_DTYPE_BF16 && e->mode == INGOT_MODE_PLAIN;
+    const char *kernel = q8 ? "ingot_cuda_q8" : "ingot_cuda_plain";
+    if ((!q8 && !plain) || !fc_module_has(k->mod, kernel))
+        return -INGOT_EUNSUPPORTED;
+    ingot_cuda_image img;
+    int rc = ingot_cuda_image_build(e, payload, size, &img);
+    if (rc)
+        return rc;
+    ingot_cuda_params p;
+    uint64_t total = 0;
+    fc_buffer *image = device_copy(k->ctx, img.image, img.image_bytes, &total);
+    fc_buffer *status = image ? device_copy(k->ctx, NULL, img.params.block_count * 4, &total) : NULL;
+    fc_buffer *params = NULL;
+    uint32_t *st = status ? malloc(img.params.block_count * 4) : NULL;
+    rc = st ? 0 : -INGOT_ENOMEM;
+    if (!rc) {
+        ingot_cuda_image_params(&img, fc_buffer_device_address(image), &p);
+        p.flags = INGOT_CUDA_STORE;
+        p.out = fc_buffer_device_address(out);
+        p.status = fc_buffer_device_address(status);
+        params = device_copy(k->ctx, &p, sizeof(p), &total);
+        rc = params ? 0 : -INGOT_ENOMEM;
+    }
+    if (!rc) {
+        const uint32_t shared = q8 ? INGOT_CUDA_PLAIN_WARPS * ingot_cuda_q8_scale_slot(p.cols) * 2
+                                   : ingot_cuda_table_slots(&p, INGOT_CUDA_PLAIN_WARPS) *
+                                         p.table_slot_bytes;
+        uint64_t a = fc_buffer_device_address(params);
+        void *args[] = {&a};
+        unsigned gx = (unsigned)((p.launch_blocks + INGOT_CUDA_PLAIN_WARPS - 1) /
+                                 INGOT_CUDA_PLAIN_WARPS);
+        rc = fc_module_launch(k->mod, kernel, gx, 1, INGOT_CUDA_THREADS, shared, args)
+                 ? -INGOT_EIO
+                 : 0;
+    }
+    if (!rc) {
+        fc_sync_ctx(k->ctx);
+        fc_buffer_to_cpu_n(status, st, p.block_count * 4);
+        for (uint64_t b = 0; !rc && b < p.block_count; b++)
+            rc = st[b] ? -INGOT_ECORRUPT : 0;
+    }
+    free(st);
+    fc_buffer_free(params);
+    fc_buffer_free(status);
+    fc_buffer_free(image);
+    ingot_cuda_image_free(&img);
+    return rc;
 }
 
 /* Upload matrix mi's image; fill its column of the params table all[ring_slots][3]. */

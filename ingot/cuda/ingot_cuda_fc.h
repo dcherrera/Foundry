@@ -2,8 +2,9 @@
 /* Copyright (C) 2026 David (Corey) Herrera */
 /**
  * @file   ingot_cuda_fc.h
- * @brief  Coded MoE experts decoded on demand through foundry's fc_cuda (the driver layer
- *         Pantheon uses; no -lcuda). One layer's coded experts stay resident as plain device
+ * @brief  Ingot decode through foundry's fc_cuda (the driver layer Pantheon uses; no -lcuda):
+ *         one coded tensor decoded on a die at load (ingot_fc_decode), and coded MoE experts
+ *         decoded on demand. One layer's coded experts stay resident as plain device
  *         images (gate, up, down: subsets of the same experts in the same order). Each step, a
  *         device route maps the router's expert ids to slots, and the coded experts it listed
  *         decode into ring slots of the layer's BF16 regions, so the MoE kernels read every
@@ -36,13 +37,28 @@ extern "C" {
 typedef struct ingot_fc ingot_fc;
 
 /**
- * Load the kernels (PTX text of ingot_cuda_kernels.cu) into ctx.
- * @return 0, -INGOT_EIO (load failed, or a kernel is missing) or -INGOT_ENOMEM
+ * Load the kernels (PTX text of ingot_cuda_kernels.cu; NULL: the copy embedded in foundry's
+ * fc_cuda_ptx.h) into ctx.
+ * @return 0, -INGOT_EIO (load failed, no embedded copy, or a kernel is missing) or -INGOT_ENOMEM
  *
  * Thread-safe: no (the die's owner)   Reentrant: yes   Signal-safe: no
  */
 int ingot_fc_open(fc_cuda_ctx *ctx, const char *ptx, ingot_fc **out);
 void ingot_fc_close(ingot_fc *k);
+
+/**
+ * Decode one coded tensor on the die into `out` (at least e->source_size bytes): the source
+ * tensor's bytes. Q8_0 mode 3, or BF16 mode 1 (plain). Waits for the die and checks every block's
+ * end state; the caller checks the decoded bytes' hash (e->hash) before trusting them.
+ *
+ * @return 0, -INGOT_EUNSUPPORTED (another mode or dtype: decode it on the CPU), -INGOT_ECORRUPT (a
+ *         block failed its end checks), -INGOT_EFORMAT (payload refused), -INGOT_EINVAL,
+ *         -INGOT_EIO or -INGOT_ENOMEM
+ *
+ * Thread-safe: no (the die's owner)   Reentrant: yes   Signal-safe: no
+ */
+int ingot_fc_decode(ingot_fc *k, const ingot_entry *e, const uint8_t *payload, uint64_t size,
+                    fc_buffer *out);
 
 enum { INGOT_FC_MATRICES = 3 }; /* gate, up, down */
 

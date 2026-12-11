@@ -237,7 +237,7 @@ CUDA_DEVICE := cuda/ingot_cuda_kernels.cu cuda/ingot_cuda_device.h
 
 .PHONY: cuda cuda-red
 cuda: $(B)/ingot_cuda.ptx $(B)/ingot_cuda.cubin $(B)/test_ingot_cuda_gpu $(B)/test_ingot_cuda_file \
-      $(B)/bench_ingot_cuda_experts $(B)/test_ingot_cuda_fc
+      $(B)/bench_ingot_cuda_experts $(B)/test_ingot_cuda_fc $(B)/test_ingot_cuda_fc_file
 cuda-red: $(B)/red/ingot_cuda.ptx
 
 $(B)/ingot_cuda.ptx: $(CUDA_DEVICE) | $(B)
@@ -275,4 +275,9 @@ $(B)/bench_ingot_cuda_experts: tests/bench_ingot_cuda_experts.c tests/ingot_cuda
 # Coded experts through fc_cuda (Pantheon's driver layer) against foundry's BF16 MoE kernels
 $(B)/test_ingot_cuda_fc: tests/test_ingot_cuda_fc.c cuda/ingot_cuda_fc.c cuda/ingot_cuda_fc.h \
                          $(B)/fc_cuda.o $(LIB_SRC) $(HEADERS) | $(B)
+	$(CC) $(CFLAGS) -o $@ $< cuda/ingot_cuda_fc.c $(B)/fc_cuda.o $(LIB_SRC) $(LDLIBS) -ldl
+
+# A whole .ingot decoded at load through fc_cuda (ingot_fc_decode; PTX file or the embedded copy)
+$(B)/test_ingot_cuda_fc_file: tests/test_ingot_cuda_fc_file.c cuda/ingot_cuda_fc.c cuda/ingot_cuda_fc.h \
+                              $(B)/fc_cuda.o $(LIB_SRC) $(HEADERS) | $(B)
 	$(CC) $(CFLAGS) -o $@ $< cuda/ingot_cuda_fc.c $(B)/fc_cuda.o $(LIB_SRC) $(LDLIBS) -ldl

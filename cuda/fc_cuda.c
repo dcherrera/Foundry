@@ -1955,6 +1955,15 @@ struct fc_module {
     CUfunction   fn[FC_MODULE_MAX_FUNCS];
 };
 
+const char *fc_ptx_ingot_decode(void)
+{
+#ifdef FC_PTX_HAVE_INGOT_DECODE
+    return FC_PTX_INGOT_DECODE;
+#else
+    return NULL;
+#endif
+}
+
 fc_module *fc_module_load_ctx(fc_cuda_ctx *ctx, const char *ptx)
 {
     if (!fc_cuda_ctx_available(ctx) || !ptx || !p_cuModuleLoadData)
