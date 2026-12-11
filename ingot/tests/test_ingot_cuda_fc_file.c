@@ -3,9 +3,9 @@
 /**
  * @file   test_ingot_cuda_fc_file.c
  * @brief  Decode at load through fc_cuda (Pantheon's driver layer), a whole .ingot on one die:
- *         every entry ingot_fc_decode takes (Q8_0 mode 3, BF16 plain) is decoded on the die,
- *         copied back and compared byte for byte with the source tensor and its directory hash.
- *         Prints the upload + decode, download and hash rates (the load path's three steps).
+ *         every entry the kernels take (Q8_0 mode 3, BF16 plain) is decoded on the die and copied
+ *         back (ingot_fc_decode_to_host, the loader's call), then compared byte for byte with the
+ *         source tensor and its directory hash. Prints the decode + copy rate and the hash rate.
  *
  * Build on the bank: make -C ingot CC=gcc cuda. Run on one die:
  *   CUDA_VISIBLE_DEVICES=<die> ingot/build/test_ingot_cuda_fc_file PTX|embedded FILE.ingot MODEL_DIR
@@ -70,28 +70,24 @@ int main(int argc, char **argv) {
     }
     int tensors = 0, failures = 0, left = 0;
     uint64_t bytes = 0, coded = 0, left_bytes = 0;
-    double t_decode = 0, t_down = 0, t_hash = 0;
+    double t_decode = 0, t_hash = 0;
     for (size_t i = 0; i < ingot_reader_count(r); i++) {
         const ingot_entry *e = ingot_reader_entry(r, i);
         uint64_t size = 0;
         const uint8_t *payload = ingot_reader_payload(r, i, &size);
-        fc_buffer *out = e->source_size ? fc_buffer_alloc_ctx(ctx, e->source_size) : NULL;
-        uint8_t *got = out ? malloc(e->source_size) : NULL;
+        uint8_t *got = e->source_size ? malloc(e->source_size) : NULL;
         if (!got) {
-            fc_buffer_free(out);
             left++;
             left_bytes += e->source_size;
             continue;
         }
         double t0 = now_s();
-        int rc = ingot_fc_decode(k, e, payload, size, out);
+        int rc = ingot_fc_decode_to_host(k, e, payload, size, got);
         double t1 = now_s();
         if (rc == -INGOT_EUNSUPPORTED) {
             left++;
             left_bytes += e->source_size;
         } else {
-            if (!rc)
-                fc_buffer_to_cpu_n(out, got, e->source_size);
             double t2 = now_s();
             int same = !rc && ingot_hash64(got, e->source_size) == e->hash;
             double t3 = now_s();
@@ -107,22 +103,17 @@ int main(int argc, char **argv) {
             bytes += e->source_size;
             coded += size;
             t_decode += t1 - t0;
-            t_down += t2 - t1;
             t_hash += t3 - t2;
-            printf("%-48s m%d %10llu B %s rc %d  upload+decode %7.2f ms  download %7.2f ms\n",
-                   e->name, e->mode, (unsigned long long)e->source_size, same ? "ok " : "BAD", rc,
-                   (t1 - t0) * 1e3, (t2 - t1) * 1e3);
+            printf("%-48s m%d %10llu B %s rc %d  decode+copy %7.2f ms\n", e->name, e->mode,
+                   (unsigned long long)e->source_size, same ? "ok " : "BAD", rc, (t1 - t0) * 1e3);
         }
         free(got);
-        fc_buffer_free(out);
     }
     printf("tensors %d, mismatches %d, source %.3f GB, coded %.3f GB\n", tensors, failures,
            bytes / 1e9, coded / 1e9);
     printf("not decoded on the die: %d entries, %.3f GB of source\n", left, left_bytes / 1e9);
-    printf("upload+decode %.2f s (%.0f MB/s of source), download %.2f s (%.0f MB/s), hash %.2f s "
-           "(%.0f MB/s)\n",
-           t_decode, bytes / 1e6 / (t_decode + 1e-9), t_down, bytes / 1e6 / (t_down + 1e-9),
-           t_hash, bytes / 1e6 / (t_hash + 1e-9));
+    printf("decode+copy %.2f s (%.0f MB/s of source), hash %.2f s (%.0f MB/s)\n", t_decode,
+           bytes / 1e6 / (t_decode + 1e-9), t_hash, bytes / 1e6 / (t_hash + 1e-9));
     failures += tensors == 0;
     printf("%s: %d failure(s)\n", failures ? "FAILED" : "PASSED", failures);
     ingot_fc_close(k);

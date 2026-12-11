@@ -16,9 +16,22 @@
 #include "ingot/core/ingot_error.h"
 #include "ingot/cuda/ingot_cuda_image.h"
 
+enum { STAGE_BYTES = 16u << 20 }; /* one pinned staging buffer (two of them) */
+
+/** A grow-only device buffer. */
+typedef struct {
+    fc_buffer *b;
+    size_t cap;
+} scratch;
+
 struct ingot_fc {
     fc_cuda_ctx *ctx;
     fc_module *mod;
+    scratch image, status, out;   /* ingot_fc_decode / _to_host: reused across tensors */
+    fc_buffer *params;
+    uint8_t *stage[2];            /* pinned staging (NULL: blocking pageable copies) */
+    fc_event *ev[2];
+    int staged[2];                /* a copy through stage[i] may be in flight */
 };
 
 /** One matrix: its image and status on the device. */
@@ -64,8 +77,104 @@ int ingot_fc_open(fc_cuda_ctx *ctx, const char *ptx, ingot_fc **out) {
 void ingot_fc_close(ingot_fc *k) {
     if (!k)
         return;
+    fc_buffer_free(k->image.b);
+    fc_buffer_free(k->status.b);
+    fc_buffer_free(k->out.b);
+    fc_buffer_free(k->params);
+    for (int i = 0; i < 2; i++) {
+        if (k->staged[i])
+            fc_event_sync(k->ev[i]);
+        fc_event_free(k->ev[i]);
+        fc_host_free(k->ctx, k->stage[i]);
+    }
     fc_module_free(k->mod);
     free(k);
+}
+
+/* s holds at least n bytes (contents not kept). 0 or -INGOT_ENOMEM. */
+static int scratch_fit(fc_cuda_ctx *ctx, scratch *s, size_t n) {
+    if (s->b && s->cap >= n)
+        return 0;
+    fc_buffer_free(s->b);
+    s->cap = 0;
+    s->b = fc_buffer_alloc_ctx(ctx, n ? n : 1);
+    if (!s->b)
+        return -INGOT_ENOMEM;
+    s->cap = n;
+    return 0;
+}
+
+/* Pinned staging and its events, on first use; 0 when unavailable (blocking copies then). */
+static int stage_ready(ingot_fc *k) {
+    for (int i = 0; i < 2; i++) {
+        if (!k->stage[i])
+            k->stage[i] = fc_host_alloc(k->ctx, STAGE_BYTES);
+        if (!k->ev[i])
+            k->ev[i] = fc_event_create_ctx(k->ctx);
+    }
+    return k->stage[0] && k->stage[1] && k->ev[0] && k->ev[1];
+}
+
+/* Wait for stage i's last copy. */
+static void stage_wait(ingot_fc *k, int i) {
+    if (k->staged[i])
+        fc_event_sync(k->ev[i]);
+    k->staged[i] = 0;
+}
+
+/* Host bytes to dst (device) through the two pinned buffers: the memcpy of a chunk overlaps
+ * the DMA of the one before. Queued on the die's stream (ordered before later launches). */
+static int put(ingot_fc *k, fc_buffer *dst, const uint8_t *src, size_t n) {
+    if (!stage_ready(k)) {
+        fc_buffer_from_cpu_n(dst, src, n);
+        return 0;
+    }
+    for (size_t off = 0, c = 0; off < n; off += STAGE_BYTES, c++) {
+        const int i = (int)(c & 1);
+        const size_t len = n - off < STAGE_BYTES ? n - off : STAGE_BYTES;
+        stage_wait(k, i);
+        memcpy(k->stage[i], src + off, len);
+        fc_buffer *v = fc_buffer_offset_view(dst, off);
+        const int rc = v ? fc_buffer_from_cpu_n_async(v, k->stage[i], len) : -1;
+        fc_buffer_free_view(v);
+        if (rc || fc_event_record_ctx(k->ctx, k->ev[i]))
+            return -INGOT_EIO;
+        k->staged[i] = 1;
+    }
+    return 0;
+}
+
+/* src (device) to host dst through the pinned buffers: chunk c + 1's DMA overlaps chunk c's
+ * memcpy. Waits for the die. */
+static int get(ingot_fc *k, uint8_t *dst, fc_buffer *src, size_t n) {
+    if (!stage_ready(k)) {
+        fc_sync_ctx(k->ctx);
+        fc_buffer_to_cpu_n(src, dst, n);
+        return 0;
+    }
+    const size_t chunks = (n + STAGE_BYTES - 1) / STAGE_BYTES;
+    for (size_t c = 0; c <= chunks; c++) {
+        if (c < chunks) { /* queue chunk c */
+            const int i = (int)(c & 1);
+            const size_t off = c * STAGE_BYTES;
+            const size_t len = n - off < STAGE_BYTES ? n - off : STAGE_BYTES;
+            stage_wait(k, i);
+            fc_buffer *v = fc_buffer_offset_view(src, off);
+            const int rc = v ? fc_buffer_to_cpu_n_async(v, k->stage[i], len) : -1;
+            fc_buffer_free_view(v);
+            if (rc || fc_event_record_ctx(k->ctx, k->ev[i]))
+                return -INGOT_EIO;
+            k->staged[i] = 1;
+        }
+        if (c > 0) { /* drain chunk c - 1 */
+            const int i = (int)((c - 1) & 1);
+            const size_t off = (c - 1) * STAGE_BYTES;
+            const size_t len = n - off < STAGE_BYTES ? n - off : STAGE_BYTES;
+            stage_wait(k, i);
+            memcpy(dst + off, k->stage[i], len);
+        }
+    }
+    return 0;
 }
 
 /* A device buffer holding a copy of `bytes` host bytes (NULL src: zeroed). */
@@ -88,10 +197,10 @@ static fc_buffer *device_copy(fc_cuda_ctx *ctx, const void *src, size_t bytes, u
     return b;
 }
 
-int ingot_fc_decode(ingot_fc *k, const ingot_entry *e, const uint8_t *payload, uint64_t size,
-                    fc_buffer *out) {
-    if (!k || !e || !payload || !out)
-        return -INGOT_EINVAL;
+/* Decode e into out (device): the image through the pinned staging, one launch. Waits for the
+ * die; checks every block's end state. */
+static int decode_into(ingot_fc *k, const ingot_entry *e, const uint8_t *payload, uint64_t size,
+                       fc_buffer *out) {
     const int q8 = (int)e->dtype == INGOT_DTYPE_GGML + 8 && e->mode == INGOT_MODE_QUANT;
     const int plain = e->dtype == INGOT_DTYPE_BF16 && e->mode == INGOT_MODE_PLAIN;
     const char *kernel = q8 ? "ingot_cuda_q8" : "ingot_cuda_plain";
@@ -102,25 +211,31 @@ int ingot_fc_decode(ingot_fc *k, const ingot_entry *e, const uint8_t *payload, u
     if (rc)
         return rc;
     ingot_cuda_params p;
-    uint64_t total = 0;
-    fc_buffer *image = device_copy(k->ctx, img.image, img.image_bytes, &total);
-    fc_buffer *status = image ? device_copy(k->ctx, NULL, img.params.block_count * 4, &total) : NULL;
-    fc_buffer *params = NULL;
-    uint32_t *st = status ? malloc(img.params.block_count * 4) : NULL;
+    const size_t status_bytes = (size_t)img.params.block_count * 4;
+    uint32_t *st = malloc(status_bytes ? status_bytes : 4);
     rc = st ? 0 : -INGOT_ENOMEM;
+    if (!rc)
+        rc = scratch_fit(k->ctx, &k->image, img.image_bytes);
+    if (!rc)
+        rc = scratch_fit(k->ctx, &k->status, status_bytes);
+    if (!rc && !k->params) {
+        k->params = fc_buffer_alloc_ctx(k->ctx, sizeof(p));
+        rc = k->params ? 0 : -INGOT_ENOMEM;
+    }
+    if (!rc)
+        rc = put(k, k->image.b, img.image, img.image_bytes);
     if (!rc) {
-        ingot_cuda_image_params(&img, fc_buffer_device_address(image), &p);
+        memset(st, 0, status_bytes);
+        fc_buffer_from_cpu_n(k->status.b, st, status_bytes);
+        ingot_cuda_image_params(&img, fc_buffer_device_address(k->image.b), &p);
         p.flags = INGOT_CUDA_STORE;
         p.out = fc_buffer_device_address(out);
-        p.status = fc_buffer_device_address(status);
-        params = device_copy(k->ctx, &p, sizeof(p), &total);
-        rc = params ? 0 : -INGOT_ENOMEM;
-    }
-    if (!rc) {
+        p.status = fc_buffer_device_address(k->status.b);
+        fc_buffer_from_cpu_n(k->params, &p, sizeof(p));
         const uint32_t shared = q8 ? INGOT_CUDA_PLAIN_WARPS * ingot_cuda_q8_scale_slot(p.cols) * 2
                                    : ingot_cuda_table_slots(&p, INGOT_CUDA_PLAIN_WARPS) *
                                          p.table_slot_bytes;
-        uint64_t a = fc_buffer_device_address(params);
+        uint64_t a = fc_buffer_device_address(k->params);
         void *args[] = {&a};
         unsigned gx = (unsigned)((p.launch_blocks + INGOT_CUDA_PLAIN_WARPS - 1) /
                                  INGOT_CUDA_PLAIN_WARPS);
@@ -130,15 +245,31 @@ int ingot_fc_decode(ingot_fc *k, const ingot_entry *e, const uint8_t *payload, u
     }
     if (!rc) {
         fc_sync_ctx(k->ctx);
-        fc_buffer_to_cpu_n(status, st, p.block_count * 4);
+        fc_buffer_to_cpu_n(k->status.b, st, status_bytes);
         for (uint64_t b = 0; !rc && b < p.block_count; b++)
             rc = st[b] ? -INGOT_ECORRUPT : 0;
     }
     free(st);
-    fc_buffer_free(params);
-    fc_buffer_free(status);
-    fc_buffer_free(image);
     ingot_cuda_image_free(&img);
+    return rc;
+}
+
+int ingot_fc_decode(ingot_fc *k, const ingot_entry *e, const uint8_t *payload, uint64_t size,
+                    fc_buffer *out) {
+    if (!k || !e || !payload || !out)
+        return -INGOT_EINVAL;
+    return decode_into(k, e, payload, size, out);
+}
+
+int ingot_fc_decode_to_host(ingot_fc *k, const ingot_entry *e, const uint8_t *payload,
+                            uint64_t size, uint8_t *dst) {
+    if (!k || !e || !payload || !dst)
+        return -INGOT_EINVAL;
+    int rc = scratch_fit(k->ctx, &k->out, (size_t)e->source_size);
+    if (!rc)
+        rc = decode_into(k, e, payload, size, k->out.b);
+    if (!rc)
+        rc = get(k, dst, k->out.b, (size_t)e->source_size);
     return rc;
 }
 

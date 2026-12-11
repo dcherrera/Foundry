@@ -60,6 +60,18 @@ void ingot_fc_close(ingot_fc *k);
 int ingot_fc_decode(ingot_fc *k, const ingot_entry *e, const uint8_t *payload, uint64_t size,
                     fc_buffer *out);
 
+/**
+ * As ingot_fc_decode, into host memory: decoded into a device scratch kept for the next call
+ * (until ingot_fc_close), copied back through pinned staging. The die-side half of a load that
+ * decodes on the device and then lays the tensor out on the host.
+ *
+ * @return as ingot_fc_decode (-INGOT_ENOMEM also when the die has no room for the scratch)
+ *
+ * Thread-safe: no (the die's owner)   Reentrant: yes   Signal-safe: no
+ */
+int ingot_fc_decode_to_host(ingot_fc *k, const ingot_entry *e, const uint8_t *payload,
+                            uint64_t size, uint8_t *dst);
+
 enum { INGOT_FC_MATRICES = 3 }; /* gate, up, down */
 
 /** One matrix of a layer's coded experts. */
