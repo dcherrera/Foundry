@@ -30,7 +30,7 @@ TESTS := $(B)/test_ingot_rans $(B)/test_ingot_codec $(B)/test_ingot_container $(
          $(B)/test_ingot_rows \
          $(B)/test_ingot_quant $(B)/test_ingot_stream $(B)/test_ingot_kquant \
          $(B)/test_ingot_predict $(B)/test_ingot_predict_O0 $(B)/test_ingot_match \
-         $(B)/test_ingot_match_O0 $(B)/test_ingot_roles
+         $(B)/test_ingot_match_O0 $(B)/test_ingot_roles $(B)/test_ingot_header
 
 # IngotTS: our own Zstandard decoder (ingotts/, RFC 8878).  `make its-test` needs the zstd CLI
 # (it writes the round-trip frames); `make its-asan` runs the must-fail suite under ASan+UBSan;
@@ -62,7 +62,7 @@ SAN := -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-f
 FUZZ_CC ?= /opt/homebrew/opt/llvm/bin/clang -isysroot $(shell xcrun --show-sdk-path)
 
 .PHONY: all test clean bench its its-test its-asan its-fuzz
-.PHONY: its2 its2-test its2-asan its2-tsan its2-fuzz its-enc-test its-enc-fuzz
+.PHONY: its2 its2-test its2-asan its2-tsan its2-fuzz its-enc-test its-enc-fuzz ingot-fuzz
 bench: $(B)/bench_ingot_qtensor $(B)/bench_ingot_plain_blocks
 all: $(B)/ingot $(TESTS)
 
@@ -165,6 +165,13 @@ its2-tsan: $(B)/test_its_threads_tsan $(B)/test_its_enc_dict_tsan $(B)/test_its_
 
 its2-fuzz: $(B)/fuzz_its_shard
 
+# .ingot header and directory parsers under libFuzzer (tests/fuzz_ingot_header.c).
+$(B)/fuzz_ingot_header: tests/fuzz_ingot_header.c $(LIB_SRC) $(HEADERS) | $(B)
+	$(FUZZ_CC) $(subst -O2,,$(CFLAGS)) -g -O1 -fsanitize=fuzzer,address,undefined -o $@ \
+	    tests/fuzz_ingot_header.c $(LIB_SRC) $(LDLIBS)
+
+ingot-fuzz: $(B)/fuzz_ingot_header
+
 $(B)/test_ingot_%: tests/test_ingot_%.c tests/ingot_test_files.h $(LIB_SRC) $(HEADERS) | $(B)
 	$(CC) $(CFLAGS) -o $@ $< $(LIB_SRC) $(LDLIBS)
 
@@ -209,6 +216,7 @@ test: $(TESTS) $(B)/ingot $(B)/test_its_zstd $(B)/test_its_container $(B)/test_i
 	./$(B)/test_ingot_match
 	./$(B)/test_ingot_match_O0 contexts
 	./$(B)/test_ingot_roles
+	./$(B)/test_ingot_header
 	./tests/test_ingot_cli.sh
 
 clean:

@@ -51,6 +51,10 @@ size_t ingot_header_size(uint32_t version);
  * @param buf    At least 8 bytes; the full header size for a known version
  * @param avail  Bytes at buf
  * @param h      Out
+ * Ranges must lie inside the header's file size, the directory must be at most
+ * INGOT_MAX_DIR_BYTES and hold entry_count fixed-size records, so a reader can size its
+ * allocations from a checked header.
+ *
  * @return       0, -INGOT_EFORMAT (not an .ingot file, or bad fields), -INGOT_EUNSUPPORTED
  *               (another version; h->version is set), -INGOT_ETRUNCATED (avail too small)
  *
@@ -91,7 +95,7 @@ size_t ingot_entry_write(const ingot_entry *e, uint8_t *out);
  *
  * @param dir      Directory bytes
  * @param size     Directory size (entries must fill it exactly)
- * @param count    Entry count from the header
+ * @param count    Entry count from the header (refused unless size holds count fixed records)
  * @param entries  Out: array, freed with ingot_entries_free
  * @return         0, -INGOT_EFORMAT or -INGOT_ENOMEM
  *

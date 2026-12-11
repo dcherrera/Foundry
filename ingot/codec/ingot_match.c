@@ -517,7 +517,7 @@ int ingot_match_decoder_open(uint64_t rows, uint64_t cols, const uint8_t *prefix
     at = pad8(at + used);
     if (!rc && at > avail)
         rc = -INGOT_EFORMAT;
-    for (uint32_t s = 0; s < p->source_count; s++)
+    for (uint32_t s = 0; !rc && s < p->source_count; s++) /* count unchecked if rc */
         d->serial |= p->source[s].self;
     if (rc) {
         ingot_match_decoder_close(d);

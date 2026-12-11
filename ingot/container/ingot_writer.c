@@ -553,6 +553,8 @@ static int write_front(const ingot_layout *layout, const entry_list *l, encode_i
     for (size_t i = 0; i < l->count; i++)
         h->dir_size += ingot_entry_record_size(&l->items[i]);
     h->dir_size += l->tail_bytes;
+    if (h->dir_size > INGOT_MAX_DIR_BYTES)
+        return -INGOT_EUNSUPPORTED; /* readers would refuse the file */
     int rc = ingot_sink_write(&io->sink, zeros, sizeof(zeros));
     if (!rc)
         rc = ingot_sink_write(&io->sink, src_header, (size_t)h->source_header_size);
