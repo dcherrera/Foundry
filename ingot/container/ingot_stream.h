@@ -15,7 +15,15 @@
  * tensor's decode tables (largest: a BF16 MoE tensor with per-expert tables, 128 KB per expert).
  * It does not grow with model or tensor size. Version 3 adds, whole: each tensor decoded ahead of
  * its place in the output (payloads in decode order) and each predict partner until its last
- * dependent is decoded; for a Qwen3.8 layer about gate + up (0.36 GB) at most.
+ * dependent is decoded; for a Qwen3.8 layer about gate + up (0.36 GB) at most. Match sources
+ * (version 4, 5) are held the same way, and file order is name order (layers.1, layers.10 ..
+ * layers.19, layers.2), so many layers stay resident (Qwen3-0.6B: 409 MB). With `read_back`
+ * (ingot_stream_decode_to_file sets it) a tensor is written as soon as it is in order and its
+ * dependents read it back from the output, checked against its hash. Payloads come in
+ * dependency order, not output order (layers.10's matched tensors wait for layers.9), so tensors
+ * are also decoded ahead of their place; with `write_at` as well they are written at their offset
+ * at once and read back only to be hashed when the output reaches them. Held memory is then the
+ * sources of one tensor at a time.
  */
 #ifndef FOUNDRY_INGOT_STREAM_H
 #define FOUNDRY_INGOT_STREAM_H
@@ -36,6 +44,13 @@ extern "C" {
 /** Output callback: write all n bytes in order. @return 0 or a negated ingot_error */
 typedef int (*ingot_write_fn)(void *ctx, const void *buf, size_t n);
 
+/** Read-back callback: n output bytes at offset (all already written). @return 0 or a negated
+ *  ingot_error */
+typedef int (*ingot_read_back_fn)(void *ctx, uint64_t offset, void *buf, size_t n);
+
+/** Positional write: n bytes at offset of the output. @return 0 or a negated ingot_error */
+typedef int (*ingot_write_at_fn)(void *ctx, uint64_t offset, const void *buf, size_t n);
+
 typedef struct {
     int threads;
     ingot_base_set *base;        /* required when the file has delta tensors */
@@ -45,6 +60,14 @@ typedef struct {
                                     earlier files of the model, e.g. the shards already rebuilt */
     ingot_progress_fn progress;  /* optional: output bytes so far, source size */
     void *progress_ctx;
+    ingot_read_back_fn read_back; /* optional: read written output back; then sources are not
+                                     held once written (see Memory above) */
+    void *read_back_ctx;
+    ingot_write_at_fn write_at;   /* optional, needs read_back: every byte is placed with it,
+                                     tensors decoded ahead of their place go straight to their
+                                     offset, and the write callback only observes the rebuilt
+                                     file in order (it must not store) */
+    void *write_at_ctx;
 } ingot_stream_options;
 
 /** What was rebuilt. */
@@ -53,6 +76,7 @@ typedef struct {
     uint64_t source_bytes;
     uint8_t sha256[32];          /* of the rebuilt file (= the header's) */
     uint64_t coded_bytes;        /* source bytes of coded (non-raw) tensors */
+    uint64_t held_peak;          /* most decoded tensor bytes held in memory at once */
 } ingot_stream_result;
 
 /**
@@ -74,7 +98,9 @@ int ingot_stream_decode(ingot_input *in, ingot_write_fn write, void *write_ctx,
                         const ingot_stream_options *opt, ingot_stream_result *result);
 
 /**
- * ingot_stream_decode into a file (created or truncated; removed on any failure).
+ * ingot_stream_decode into a file (created or truncated; removed on any failure). Writes by
+ * offset and reads its own output back (opt->write_at and read_back), unless the caller set
+ * read_back.
  *
  * Thread-safe: yes, with distinct inputs and base sets   Reentrant: yes   Signal-safe: no
  */
