@@ -3,17 +3,18 @@
 /**
  * @file   test_ingot_cuda_file.c
  * @brief  GPU decode of a whole .ingot file on one die, checked against the source model:
- *         every BF16 entry of mode 1, 6 or 7 is decoded on the GPU in payload order (match
- *         sources = entries decoded before it, or external refs read from the model) and
- *         compared byte for byte with the source tensor and its directory hash; its matvec is
- *         compared with a double-precision dot of the source. Prints per-tensor decode time; with
- *         `baseline`, also foundry's BF16 and Q8_0 matvec time on the same tensor and die.
+ *         every BF16 entry of mode 1, 6 or 7 and every Q8_0 entry of mode 3 is decoded on the
+ *         GPU in payload order (match sources = entries decoded before it, or external refs read
+ *         from the model) and compared byte for byte with the source tensor and its directory
+ *         hash; a BF16 entry's matvec is compared with a double-precision dot of the source.
+ *         Prints per-tensor decode time; with `baseline`, also foundry's BF16 and Q8_0 matvec
+ *         time on the same tensor and die. Entries no kernel decodes are counted, not checked.
  *
  * Usage (bank, one die):
  *   CUDA_VISIBLE_DEVICES=<die> ingot/build/test_ingot_cuda_file ingot/build/ingot_cuda.ptx \
  *       FILE.ingot MODEL_DIR [matvec | baseline]
- * MODEL_DIR holds the source safetensors (the file's own shard and the earlier shards its
- * external refs name). Device memory: every BF16 2-D tensor of the shard decoded, plus images.
+ * MODEL_DIR holds the source safetensors or GGUF (the file's own shard and the earlier shards
+ * its external refs name). Device memory: every BF16 2-D tensor of the shard decoded, plus images.
  */
 #include <fcntl.h>
 #include <math.h>
@@ -72,8 +73,8 @@ static int file_open(const char *path, ingot_file *f) {
 typedef struct {
     uint64_t weights[8];
     double store_ms[8], matvec_ms[8], bf16_ms[8], q80_ms[8];
-    uint64_t table_bytes, side_bytes, payload_bytes;
-    int mismatches, tensors;
+    uint64_t table_bytes, side_bytes, payload_bytes, left_bytes;
+    int mismatches, tensors, left;
 } totals;
 
 /** Device copies: decoded entries (sources) and external refs. */
@@ -83,6 +84,23 @@ typedef struct {
 } device_tensors;
 
 static int is_bf16_2d(const ingot_entry *e) { return e->dtype == INGOT_DTYPE_BF16 && e->ndim == 2; }
+
+enum { DTYPE_Q8_0 = INGOT_DTYPE_GGML + 8, Q8_BLOCK_BYTES = 34, Q8_BLOCK_WEIGHTS = 32 };
+
+static int is_q8_quant(const ingot_entry *e) {
+    return (int)e->dtype == DTYPE_Q8_0 && e->mode == INGOT_MODE_QUANT;
+}
+
+/* 1 when a kernel decodes the entry. */
+static int gpu_coded(const ingot_entry *e) {
+    return (e->dtype == INGOT_DTYPE_BF16 && (e->mode == INGOT_MODE_PLAIN ||
+            e->mode == INGOT_MODE_PREDICT || e->mode == INGOT_MODE_MATCH)) || is_q8_quant(e);
+}
+
+static uint64_t entry_weights(const ingot_entry *e) {
+    return is_q8_quant(e) ? e->source_size / Q8_BLOCK_BYTES * Q8_BLOCK_WEIGHTS
+                          : e->source_size / 2;
+}
 
 /* Upload a source tensor (by name, from the model) to a new device buffer. */
 static int upload_named(ingot_cuda_runtime *rt, ingot_base_set *model, const char *name,
@@ -217,7 +235,8 @@ static int entry_decode(ingot_cuda_runtime *rt, const ingot_file *f, ingot_base_
     if (!rc && !ingot_base_set_find(model, e->name, &t) && !ingot_base_set_load(model, &t, &want))
         same = same && t.size == e->source_size && !memcmp(got, want, e->source_size);
     double err = -1;
-    if (!rc && matvec && same && p.cols % ingot_cuda_step_weights(p.kind) == 0)
+    if (!rc && matvec && same && e->dtype == INGOT_DTYPE_BF16 &&
+        p.cols % ingot_cuda_step_weights(p.kind) == 0)
         rc = entry_matvec(rt, &img, &p, (const uint16_t *)got, &mv_ms, &err);
     double bf16_ms = -1, q80_ms = -1;
     if (!rc && base && same && mv_ms > 0)
@@ -225,7 +244,8 @@ static int entry_decode(ingot_cuda_runtime *rt, const ingot_file *f, ingot_base_
                                       &q80_ms);
     tot->mismatches += !same;
     tot->tensors++;
-    tot->weights[e->mode] += e->source_size / 2;
+    uint64_t weights = entry_weights(e);
+    tot->weights[e->mode] += weights;
     tot->store_ms[e->mode] += store_ms;
     tot->matvec_ms[e->mode] += mv_ms;
     tot->bf16_ms[e->mode] += bf16_ms > 0 ? bf16_ms : 0;
@@ -235,8 +255,8 @@ static int entry_decode(ingot_cuda_runtime *rt, const ingot_file *f, ingot_base_
     tot->payload_bytes += e->payload_size;
     printf("%-60s m%d %7.0f Mw %s blocks-bad %d  store %8.2f ms (%5.2f Gw/s)  matvec %8.2f ms  "
            "err %.1e  bf16 %.3f ms  q80 %.3f ms  tables %llu KB\n",
-           e->name, e->mode, e->source_size / 2e6, same ? "ok  " : "BAD ", bad, store_ms,
-           e->source_size / 2e6 / (store_ms + 1e-9), mv_ms, err, bf16_ms, q80_ms,
+           e->name, e->mode, weights / 1e6, same ? "ok  " : "BAD ", bad, store_ms,
+           weights / 1e6 / (store_ms + 1e-9), mv_ms, err, bf16_ms, q80_ms,
            (unsigned long long)(img.table_bytes >> 10));
     free(got);
     free(st);
@@ -254,6 +274,8 @@ static void print_totals(const totals *t) {
     printf("tensors %d, mismatches %d, payload %.3f GB, device tables %.1f MB, side %.1f MB\n",
            t->tensors, t->mismatches, t->payload_bytes / 1e9, t->table_bytes / 1e6,
            t->side_bytes / 1e6);
+    printf("not decoded on the die: %d entries, %.3f GB of source\n", t->left,
+           t->left_bytes / 1e9);
     for (int m = 1; m < 8; m++)
         if (t->weights[m])
             printf("  mode %d: %.3f G weights, store %.1f ms (%.2f Gw/s), matvec %.1f ms, "
@@ -288,13 +310,15 @@ int main(int argc, char **argv) {
     int failures = 0;
     for (size_t i = 0; i < f.h.entry_count; i++) {
         const ingot_entry *e = &f.e[i];
-        int coded = e->dtype == INGOT_DTYPE_BF16 && (e->mode == INGOT_MODE_PLAIN ||
-                    e->mode == INGOT_MODE_PREDICT || e->mode == INGOT_MODE_MATCH);
         int rc = 0;
-        if (coded)
+        if (gpu_coded(e))
             rc = entry_decode(rt, &f, model, &dt, i, argc > 4, base, &tot);
         else if (is_bf16_2d(e) && e->name[0])
             rc = upload_named(rt, model, e->name, e->source_size, &dt.entry[i]);
+        if (!gpu_coded(e)) {
+            tot.left++;
+            tot.left_bytes += e->source_size;
+        }
         if (rc)
             printf("%s: rc %d\n", e->name, rc);
         failures += rc != 0;
