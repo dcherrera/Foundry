@@ -81,6 +81,12 @@ bool fc_driver_loaded(void);
  * Reentrant: no */
 fc_cuda_ctx* fc_cuda_init_device(int device_id);
 
+/* fc_cuda_init_device with options. FC_CTX_NO_CUBLAS: no cuBLAS handle (its device memory
+ * stays free; fc_sgemm / fc_sgemv on this context then do nothing), for callers that use
+ * only foundry's kernels. */
+#define FC_CTX_NO_CUBLAS 1
+fc_cuda_ctx* fc_cuda_init_device_flags(int device_id, int flags);
+
 /* Destroy a per-device context: sync, unload modules, destroy
  * cuBLAS handle, stream and context. Safe to call with NULL. */
 void fc_cuda_ctx_free(fc_cuda_ctx *ctx);
@@ -685,6 +691,17 @@ int fc_repack_weight_q80_parity(const void *src, void *dst, long rows, int cols,
 size_t fc_moe_repack_row_bytes(int gguf_quant, int cols);
 int fc_moe_repack_weight(int gguf_quant, const void *src, void *dst,
                          long rows, int cols);
+
+/* Q8_0 experts in the half-scale layout: 272-B super-blocks [8 x f16 d][256 x s8]
+ * (the file's 8 x 34 bytes regrouped; 5.6% smaller than 288-B on the die). Upload with
+ * these and pass gguf type 8 with this row stride to the same fc_moe_* calls: a launch
+ * whose row stride is fc_moe_repack_q80h_row_bytes(cols) runs the moe_q80h module's
+ * kernels, which give the 288-B layout's bits. fc_moe_q80h_available_ctx loads that
+ * module into ctx on its first call (1 when its kernels are there; the dedup kernel is
+ * optional, as for 288-B). cols % 256 == 0 (else 0 / -1). */
+size_t fc_moe_repack_q80h_row_bytes(int cols);
+int fc_moe_repack_q80h_weight(const void *src, void *dst, long rows, int cols);
+int fc_moe_q80h_available_ctx(fc_cuda_ctx *ctx);
 
 /* Partial NEOX rotary position embedding, in place.
  * data: [n_heads * head_dim] float32. Only the first rope_dim dims of
@@ -1616,6 +1633,11 @@ typedef struct {
     int head_dim;       /* multiple of 16, <= 1024 */
     int max_seq;        /* KV cache rows per kv head */
     float scale;        /* attention scale */
+    int kv_type;        /* FC_KV_FP32 (0, the default) / FC_KV_F16 / FC_KV_Q8 / FC_KV_Q4 /
+                           FC_KV_Q8W: k_cache and v_cache rows (kv_format.cuh; Q4: kvq4_format.cuh;
+                           Q4 / Q8W + the shadow) */
+    int sink, win;      /* FC_KV_Q4 / Q8W: the fp16 shadow's live sink / window sizes (key s of
+                           the query at p reads the shadow when s < sink or s > p - win) */
 } fc_qsa_shape;
 
 /** Every buffer of one chunk call (fc_qsa_prefill_chunk_ctx). */
@@ -1628,19 +1650,24 @@ typedef struct {
     fc_buffer *k_norm;    /* [idx_dim] indexer k_norm weight */
     fc_buffer *rope_freq; /* [rope_dim/2] RoPE frequencies */
     fc_buffer *q;         /* [npos][n_head][head_dim] attention q (q_norm + RoPE) */
-    fc_buffer *k_cache;   /* [n_head_kv][max_seq][head_dim], this chunk's rows appended */
+    fc_buffer *k_cache;   /* [n_head_kv][max_seq][row] (kv_type), this chunk's rows appended */
     fc_buffer *v_cache;   /* same layout */
     fc_buffer *out;       /* [npos][n_head][head_dim] attention output, before the gate */
     fc_buffer *scores;    /* scratch [scratch_rows][ld] */
     fc_buffer *sel;       /* scratch [scratch_rows][budget_blocks] int32 */
     int scratch_rows;     /* query rows scored per pass */
     int ld;               /* score row stride, >= (pos0 + npos) / compress */
+    fc_buffer *k_sink, *v_sink, *k_win, *v_win;   /* FC_KV_Q4 / Q8W only: the fp16 shadow as
+                                                     the append writes it */
 } fc_qsa_prefill_bufs;
 
 int fc_qsa_prefill_available_ctx(fc_cuda_ctx *ctx);
 
 /* Whole chunk: pool + ring update, then attention for the dense rows, then for the
- * selecting rows in passes of scratch_rows: indexer queries, scores, top-k, attention. */
+ * selecting rows in passes of scratch_rows: indexer queries, scores, top-k, attention.
+ * FC_KV_Q4 / Q8W: the chunk's rows are all appended before any reads, so npos <= FC_QSA_Q4_MAX_ROWS(win)
+ * (the fp16 window ring laps at FC_KVQ4_WMAX = 256); a longer chunk is refused. */
+#define FC_QSA_Q4_MAX_ROWS(win) (256 - (win))
 int fc_qsa_prefill_chunk_ctx(fc_cuda_ctx *ctx, const fc_qsa_shape *s,
                              const fc_qsa_prefill_bufs *b, int pos0, int npos);
 
@@ -1661,10 +1688,16 @@ int fc_qsa_pf_score_ctx(fc_cuda_ctx *ctx, const fc_qsa_shape *s, fc_buffer *qi,
 int fc_qsa_pf_topk_ctx(fc_cuda_ctx *ctx, const fc_qsa_shape *s, fc_buffer *scores, int ld,
                        fc_buffer *sel, int pos0, int row0, int nrows);
 /* Sparse causal GQA attention of the rows over their selections. sel is read only by rows
- * with nb > budget; it may be NULL when no row of the call has that many blocks. */
+ * with nb > budget; it may be NULL when no row of the call has that many blocks. FC_KV_Q4
+ * takes the shadow from fc_qsa_pf_attn_q4_ctx. */
 int fc_qsa_pf_attn_ctx(fc_cuda_ctx *ctx, const fc_qsa_shape *s, fc_buffer *q,
                        fc_buffer *k_cache, fc_buffer *v_cache, fc_buffer *sel, fc_buffer *out,
                        int pos0, int row0, int nrows);
+/* fc_qsa_pf_attn_ctx with the fp16 shadow buffers (any kv_type; read for FC_KV_Q4 / Q8W only). */
+int fc_qsa_pf_attn_q4_ctx(fc_cuda_ctx *ctx, const fc_qsa_shape *s, fc_buffer *q,
+                          fc_buffer *k_cache, fc_buffer *v_cache, fc_buffer *k_sink,
+                          fc_buffer *v_sink, fc_buffer *k_win, fc_buffer *v_win, fc_buffer *sel,
+                          fc_buffer *out, int pos0, int row0, int nrows);
 
 /* ================================================================
  * CUDA graph capture / replay
@@ -1812,7 +1845,8 @@ typedef struct {
 } fc_hc_dims;
 
 /** One mixer's weights, GGUF rows as stored (not repacked). wtype is the GGUF type id of
- * down, inject and up: 30 (BF16) or 0 (F32). The merged [D ; J] tensor is passed as two
+ * down, inject and up: 30 (BF16), 0 (F32) or 8 (Q8_0: GGUF block_q8_0 rows, same bits as the
+ * F32 widening; needs fc_hc_q80_available_ctx). The merged [D ; J] tensor is passed as two
  * views of one buffer (fc_buffer_offset_view): down = its first low_rank rows, inject = the
  * rest. Strides are bytes per row. */
 typedef struct {
@@ -1844,6 +1878,13 @@ typedef struct {
  * Thread-safe: yes. Reentrant: yes. Signal-safe: no
  */
 int fc_hc_available_ctx(fc_cuda_ctx *ctx);
+
+/**
+ * Are the Q8_0 weight variants loaded too (absent from a PTX older than them)?
+ *
+ * Thread-safe: yes. Reentrant: yes. Signal-safe: no
+ */
+int fc_hc_q80_available_ctx(fc_cuda_ctx *ctx);
 
 /**
  * One gated mixer over n tokens on ctx's stream, optionally preceded by the previous block's
@@ -1920,6 +1961,34 @@ int fc_ple_gather_q80_ctx(fc_cuda_ctx *ctx, fc_buffer *table, fc_buffer *rows,
                           fc_buffer *partial, fc_buffer *mask, int n, int n_heads,
                           int head_dim, unsigned long long row_begin,
                           unsigned long long row_end);
+
+/* One engram shard as an Ingot mode 3 Q8_0 row access table (ingot/FORMAT.md): area = its
+ * block area (u64 offsets[blocks + 1] relative to its first block, then the blocks; the shard
+ * starts at a coded block), image = ingot_q8_row_image (INGOT_Q8_ROW_IMAGE_BYTES). */
+typedef struct {
+    fc_buffer *area;
+    unsigned long long blocks;
+    fc_buffer *image;
+    unsigned long long rows_per_block;
+    unsigned int group_rows;
+} fc_q80r_shard;
+
+/* 1 when the row access kernels loaded (fc_ple_gather_q80r, fc_q80r_check). */
+int fc_ple_q80r_available_ctx(fc_cuda_ctx *ctx);
+
+/* fc_ple_gather_q80_ctx on a row access shard (row_begin a multiple of rows_per_block,
+ * head_dim <= 256): every owned row decoded on the die, same output bits. err (optional, int)
+ * is set to 1 on a corrupt stream. */
+int fc_ple_gather_q80r_ctx(fc_cuda_ctx *ctx, const fc_q80r_shard *s, fc_buffer *rows,
+                           fc_buffer *partial, fc_buffer *mask, fc_buffer *err, int n,
+                           int n_heads, int head_dim, unsigned long long row_begin,
+                           unsigned long long row_end);
+
+/* Local rows [r0, r0 + n) of a row access shard decoded and compared with raw (their Q8_0
+ * bytes, nblk blocks per row, row r0 first). bad = u64[2], set by the caller to {0, ~0}:
+ * mismatching rows are counted in bad[0], the lowest in bad[1]. */
+int fc_q80r_check_ctx(fc_cuda_ctx *ctx, const fc_q80r_shard *s, fc_buffer *raw,
+                      unsigned long long r0, unsigned long long n, int nblk, fc_buffer *bad);
 
 /* out [n][n_heads * head_dim] = each head taken from the one shard whose mask
  * owns it (partials/masks: n_shards same-die buffers). A head with zero or two
@@ -2027,6 +2096,68 @@ int fc_qsa_attn_decode_ctx(fc_cuda_ctx *ctx, fc_buffer *q, fc_buffer *z, fc_buff
                            fc_buffer *out, int n_head, int n_head_kv, int head_dim,
                            int max_seq, int cr, int budget_blocks, int split_len,
                            float scale);
+
+/* ----------------------------------------------------------------
+ * QSA KV caches in fp32, f16 or Q8_0 (cuda_kernels/kv_format.cuh). A row of head_dim values:
+ *   FC_KV_FP32  head_dim floats
+ *   FC_KV_F16   head_dim binary16 (round to nearest even)
+ *   FC_KV_Q8    head_dim/32 blocks of 34 bytes: binary16 scale d, 32 int8 codes, value =
+ *               code * d; quantized as Q8_0 (d = amax / 127, code = roundf(x / d) via the
+ *               reciprocal, d stored as binary16), so the dequantized values are exact fp32
+ * Caches [n_head_kv][max_seq][row]; the prefill attention takes the type from
+ * fc_qsa_shape.kv_type.
+ * ---------------------------------------------------------------- */
+#define FC_KV_FP32 0
+#define FC_KV_F16  1
+#define FC_KV_Q8   2
+#define FC_KV_Q4   3   /* TurboQuant Q4_0 body + fp16 sink / window shadow (kvq4_format.cuh):
+                          append fc_attn_kv_append_q4_ctx, decode fc_qsa_attn_decode_q4_ctx,
+                          prefill fc_qsa_pf_attn_q4_ctx / fc_qsa_prefill_chunk_ctx */
+#define FC_KV_Q8W  4   /* Q8_0 body (FC_KV_Q8's rows) + Q4's fp16 sink / window shadow: append
+                          fc_qsa_kv_append_sw_ctx, decode fc_qsa_attn_decode_sw_ctx, prefill as Q4 */
+#define FC_KV_SHADOWED(t) ((t) == FC_KV_Q4 || (t) == FC_KV_Q8W)
+
+/* Bytes of one row of head_dim values (Q4 / Q8W: the body only); 0 for a bad type or shape. */
+size_t fc_kv_row_bytes(int kv_type, int head_dim);
+
+/* 1 if the append, decode and (except fp32) prefill attention kernels of kv_type are loaded
+ * (f16 / Q8_0 / the Q4 prefill need a PTX that has them). */
+int fc_qsa_kv_available_ctx(fc_cuda_ctx *ctx, int kv_type);
+
+/* Append npos K/V rows (fp32 [npos][n_head_kv][head_dim], post norm + RoPE) at positions
+ * pos0 .. pos0 + npos - 1 (no ring: pos0 + npos <= max_seq). FC_KV_FP32 is
+ * fc_attn_kv_append_ctx; FC_KV_Q4 / Q8W are refused (they have a shadow: fc_attn_kv_append_q4_ctx,
+ * fc_qsa_kv_append_sw_ctx). head_dim % 32 == 0, <= 1024. */
+int fc_qsa_kv_append_ctx(fc_cuda_ctx *ctx, fc_buffer *k_new, fc_buffer *v_new,
+                         fc_buffer *k_cache, fc_buffer *v_cache, int n_head_kv, int head_dim,
+                         int max_seq, int pos0, int npos, int kv_type);
+
+/* fc_qsa_kv_append_ctx with the fp16 shadow (sink / window buffers as fc_attn_kv_append_q4_ctx
+ * takes them) for FC_KV_Q8W: the Q8_0 body plus the shadow rows. Other types ignore the shadow
+ * (FC_KV_Q4 is still refused). */
+int fc_qsa_kv_append_sw_ctx(fc_cuda_ctx *ctx, fc_buffer *k_new, fc_buffer *v_new,
+                            fc_buffer *k_cache, fc_buffer *v_cache, fc_buffer *k_sink,
+                            fc_buffer *v_sink, fc_buffer *k_win, fc_buffer *v_win, int n_head_kv,
+                            int head_dim, int max_seq, int pos0, int npos, int sink, int win,
+                            int kv_type);
+
+/* fc_qsa_attn_decode_q4_ctx for a shadowed cache of kv_type FC_KV_Q4 or FC_KV_Q8W. */
+int fc_qsa_attn_decode_sw_ctx(fc_cuda_ctx *ctx, fc_buffer *q, fc_buffer *z,
+                              fc_buffer *k_cache, fc_buffer *v_cache, fc_buffer *k_sink,
+                              fc_buffer *v_sink, fc_buffer *k_win, fc_buffer *v_win,
+                              fc_buffer *sel, fc_buffer *pos, fc_buffer *m_scr,
+                              fc_buffer *l_scr, fc_buffer *acc_scr, fc_buffer *out,
+                              int n_head, int n_head_kv, int head_dim, int max_seq, int cr,
+                              int budget_blocks, int split_len, int sink, int win,
+                              float scale, int kv_type);
+
+/* fc_qsa_attn_decode_ctx over caches of kv_type. */
+int fc_qsa_attn_decode_kvt_ctx(fc_cuda_ctx *ctx, fc_buffer *q, fc_buffer *z,
+                               fc_buffer *k_cache, fc_buffer *v_cache, fc_buffer *sel,
+                               fc_buffer *pos, fc_buffer *m_scr, fc_buffer *l_scr,
+                               fc_buffer *acc_scr, fc_buffer *out, int n_head, int n_head_kv,
+                               int head_dim, int max_seq, int cr, int budget_blocks,
+                               int split_len, float scale, int kv_type);
 
 #ifdef __cplusplus
 }

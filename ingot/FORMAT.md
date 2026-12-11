@@ -42,6 +42,11 @@ Then the source header region verbatim (safetensors: 8-byte length + JSON; GGUF:
 before the tensor data, alignment padding included), padded to 8; then the directory, padded to
 8; then one payload per entry in entry order, each starting 8-aligned.
 
+Readers refuse a header whose source header or directory lies outside `this file's size`, whose
+directory is larger than 256 MiB (`INGOT_MAX_DIR_BYTES`; real directories take ~150 bytes per
+tensor), or whose entry count exceeds `directory size / 54` (each entry's fixed fields), before
+allocating anything sized from those fields. The writer refuses to write such a directory.
+
 ## Directory entry
 
 | Type | Field |
@@ -122,9 +127,20 @@ A tensor is rows × cols weights stored as ggml blocks along rows (cols = the co
 dimension). Coded blocks hold whole rows: `rows_per_block = cols ≥ 2^18 ? 1 : 2^18 / cols`.
 Every symbol below is coded in the order given, through one context model per tensor.
 
-Prefix: `u32 ggml_type, u32 flags (bit 0: base), u64 rows, u64 cols, u64 rows_per_block,
-u64 block_count, u32 context_count, u32 0`, context_count tables (in the context order below),
-pad to 8.
+Prefix: `u32 ggml_type, u32 flags (bit 0: base, bit 1: row access), u64 rows, u64 cols,
+u64 rows_per_block, u64 block_count, u32 context_count, u32 group_rows (0 without row access)`,
+context_count tables (in the context order below), pad to 8. Readers refuse any other flag bit.
+
+**Row access** (flag bit 1, mode 3 only; for tables read a row at a time, such as embeddings).
+A coded block's rows are coded in groups of `group_rows` (1..256, dividing `rows_per_block`; the
+last group of the tensor may be short), each group on its own as if it were a coded block (the
+refs restart at 0), with one rANS lane instead of 32 and no raw stream: n raw bits are coded on
+the lane as ⌈n/8⌉ uniform symbols, low chunk first, a chunk of k bits with frequency 2^(16 − k)
+and start = value · 2^(16 − k). A group's stream is `u16 state_lo, u16 state_hi` (the decoder's
+start state) then its words in read order; after its last symbol the state is 2^16 and every word
+is read. The block keeps the block layout above with: every lane state 2^16, raw = `u32` word
+offset of each group's stream (the first 0, ascending), words = the groups' streams in order. A
+row decodes from its group alone.
 
 **Base flags** (modes 4 and 5): before a ggml block's fields, one symbol (alphabet 2, context =
 the previous flag in the row, starting at 0): 1 = the block equals the base tensor's block at

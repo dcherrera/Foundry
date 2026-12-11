@@ -122,6 +122,15 @@ int ingot_rans_encode_block(const ingot_rans_symbol *syms, size_t n, uint32_t *s
                             uint16_t *words, size_t *word_count);
 
 /**
+ * ingot_rans_encode_block with `lanes` interleaved lanes (1 or INGOT_RANS_LANES): symbol i uses
+ * lane i % lanes; states gets `lanes` entries.
+ *
+ * Thread-safe: yes   Reentrant: yes   Signal-safe: yes
+ */
+int ingot_rans_encode_lanes(const ingot_rans_symbol *syms, size_t n, uint32_t lanes,
+                            uint32_t *states, uint16_t *words, size_t *word_count);
+
+/**
  * Decode one symbol on a lane: updates *x, may read one word. Returns the symbol, or -1 if a word
  * is needed but none is left.
  */

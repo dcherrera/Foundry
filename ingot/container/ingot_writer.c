@@ -18,6 +18,7 @@
 
 #include "ingot/codec/ingot_block.h"
 #include "ingot/codec/ingot_qtensor.h"
+#include "ingot/codec/ingot_tensor_codec.h"
 #include "ingot/container/ingot_header.h"
 #include "ingot/container/ingot_layout.h"
 #include "ingot/container/ingot_predict_rules.h"
@@ -26,7 +27,11 @@
 #include "ingot/core/ingot_error.h"
 #include "ingot/core/ingot_hash.h"
 
-enum { COPY_CHUNK = 1 << 20 };
+enum {
+    COPY_CHUNK = 1 << 20,
+    ROW_COUNT_CHUNK = 1 << 24, /* row access count pass: bytes per read */
+    ROW_GROUP_DEFAULT = 16,
+};
 
 /* Scheduling state of one entry (source order). */
 typedef struct {
@@ -357,6 +362,83 @@ static int drain_pending(const ingot_encode_options *opt, encode_io *io, entry_l
     return rc;
 }
 
+/* The row access request naming entry e, when e fits it (group size in *group), else NULL. */
+static const ingot_row_access *row_access_of(const ingot_encode_options *opt,
+                                             const ingot_entry *e, uint32_t *group) {
+    for (int k = 0; k < opt->row_access_count; k++) {
+        const ingot_row_access *ra = &opt->row_access[k];
+        if (!ra->name || strcmp(ra->name, e->name))
+            continue;
+        uint64_t rows = 0, cols = 0;
+        ingot_entry_rows_cols(e, &rows, &cols);
+        *group = ra->group_rows ? ra->group_rows : ROW_GROUP_DEFAULT;
+        return ingot_qtensor_row_fits(e->dtype, cols, *group) ? ra : NULL;
+    }
+    return NULL;
+}
+
+/* Histograms of a row access tensor in a file, read at its place (the input does not move). */
+static int count_rows_at(encode_io *io, const ingot_entry *e, uint64_t rows, uint64_t cols,
+                         uint32_t group, uint64_t *counts) {
+    uint64_t row_bytes = e->source_size / rows, at = ingot_input_pos(io->src);
+    uint64_t chunk = ROW_COUNT_CHUNK / row_bytes / group * group;
+    chunk = chunk ? chunk : group;
+    uint8_t *buf = malloc((size_t)(chunk * row_bytes));
+    int rc = buf ? 0 : -INGOT_ENOMEM;
+    for (uint64_t r = 0; !rc && r < rows; r += chunk) {
+        uint64_t n = rows - r < chunk ? rows - r : chunk;
+        rc = ingot_input_read_at(io->src, at + r * row_bytes, buf, (size_t)(n * row_bytes));
+        if (!rc)
+            rc = ingot_qtensor_row_count(e->dtype, buf, n, cols, group, counts);
+    }
+    free(buf);
+    return rc;
+}
+
+/* Code entry i with row access: tables from the given counts or a count pass, then the blocks
+ * straight from the input a batch at a time (from a pipe without counts: held whole). */
+static int emit_rows(const ingot_encode_options *opt, encode_io *io, entry_list *l, size_t i,
+                     const ingot_row_access *ra, uint32_t group) {
+    ingot_entry *e = &l->items[i];
+    uint64_t rows = 0, cols = 0;
+    ingot_entry_rows_cols(e, &rows, &cols);
+    size_t cells = 0;
+    uint64_t *counts = NULL;
+    const uint8_t *data = NULL;
+    int rc = ingot_qtensor_row_cells(e->dtype, cols, group, &cells);
+    if (!rc && !ra->counts && ingot_input_seekable(io->src)) {
+        counts = calloc(cells, sizeof(*counts));
+        rc = counts ? count_rows_at(io, e, rows, cols, group, counts) : -INGOT_ENOMEM;
+    } else if (!rc && !ra->counts) {
+        rc = read_tensor(io, e->source_size);
+        data = io->buf;
+    }
+    ingot_qtensor_plan *p = NULL;
+    if (!rc)
+        rc = ingot_qtensor_plan_create_rows(e->dtype, data, rows, cols, group,
+                                            ra->counts ? ra->counts : counts, opt->threads, &p);
+    e->mode = INGOT_MODE_QUANT;
+    e->payload_offset = io->sink.pos;
+    uint8_t frame[INGOT_PAYLOAD_FRAME_BYTES];
+    if (!rc) {
+        ingot_store_u64(frame, INGOT_PAYLOAD_FRAME_BYTES + ingot_qtensor_plan_prefix_bytes(p));
+        ingot_store_u64(frame + 8, ingot_qtensor_plan_blocks(p));
+        rc = ingot_sink_write(&io->sink, frame, sizeof(frame));
+    }
+    if (!rc && data) {
+        e->hash = ingot_hash64(data, (size_t)e->source_size);
+        rc = ingot_qtensor_encode(p, opt->threads, &io->sink);
+    } else if (!rc) {
+        ingot_hash64_state h;
+        ingot_hash64_begin(&h, e->source_size);
+        rc = ingot_qtensor_encode_input(p, opt->threads, io->src, &h, &io->sink);
+        e->hash = ingot_hash64_end(&h);
+    }
+    ingot_qtensor_plan_free(p);
+    free(counts);
+    return rc ? rc : finish_emit(opt, io, l, i, NULL);
+}
+
 /* Read entry i: copy it through, code it now, or hold it (a dependent waiting for partners, or
  * a partner some dependent will need). */
 static int process_entry(const ingot_encode_options *opt, encode_io *io, entry_list *l,
@@ -370,6 +452,10 @@ static int process_entry(const ingot_encode_options *opt, encode_io *io, entry_l
         rc = l->open_tail && i + 1 == l->count ? copy_tail(io, e) : copy_raw(io, e);
         return rc ? rc : finish_emit(opt, io, l, i, NULL);
     }
+    uint32_t group = 0;
+    const ingot_row_access *ra = p->dependents ? NULL : row_access_of(opt, e, &group);
+    if (ra && ready(l, i))
+        return emit_rows(opt, io, l, i, ra, group);
     if (!p->dependents && ready(l, i)) {
         rc = read_tensor(io, e->source_size);
         return rc ? rc : emit_tensor(opt, io, l, i, io->buf);
@@ -467,6 +553,8 @@ static int write_front(const ingot_layout *layout, const entry_list *l, encode_i
     for (size_t i = 0; i < l->count; i++)
         h->dir_size += ingot_entry_record_size(&l->items[i]);
     h->dir_size += l->tail_bytes;
+    if (h->dir_size > INGOT_MAX_DIR_BYTES)
+        return -INGOT_EUNSUPPORTED; /* readers would refuse the file */
     int rc = ingot_sink_write(&io->sink, zeros, sizeof(zeros));
     if (!rc)
         rc = ingot_sink_write(&io->sink, src_header, (size_t)h->source_header_size);

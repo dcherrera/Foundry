@@ -9,18 +9,23 @@
  * m) must sit within HC_TOL of it, as max |gpu - ref| / max |ref|; the worst error per case
  * is printed so the tolerance can be read against it.
  *
- * Shapes: Qwen4 (n_embd 2048, 4 streams, rank 256; BF16 and F32 weights; the merged
+ * Shapes: Qwen4 (n_embd 2048, 4 streams, rank 256; BF16, F32 and Q8_0 weights; the merged
  * [D;J] tensor as two views), the tiny test model (64, 4, 8), and the CPU reference's
  * worked example (4, 4, 2; F32), whose expected values were computed independently in
  * float64. Batched calls must give each token the bits of a one-token call. The launch
  * census must show 2 launches per one-token mixer (combine fused), 3 per batched mixer and
- * 1 per standalone combine.
+ * 1 per standalone combine. A Q8_0 mixer must give exactly the bits of the same weights
+ * widened to F32 (what a loader without the Q8_0 kernels uploads), decode and batched (partial
+ * token tiles and a full prefill chunk included). Batches of FC_HC_BATCH_MIN_N tokens or more
+ * (default 16) take the large-batch kernels: the "large batch" and "chunk" cases check their
+ * bits against one-token calls; run the suite again with FC_HC_BATCH_MIN_N=2 to put every
+ * batch through them, and with FC_HC_BATCH_MIN_N=0 for none.
  *
- * Red proof: build the PTX with NVCCFLAGS_EXTRA=-DFC_HC_RED=1, 2 or 3 (hyper_conn.cu);
+ * Red proof: build the PTX with NVCCFLAGS_EXTRA=-DFC_HC_RED=1, 2, 3 or 4 (hyper_conn.cu);
  * each mutation must fail this test.
  *
  * Build: make USE_CUDA=1 test-hyper-conn. `test_hyper_conn --timing N` runs only the timing
- * at n = N (1, 8, 64 or 256), for a profiler.
+ * at n = N (1, 8, 16, 64 or 256), for a profiler.
  */
 
 #include "lib/test.h"
@@ -36,6 +41,7 @@
 #define HC_EPS 1e-6f
 #define HC_GGUF_F32 0
 #define HC_GGUF_BF16 30
+#define HC_GGUF_Q80 8
 #define HC_FAIL 1e30f   /* finite: the build uses -ffast-math */
 
 static fc_cuda_ctx *g_ctx;
@@ -69,13 +75,57 @@ typedef struct {
     int e, hc, lr, wtype, inject;
 } hc_shape;
 
-/* Weights as the floats the device decodes (BF16-rounded when wtype is BF16) and on the device. */
+/* Weights as the floats the device decodes (BF16-rounded / Q8_0-dequantized as wtype says) and
+ * on the device; Q8_0 keeps its GGUF blocks too. */
 typedef struct {
     hc_shape sh;
     float *gamma, *dj, *up;   /* dj [lr (+ hc)][hc * e], inject rows last; up [hc * e][lr] */
+    uint8_t *dj_q, *up_q;     /* Q8_0 blocks of dj / up (wtype Q8_0) */
     fc_buffer *d_gamma, *d_dj, *d_up, *v_inj;
     fc_hc_weights w;
 } hc_model;
+
+static uint16_t f16_bits(float f) {   /* round to nearest even; |f| < 65504, normal or 0 */
+    uint32_t u;
+    memcpy(&u, &f, 4);
+    const uint32_t sign = (u >> 16) & 0x8000u;
+    const int exp = (int)((u >> 23) & 0xFF) - 127 + 15;
+    if (exp <= 0)
+        return (uint16_t)sign;
+    uint32_t m = u & 0x7FFFFFu, h = ((uint32_t)exp << 10) | (m >> 13);
+    const uint32_t rest = m & 0x1FFFu;
+    if (rest > 0x1000u || (rest == 0x1000u && (h & 1u)))
+        h++;
+    return (uint16_t)(sign | h);
+}
+
+static float f16_value(uint16_t h) {   /* normal or 0 */
+    const uint32_t sign = (uint32_t)(h & 0x8000u) << 16, exp = (h >> 10) & 31u, m = h & 0x3FFu;
+    const uint32_t u = exp ? sign | ((exp - 15 + 127) << 23) | (m << 13) : sign;
+    float f;
+    memcpy(&f, &u, 4);
+    return f;
+}
+
+/* v (count a multiple of 32) to GGUF Q8_0 blocks in q, and v to the values they decode to
+ * (d * code, one fp32 rounding: the host dequantization). */
+static void q8_quantize(float *v, size_t count, uint8_t *q) {
+    for (size_t b = 0; b < count / 32; b++) {
+        float amax = 0.0f;
+        for (int k = 0; k < 32; k++)
+            amax = fabsf(v[b * 32 + k]) > amax ? fabsf(v[b * 32 + k]) : amax;
+        const uint16_t d16 = f16_bits(amax / 127.0f);
+        const float d = f16_value(d16), id = d ? 1.0f / d : 0.0f;
+        uint8_t *blk = q + b * 34;
+        blk[0] = (uint8_t)d16;
+        blk[1] = (uint8_t)(d16 >> 8);
+        for (int k = 0; k < 32; k++) {
+            const int code = (int)roundf(v[b * 32 + k] * id);
+            blk[2 + k] = (uint8_t)(int8_t)code;
+            v[b * 32 + k] = d * (float)code;
+        }
+    }
+}
 
 static fc_buffer *upload_rows(const float *v, size_t count, int wtype) {
     if (wtype == HC_GGUF_F32)
@@ -96,16 +146,26 @@ static void fill_rows(float *v, size_t count, float scale, int wtype) {
     }
 }
 
+/* Bytes of a row of cols weights of wtype. */
+static size_t row_bytes(int wtype, size_t cols) {
+    return wtype == HC_GGUF_Q80 ? cols / 32 * 34 : cols * (wtype == HC_GGUF_F32 ? 4 : 2);
+}
+
 static void model_upload(hc_model *md) {
     const hc_shape *s = &md->sh;
     const size_t hcd = (size_t)s->hc * s->e, rows = (size_t)s->lr + (s->inject ? s->hc : 0);
-    const int elt = s->wtype == HC_GGUF_F32 ? 4 : 2;
+    const size_t ds = row_bytes(s->wtype, hcd), us = row_bytes(s->wtype, (size_t)s->lr);
     md->d_gamma = fc_buffer_from_ptr_ctx(g_ctx, md->gamma, hcd * sizeof(float));
-    md->d_dj = upload_rows(md->dj, rows * hcd, s->wtype);
-    md->d_up = upload_rows(md->up, hcd * s->lr, s->wtype);
-    md->v_inj = s->inject ? fc_buffer_offset_view(md->d_dj, (size_t)s->lr * hcd * elt) : NULL;
-    md->w = (fc_hc_weights){ md->d_gamma, md->d_dj, md->v_inj, md->d_up, s->wtype,
-                             (int)hcd * elt, s->lr * elt };
+    if (s->wtype == HC_GGUF_Q80) {
+        md->d_dj = fc_buffer_from_ptr_ctx(g_ctx, md->dj_q, rows * ds);
+        md->d_up = fc_buffer_from_ptr_ctx(g_ctx, md->up_q, hcd * us);
+    } else {
+        md->d_dj = upload_rows(md->dj, rows * hcd, s->wtype);
+        md->d_up = upload_rows(md->up, hcd * s->lr, s->wtype);
+    }
+    md->v_inj = s->inject ? fc_buffer_offset_view(md->d_dj, (size_t)s->lr * ds) : NULL;
+    md->w = (fc_hc_weights){ md->d_gamma, md->d_dj, md->v_inj, md->d_up, s->wtype, (int)ds,
+                             (int)us };
 }
 
 static void model_init(hc_model *md, const hc_shape *s) {
@@ -119,6 +179,28 @@ static void model_init(hc_model *md, const hc_shape *s) {
         md->gamma[i] = 1.0f + 0.5f * rnd();
     fill_rows(md->dj, rows * hcd, 2.0f / sqrtf((float)hcd), s->wtype);
     fill_rows(md->up, hcd * s->lr, 3.0f / sqrtf((float)s->lr), s->wtype);
+    if (s->wtype == HC_GGUF_Q80) {
+        md->dj_q = malloc(rows * hcd / 32 * 34);
+        md->up_q = malloc(hcd * s->lr / 32 * 34);
+        q8_quantize(md->dj, rows * hcd, md->dj_q);
+        q8_quantize(md->up, hcd * s->lr, md->up_q);
+    }
+    model_upload(md);
+}
+
+/* The same weights as F32 rows (the widening a loader without the Q8_0 kernels uploads). */
+static void model_widen(const hc_model *src, hc_model *md) {
+    const hc_shape *s = &src->sh;
+    const size_t hcd = (size_t)s->hc * s->e, rows = (size_t)s->lr + (s->inject ? s->hc : 0);
+    memset(md, 0, sizeof(*md));
+    md->sh = *s;
+    md->sh.wtype = HC_GGUF_F32;
+    md->gamma = malloc(hcd * sizeof(float));
+    md->dj = malloc(rows * hcd * sizeof(float));
+    md->up = malloc(hcd * s->lr * sizeof(float));
+    memcpy(md->gamma, src->gamma, hcd * sizeof(float));
+    memcpy(md->dj, src->dj, rows * hcd * sizeof(float));
+    memcpy(md->up, src->up, hcd * s->lr * sizeof(float));
     model_upload(md);
 }
 
@@ -130,6 +212,8 @@ static void model_free(hc_model *md) {
     free(md->gamma);
     free(md->dj);
     free(md->up);
+    free(md->dj_q);
+    free(md->up_q);
 }
 
 /* One token: Xc = combine(X, y, injp) (or X), then the mixer on Xc. */
@@ -333,23 +417,77 @@ static void test_qwen4_bf16_batch_bits(void) {
     const hc_shape s = { 2048, 4, 256, HC_GGUF_BF16, 1 };
     ASSERT_TRUE(run_case(&s, 7, 1, 1, "qwen4 bf16 batch") <= HC_TOL);
     ASSERT_TRUE(run_case(&s, 3, 0, 1, "qwen4 bf16 batch < tile") <= HC_TOL);
+    ASSERT_TRUE(run_case(&s, 37, 1, 1, "qwen4 bf16 large batch") <= HC_TOL);
 }
 
 static void test_qwen4_head_mixer(void) {
     const hc_shape s = { 2048, 4, 256, HC_GGUF_BF16, 0 };
     ASSERT_TRUE(run_case(&s, 1, 1, 0, "qwen4 head mixer") <= HC_TOL);
     ASSERT_TRUE(run_case(&s, 5, 1, 1, "qwen4 head mixer batch") <= HC_TOL);
+    ASSERT_TRUE(run_case(&s, 21, 1, 1, "qwen4 head mixer large batch") <= HC_TOL);
 }
 
 static void test_qwen4_f32(void) {
     const hc_shape s = { 2048, 4, 256, HC_GGUF_F32, 1 };
     ASSERT_TRUE(run_case(&s, 6, 1, 1, "qwen4 f32") <= HC_TOL);
+    ASSERT_TRUE(run_case(&s, 40, 0, 1, "qwen4 f32 large batch") <= HC_TOL);
+    ASSERT_TRUE(run_case(&s, 256, 1, 1, "qwen4 f32 chunk") <= HC_TOL);
+}
+
+/* A Q8_0 mixer against its F32 widening on the same inputs: every output bit for bit. */
+static int q80_matches_f32(const hc_shape *s, int n, int with_y, const char *name) {
+    hc_model mq, mf;
+    hc_call c;
+    model_init(&mq, s);
+    model_widen(&mq, &mf);
+    call_init(&c, s, n, with_y);
+    const size_t hcd = (size_t)s->hc * s->e;
+    float *keep[5] = { malloc(n * hcd * 4), malloc((size_t)n * s->e * 4), malloc(n * hcd * 4),
+                       malloc((size_t)n * s->lr * 4), malloc((size_t)n * s->hc * 4) };
+    int same = call_run(&c, &mq) == 0;
+    memcpy(keep[0], c.Xc, n * hcd * 4);
+    memcpy(keep[1], c.m, (size_t)n * s->e * 4);
+    memcpy(keep[2], c.xn, n * hcd * 4);
+    memcpy(keep[3], c.lo, (size_t)n * s->lr * 4);
+    memcpy(keep[4], c.inj, (size_t)n * s->hc * 4);
+    same = same && call_run(&c, &mf) == 0 && !memcmp(keep[0], c.Xc, n * hcd * 4) &&
+           !memcmp(keep[1], c.m, (size_t)n * s->e * 4) && !memcmp(keep[2], c.xn, n * hcd * 4) &&
+           !memcmp(keep[3], c.lo, (size_t)n * s->lr * 4) &&
+           !memcmp(keep[4], c.inj, (size_t)n * s->hc * 4);
+    printf("    %-28s n=%-3d Q8_0 vs its F32 widening: %s\n", name, n,
+           same ? "bit-identical" : "DIFFERENT");
+    for (int k = 0; k < 5; k++)
+        free(keep[k]);
+    call_free(&c);
+    model_free(&mq);
+    model_free(&mf);
+    return same;
+}
+
+static void test_qwen4_q80(void) {
+    if (!fc_hc_q80_available_ctx(g_ctx)) {
+        printf("    Q8_0 HC kernels not in this PTX -- FAIL\n");
+        ASSERT_TRUE(0);
+        return;
+    }
+    const hc_shape s = { 2048, 4, 256, HC_GGUF_Q80, 1 }, h = { 2048, 4, 256, HC_GGUF_Q80, 0 };
+    ASSERT_TRUE(run_case(&s, 1, 1, 0, "qwen4 q80 combine+mix") <= HC_TOL);
+    ASSERT_TRUE(run_case(&s, 7, 1, 1, "qwen4 q80 batch") <= HC_TOL);
+    ASSERT_TRUE(run_case(&h, 5, 1, 1, "qwen4 q80 head mixer batch") <= HC_TOL);
+    ASSERT_TRUE(run_case(&s, 33, 1, 1, "qwen4 q80 large batch") <= HC_TOL);
+    ASSERT_TRUE(q80_matches_f32(&s, 1, 1, "qwen4 q80 = f32, decode"));
+    ASSERT_TRUE(q80_matches_f32(&s, 9, 1, "qwen4 q80 = f32, batch"));
+    /* partial token tiles, a prefill chunk */
+    ASSERT_TRUE(q80_matches_f32(&s, 37, 0, "qwen4 q80 = f32, batch"));
+    ASSERT_TRUE(q80_matches_f32(&s, 256, 1, "qwen4 q80 = f32, chunk"));
+    ASSERT_TRUE(q80_matches_f32(&h, 1, 0, "qwen4 q80 = f32, head"));
 }
 
 static void test_tiny_model_shape(void) {
     const hc_shape s = { 64, 4, 8, HC_GGUF_BF16, 1 }, h = { 64, 4, 8, HC_GGUF_BF16, 0 };
     ASSERT_TRUE(run_case(&s, 5, 1, 1, "tiny bf16") <= HC_TOL);
     ASSERT_TRUE(run_case(&h, 2, 0, 1, "tiny head mixer") <= HC_TOL);
+    ASSERT_TRUE(run_case(&s, 17, 1, 1, "tiny bf16 large batch") <= HC_TOL);
 }
 
 /* The CPU reference's worked example (4 streams of 4, rank 2, F32), expected values from
@@ -508,6 +646,10 @@ static void test_refusals(void) {
     w.wtype = 1;                                   /* F16: not supported */
     ASSERT_INT_EQ(fc_hc_mix_ctx(g_ctx, &d, &w, &io, 1), -1);
     w = md.w;
+    w.wtype = 8;                                   /* Q8_0 rows shorter than the shape's */
+    w.up_stride = 34;
+    ASSERT_INT_EQ(fc_hc_mix_ctx(g_ctx, &d, &w, &io, 1), -1);
+    w = md.w;
     io.X_out = io.X;                               /* aliasing */
     ASSERT_INT_EQ(fc_hc_mix_ctx(g_ctx, &d, &w, &io, 1), -1);
     io = call_io(&c);
@@ -566,13 +708,14 @@ static double graph_us_per_call(int op, const fc_hc_dims *d, const fc_hc_weights
  * is the device time with launches back to back (a graph, as a captured forward runs);
  * "host" is one direct call after another, which on the bank host is bound by the
  * driver's launch cost, not the die. */
-static void test_report_timing(void) {
-    const hc_shape s = { 2048, 4, 256, HC_GGUF_BF16, 1 };
-    const int ns[4] = { 1, 8, 64, 256 }, iters = 400;   /* host calls at n = 1 */
+static void time_mixer(int wtype, const char *tname) {
+    const hc_shape s = { 2048, 4, 256, wtype, 1 };
+    const int ns[5] = { 1, 8, 16, 64, 256 }, iters = 400;   /* host calls at n = 1 */
     hc_model md;
     model_init(&md, &s);
-    const double wbytes = (double)(2 * s.lr + s.hc) * s.hc * s.e * 2.0;
-    for (int k = 0; k < 4; k++) {
+    const double wbytes = (double)(2 * s.lr + s.hc) * s.hc * s.e *
+                          (wtype == HC_GGUF_Q80 ? 34.0 / 32.0 : wtype == HC_GGUF_F32 ? 4.0 : 2.0);
+    for (int k = 0; k < 5; k++) {
         if (g_timing_only && ns[k] != g_timing_only)
             continue;
         hc_call c;
@@ -591,15 +734,22 @@ static void test_report_timing(void) {
         const double host = (now_us() - t0) / calls;
         const double gpu = graph_us_per_call(0, &d, &md.w, &io, ns[k]);
         const double floor = graph_us_per_call(1, &d, &md.w, &io, ns[k]);
-        printf("    timing n=%-3d gpu %7.1f us per mixer (%6.1f us/token, weights %.0f GB/s, "
+        printf("    timing %-4s n=%-3d gpu %7.1f us per mixer (%6.1f us/token, weights %.0f GB/s, "
                "x80 = %.2f ms/token) | host %7.1f us per call | combine node %.1f us\n",
-               ns[k], gpu, gpu / ns[k], wbytes / gpu / 1e3, 80.0 * gpu / ns[k] / 1e3, host,
-               floor);
+               tname, ns[k], gpu, gpu / ns[k], wbytes / gpu / 1e3, 80.0 * gpu / ns[k] / 1e3,
+               host, floor);
         call_free(&c);
         ASSERT_INT_EQ(rc, 0);
         ASSERT_TRUE(gpu > 0.0);
     }
     model_free(&md);
+}
+
+static void test_report_timing(void) {
+    time_mixer(HC_GGUF_BF16, "bf16");
+    time_mixer(HC_GGUF_F32, "f32");
+    if (fc_hc_q80_available_ctx(g_ctx))
+        time_mixer(HC_GGUF_Q80, "q80");
 }
 
 int main(int argc, char **argv) {
@@ -621,6 +771,7 @@ int main(int argc, char **argv) {
     RUN_TEST(qwen4_bf16_batch_bits);
     RUN_TEST(qwen4_head_mixer);
     RUN_TEST(qwen4_f32);
+    RUN_TEST(qwen4_q80);
     RUN_TEST(tiny_model_shape);
     RUN_TEST(standalone_combine);
     RUN_TEST(launch_count);

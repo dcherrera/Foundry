@@ -519,6 +519,17 @@ static void test_target_without_pool_encodes(void) {
     ASSERT_TRUE(test_files_equal(DIR "/fused.st", DIR "/fused.out"));
 }
 
+/* A header refused for its source count must not be read as if the count were valid (the
+ * sources array holds INGOT_MATCH_MAX_SOURCES). */
+static void test_bad_source_count_refused(void) {
+    uint8_t prefix[512] = {0};
+    ingot_match_decoder *d = NULL;
+    uint64_t used = 0;
+    ingot_store_u32(prefix, UINT32_MAX);
+    ASSERT_INT_EQ(-INGOT_EFORMAT, ingot_match_decoder_open(1, 1, prefix, sizeof(prefix), &d, &used));
+    ASSERT_NULL(d);
+}
+
 /* "contexts" runs only the integer tests (the -O0 build). */
 int main(int argc, char **argv) {
     RUN_TEST(contexts_match_reference);
@@ -534,6 +545,7 @@ int main(int argc, char **argv) {
     RUN_TEST(version3_writer_still_decodes);
     RUN_TEST(corrupt_file_side_stream_fails);
     RUN_TEST(target_without_pool_encodes);
+    RUN_TEST(bad_source_count_refused);
     TEST_REPORT();
     return __ft_failed > 0 ? 1 : 0;
 }

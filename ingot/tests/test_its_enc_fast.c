@@ -5,8 +5,8 @@
  * @brief  IngotTS level 1 (fast), no CLI needed: frames of generated and edge-case inputs (no
  *         dictionary, raw and formatted dictionaries) decode through its_block_decode (v2 frame
  *         rules and checksum) and fit its_enc_bound; the same bytes from a fresh context, a reused
- *         one and after the position counter wraps; 8 threads, one context each, give the same
- *         bytes as one thread; argument and level errors.
+ *         one, after the position counter wraps and from contexts for other block sizes; 8
+ *         threads, one context each, give the same bytes as one thread; argument and level errors.
  *
  *   test_its_enc_fast [DATA_DIR]   (DATA_DIR holds its_golden_zstd.dict; default tests/data)
  *
@@ -160,8 +160,8 @@ static void test_context_state(void)
     free(f);
 }
 
-/* A formatted dictionary whose repeat offsets reach past the frame start: rep0 must not be tried
- * before position rep0 (level 1 does not search the dictionary yet). */
+/* A formatted dictionary whose repeat offsets reach past the frame start: before position rep0,
+ * rep0 points into the dictionary content and must be resolved there. */
 static void test_far_dictionary_reps(const char *data_dir)
 {
     char path[512];
@@ -246,6 +246,26 @@ static void test_threads(void)
     free(many);
 }
 
+/* The hash width follows the block, not the context: a 1 MiB block gives the same bytes from a
+ * context made for 1 MiB blocks and one made for 4 MiB blocks. */
+static void test_context_size(void)
+{
+    size_t n = 1 << 20, cap = its_enc_bound(n);
+    uint8_t *src = malloc(n), *a = malloc(cap), *b = malloc(cap);
+    its_enc *small = its_enc_new(ITS_LEVEL_FAST, n), *big = its_enc_new(ITS_LEVEL_FAST, 4 * n);
+
+    make_input(src, n, 0, 31);
+    int64_t la = encode(small, src, n, NULL, a), lb = encode(big, src, n, NULL, b);
+
+    CHECK(la > 0 && la == lb && !memcmp(a, b, (size_t)la),
+          "1 MiB block: context size changes bytes");
+    its_enc_free(small);
+    its_enc_free(big);
+    free(src);
+    free(a);
+    free(b);
+}
+
 static void test_errors(void)
 {
     uint8_t src[64] = {0}, dst[256];
@@ -273,6 +293,7 @@ int main(int argc, char **argv)
     test_context_state();
     test_far_dictionary_reps(argc > 1 ? argv[1] : "tests/data");
     test_threads();
+    test_context_size();
     test_errors();
     printf("test_its_enc_fast: %s (%d failures)\n", failures ? "FAIL" : "ok", failures);
     return failures ? 1 : 0;

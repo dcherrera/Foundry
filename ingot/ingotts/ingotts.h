@@ -8,7 +8,7 @@
  *
  * @status Active
  * @issues None
- * @todo   Level 2; encoder dictionary indexes (max_level > 0 builds none yet).
+ * @todo   None
  */
 #ifndef FOUNDRY_INGOTTS_H
 #define FOUNDRY_INGOTTS_H
@@ -23,8 +23,8 @@
  * 32 B footer, dictionary by zstd ID) are read by the same calls.
  *
  * Encoder levels: 0 = raw blocks (valid frames, ratio about 1.0); 1 = fast (hash + lazy match
- * finder over the block, entropy coded; no dictionary search yet).  Level 2 (high) is not built
- * yet: its_enc_block refuses it with ITS_ELEVEL.
+ * finder over the block and the dictionary content, entropy coded); 2 = high (binary-tree match
+ * finder and optimal parse, within about 3% of `zstd -19`).
  *
  * Errors are negative: the decoder's ITS_ZSTD_E* (-1 .. -18, its_zstd.h) or the ITS_E* below
  * (-100 ...).  Nothing is printed.  Corrupt input returns an error and never reads or writes
@@ -123,8 +123,10 @@ const char *its_error_name(int code);
 /**
  * Load a dictionary.  kind ITS_DICT_ZSTD: a formatted dictionary (magic, ID, entropy tables,
  * repeat offsets, content).  ITS_DICT_RAW: raw content, any bytes except a formatted-magic prefix.
- * max_level: -1 decode only, 0-2 the highest level it will encode with (no encoder index is built
- * yet).  The bytes are copied; the sha256 of buf is computed here.  Read-only afterwards.
+ * max_level: -1 decode only, 0-2 the highest level it will encode with; at 1 or 2 the encoder index
+ * over the content is built here (its suffix array: 4 x content + 256 KiB, the same index for both
+ * levels; building an 8 MiB one takes about a second).  The bytes are copied; the sha256 of buf is
+ * computed here.  Read-only afterwards.
  *
  * @return 0 with *out set, or ITS_EARG / EDICT_SIZE / EDICT_MAGIC / ENOMEM / ITS_ZSTD_EDICT_BAD
  *
@@ -163,12 +165,14 @@ void its_enc_free(its_enc *e);
 size_t its_enc_bound(size_t len);
 
 /**
- * Encode one block into one v2 frame at level 0 or 1.  dict may be NULL; a kind-1 dictionary's ID
- * goes in the frame (and its entropy tables and repeat offsets seed level 1).  Output is a pure
- * function of (block, level, dictionary, writer version).  cap >= its_enc_bound(len) always
+ * Encode one block into one v2 frame at level 0, 1 or 2.  dict may be NULL; a kind-1 dictionary's
+ * ID goes in the frame (and its entropy tables and repeat offsets seed levels 1-2).  Levels 1-2
+ * search the dictionary content (either kind), so dict must be prepared for that level or higher.  Output is a
+ * pure function of (block, level, dictionary, writer version).  cap >= its_enc_bound(len) always
  * suffices (the level-0 size is the real minimum).
  *
- * @return frame bytes (> 0), or ITS_EARG / ETOOBIG / ELEVEL / EDST
+ * @return frame bytes (> 0), or ITS_EARG / ETOOBIG / EDST, or ITS_ELEVEL (the context's or the
+ *         dictionary's max_level is below level)
  *
  * Thread-safe: one context per thread (dict may be shared)   Reentrant: yes   Signal-safe: no
  */

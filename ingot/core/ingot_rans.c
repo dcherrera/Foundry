@@ -159,7 +159,14 @@ void ingot_rans_slots_build(const ingot_rans_table *t, uint16_t *slots) {
 
 int ingot_rans_encode_block(const ingot_rans_symbol *syms, size_t n, uint32_t *states,
                             uint16_t *words, size_t *word_count) {
+    return ingot_rans_encode_lanes(syms, n, INGOT_RANS_LANES, states, words, word_count);
+}
+
+int ingot_rans_encode_lanes(const ingot_rans_symbol *syms, size_t n, uint32_t lanes,
+                            uint32_t *states, uint16_t *words, size_t *word_count) {
     uint32_t x[INGOT_RANS_LANES];
+    if (lanes != 1 && lanes != INGOT_RANS_LANES)
+        return -INGOT_EINVAL;
     for (int l = 0; l < INGOT_RANS_LANES; l++)
         x[l] = INGOT_RANS_LOW;
     size_t emitted = 0;
@@ -171,7 +178,7 @@ int ingot_rans_encode_block(const ingot_rans_symbol *syms, size_t n, uint32_t *s
         uint32_t freq = s < t->alphabet ? t->freq[s] : 0;
         if (!freq)
             return -INGOT_EINVAL;
-        uint32_t *lane = &x[i % INGOT_RANS_LANES];
+        uint32_t *lane = &x[i % lanes];
         if ((uint64_t)*lane >= ((uint64_t)freq << 16)) {
             words[emitted++] = (uint16_t)(*lane & 0xFFFFu);
             *lane >>= 16;
@@ -183,7 +190,7 @@ int ingot_rans_encode_block(const ingot_rans_symbol *syms, size_t n, uint32_t *s
         words[a] = words[b - 1];
         words[b - 1] = tmp;
     }
-    memcpy(states, x, sizeof(x));
+    memcpy(states, x, lanes * sizeof(*x));
     *word_count = emitted;
     return 0;
 }

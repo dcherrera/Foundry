@@ -28,9 +28,11 @@ CUDA_HOST_SRC := cuda/ingot_cuda_image.c cuda/ingot_cuda_reference.c
 LIB_SRC := $(CORE_SRC) $(CODEC_SRC) $(CONTAINER_SRC) $(CUDA_HOST_SRC)
 HEADERS := $(wildcard core/*.h codec/*.h container/*.h cuda/*.h)
 TESTS := $(B)/test_ingot_rans $(B)/test_ingot_codec $(B)/test_ingot_container $(B)/test_ingot_red \
+         $(B)/test_ingot_rows \
          $(B)/test_ingot_quant $(B)/test_ingot_stream $(B)/test_ingot_kquant \
          $(B)/test_ingot_predict $(B)/test_ingot_predict_O0 $(B)/test_ingot_match \
-         $(B)/test_ingot_match_O0 $(B)/test_ingot_roles $(B)/test_ingot_cuda_reference
+         $(B)/test_ingot_match_O0 $(B)/test_ingot_roles $(B)/test_ingot_header \
+         $(B)/test_ingot_cuda_reference
 
 # IngotTS: our own Zstandard decoder (ingotts/, RFC 8878).  `make its-test` needs the zstd CLI
 # (it writes the round-trip frames); `make its-asan` runs the must-fail suite under ASan+UBSan;
@@ -41,25 +43,28 @@ ITS_HDR := ingotts/its_zstd.h ingotts/its_zstd_internal.h
 # IngotTS v2 container + level-0 encoder (ingotts.h).  `make its2-test` runs the C suites, the
 # crash and thread tests and the zstd-CLI oracle (tests/test_its_container.sh); its2-asan,
 # its2-tsan and its2-fuzz as above.  The C suites also run in `make test` (no CLI needed).
-# Encoder (its_enc_*.c: entropy stage, level 1): `make its-enc-test` runs the C suites, the zstd-CLI
-# sequence replay + oracle (tests/test_its_enc.sh) and the level-1 oracle, ratio floor and golden
-# hashes (tests/test_its_enc_fast.sh); its-enc-fuzz builds the encoder fuzz harness.
+# Encoder (its_enc_*.c: entropy stage, levels 1-2, dictionary index): `make its-enc-test` runs the
+# C suites, the zstd-CLI sequence replay + oracle (tests/test_its_enc.sh), the level-1 and level-2
+# oracles, ratio floors and golden hashes (tests/test_its_enc_fast.sh, tests/test_its_enc_high.sh)
+# and the dictionary oracle (tests/test_its_enc_dict.sh); its-enc-fuzz builds the fuzz harness.
 ITS_ENC_SRC := ingotts/its_enc_fse.c ingotts/its_enc_huf.c ingotts/its_enc_literals.c \
-               ingotts/its_enc_seq.c ingotts/its_enc_block.c ingotts/its_enc_fast.c
+               ingotts/its_enc_seq.c ingotts/its_enc_block.c ingotts/its_enc_fast.c \
+               ingotts/its_enc_dict.c ingotts/its_enc_sais.c ingotts/its_enc_price.c \
+               ingotts/its_enc_high.c
 ITS2_SRC := ingotts/its_sha256.c ingotts/its_container_format.c ingotts/its_dict.c \
             ingotts/its_enc.c ingotts/its_block.c ingotts/its_shard_read.c ingotts/its_shard_write.c \
             $(ITS_ENC_SRC)
 ITS2_HDR := ingotts/ingotts.h ingotts/its_container_internal.h ingotts/its_enc_internal.h \
             tests/its_test_util.h tests/its_enc_test_util.h $(ITS_HDR)
 ITS2_TESTS := test_its_container test_its_shard_rw test_its_crash test_its_threads test_its_enc \
-              test_its_enc_fast
+              test_its_enc_fast test_its_enc_dict test_its_enc_high
 ITS2_BINS := $(B)/its_v2_tool $(addprefix $(B)/,$(ITS2_TESTS))
 TSAN := -O1 -g -fsanitize=thread
 SAN := -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer
 FUZZ_CC ?= /opt/homebrew/opt/llvm/bin/clang -isysroot $(shell xcrun --show-sdk-path)
 
 .PHONY: all test clean bench its its-test its-asan its-fuzz
-.PHONY: its2 its2-test its2-asan its2-tsan its2-fuzz its-enc-test its-enc-fuzz
+.PHONY: its2 its2-test its2-asan its2-tsan its2-fuzz its-enc-test its-enc-fuzz ingot-fuzz
 bench: $(B)/bench_ingot_qtensor $(B)/bench_ingot_plain_blocks
 all: $(B)/ingot $(TESTS)
 
@@ -101,7 +106,7 @@ $(ITS2_BINS): $(B)/%: tests/%.c $(ITS2_SRC) $(ITS_SRC) $(ITS2_HDR) | $(B)
 $(B)/%_asan: tests/%.c $(ITS2_SRC) $(ITS_SRC) $(ITS2_HDR) | $(B)
 	$(CC) $(subst -O2,,$(CFLAGS)) $(SAN) -o $@ $< $(ITS2_SRC) $(ITS_SRC) $(LDLIBS)
 
-$(B)/test_its_threads_tsan: tests/test_its_threads.c $(ITS2_SRC) $(ITS_SRC) $(ITS2_HDR) | $(B)
+$(B)/%_tsan: tests/%.c $(ITS2_SRC) $(ITS_SRC) $(ITS2_HDR) | $(B)
 	$(CC) $(subst -O2,,$(CFLAGS)) $(TSAN) -o $@ $< $(ITS2_SRC) $(ITS_SRC) $(LDLIBS)
 
 $(B)/fuzz_its_shard: tests/fuzz_its_shard.c $(ITS2_SRC) $(ITS_SRC) $(ITS2_HDR) | $(B)
@@ -124,8 +129,13 @@ $(B)/fuzz_its_enc: tests/fuzz_its_enc.c $(ITS2_SRC) $(ITS_SRC) $(ITS2_HDR) | $(B
 its-enc-test: its its2 $(B)/its_enc_tool $(B)/its_enc_tool_O0
 	./$(B)/test_its_enc tests/data
 	./$(B)/test_its_enc_fast tests/data
+	mkdir -p $(B)/its2_work
+	./$(B)/test_its_enc_dict tests/data $(B)/its2_work
+	./$(B)/test_its_enc_high tests/data
 	./tests/test_its_enc.sh
 	./tests/test_its_enc_fast.sh
+	./tests/test_its_enc_dict.sh
+	./tests/test_its_enc_high.sh
 
 its-enc-fuzz: $(B)/fuzz_its_enc
 
@@ -138,19 +148,31 @@ its2-test: its2
 	./tests/test_its_container.sh
 
 its2-asan: $(B)/test_its_container_asan $(B)/test_its_shard_rw_asan $(B)/test_its_crash_asan \
-           $(B)/test_its_enc_asan $(B)/test_its_enc_fast_asan
+           $(B)/test_its_enc_asan $(B)/test_its_enc_fast_asan $(B)/test_its_enc_dict_asan \
+           $(B)/test_its_enc_high_asan
 	mkdir -p $(B)/its2_work
 	./$(B)/test_its_enc_asan tests/data
 	./$(B)/test_its_enc_fast_asan tests/data
+	./$(B)/test_its_enc_dict_asan tests/data $(B)/its2_work
+	./$(B)/test_its_enc_high_asan tests/data
 	./$(B)/test_its_container_asan tests/data $(B)/its2_work
 	./$(B)/test_its_shard_rw_asan tests/data $(B)/its2_work
 	./$(B)/test_its_crash_asan $(B)/its2_work 4 3
 
-its2-tsan: $(B)/test_its_threads_tsan
+its2-tsan: $(B)/test_its_threads_tsan $(B)/test_its_enc_dict_tsan $(B)/test_its_enc_high_tsan
 	mkdir -p $(B)/its2_work
 	./$(B)/test_its_threads_tsan $(B)/its2_work
+	./$(B)/test_its_enc_dict_tsan tests/data $(B)/its2_work
+	./$(B)/test_its_enc_high_tsan tests/data
 
 its2-fuzz: $(B)/fuzz_its_shard
+
+# .ingot header and directory parsers under libFuzzer (tests/fuzz_ingot_header.c).
+$(B)/fuzz_ingot_header: tests/fuzz_ingot_header.c $(LIB_SRC) $(HEADERS) | $(B)
+	$(FUZZ_CC) $(subst -O2,,$(CFLAGS)) -g -O1 -fsanitize=fuzzer,address,undefined -o $@ \
+	    tests/fuzz_ingot_header.c $(LIB_SRC) $(LDLIBS)
+
+ingot-fuzz: $(B)/fuzz_ingot_header
 
 $(B)/test_ingot_%: tests/test_ingot_%.c tests/ingot_test_files.h $(LIB_SRC) $(HEADERS) | $(B)
 	$(CC) $(CFLAGS) -o $@ $< $(LIB_SRC) $(LDLIBS)
@@ -174,11 +196,13 @@ $(B)/bench_ingot_plain_blocks: tests/bench_ingot_plain_blocks.c $(LIB_SRC) $(HEA
 	$(CC) $(CFLAGS) -o $@ $< $(LIB_SRC) $(LDLIBS)
 
 test: $(TESTS) $(B)/ingot $(B)/test_its_zstd $(B)/test_its_container $(B)/test_its_shard_rw \
-      $(B)/test_its_enc $(B)/test_its_enc_fast
+      $(B)/test_its_enc $(B)/test_its_enc_fast $(B)/test_its_enc_dict $(B)/test_its_enc_high
 	./$(B)/test_its_zstd
 	./$(B)/test_its_enc tests/data
 	./$(B)/test_its_enc_fast tests/data
 	mkdir -p $(B)/its2_work
+	./$(B)/test_its_enc_dict tests/data $(B)/its2_work
+	./$(B)/test_its_enc_high tests/data
 	./$(B)/test_its_container tests/data $(B)/its2_work
 	./$(B)/test_its_shard_rw tests/data $(B)/its2_work
 	./$(B)/test_ingot_rans
@@ -186,6 +210,7 @@ test: $(TESTS) $(B)/ingot $(B)/test_its_zstd $(B)/test_its_container $(B)/test_i
 	./$(B)/test_ingot_container
 	./$(B)/test_ingot_red
 	./$(B)/test_ingot_quant
+	./$(B)/test_ingot_rows
 	./$(B)/test_ingot_stream
 	./$(B)/test_ingot_kquant
 	./$(B)/test_ingot_predict
@@ -193,6 +218,7 @@ test: $(TESTS) $(B)/ingot $(B)/test_its_zstd $(B)/test_its_container $(B)/test_i
 	./$(B)/test_ingot_match
 	./$(B)/test_ingot_match_O0 contexts
 	./$(B)/test_ingot_roles
+	./$(B)/test_ingot_header
 	./$(B)/test_ingot_cuda_reference
 	./tests/test_ingot_cli.sh
 

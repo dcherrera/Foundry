@@ -80,6 +80,16 @@ const ingot_entry *ingot_reader_entry(const ingot_reader *r, size_t i);
 int ingot_reader_find(const ingot_reader *r, const char *name, size_t *index);
 
 /**
+ * Entry i's payload in the file's mapping (valid until ingot_reader_close), and its size.
+ * A coded payload starts with its frame (INGOT_PAYLOAD_FRAME_BYTES), then the mode prefix.
+ *
+ * @return the payload, or NULL if i is out of range
+ *
+ * Thread-safe: yes   Reentrant: yes   Signal-safe: yes
+ */
+const uint8_t *ingot_reader_payload(const ingot_reader *r, size_t i, uint64_t *size);
+
+/**
  * Size of this .ingot file and of the source file it rebuilds.
  *
  * Thread-safe: yes   Reentrant: yes   Signal-safe: yes

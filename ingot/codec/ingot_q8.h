@@ -41,6 +41,34 @@ uint16_t ingot_q8_scale_of_amax(uint16_t amax_bf16);
  */
 int ingot_q8_amax_of_scale(uint16_t d16, uint16_t *amax);
 
+/**
+ * Device image of a Q8_0 row access payload's tables (a device decoder's lookups; the device
+ * code that reads it mirrors this layout). Per context c (12, in mode 3 order: 2 scale, fp16
+ * step, position, 8 codes): u8 coarse[1024] (the symbol whose interval holds slot 64k), then
+ * u32 start[257] (start[s] for s <= the alphabet, 65536 after; freq = start[s+1] - start[s]).
+ * Then u16 scale_of[0x7F80] (fp16 scale of each BF16 amax, ingot_q8_scale_of_amax).
+ */
+enum {
+    INGOT_Q8_ROW_CONTEXTS = 12,
+    INGOT_Q8_ROW_COARSE = 1024,
+    INGOT_Q8_ROW_STARTS = 257,
+    INGOT_Q8_ROW_CTX_BYTES = INGOT_Q8_ROW_COARSE + 4 * INGOT_Q8_ROW_STARTS,
+    INGOT_Q8_ROW_TABLE_BYTES = INGOT_Q8_ROW_CONTEXTS * INGOT_Q8_ROW_CTX_BYTES,
+    INGOT_Q8_ROW_SCALES = 0x7F80,
+    INGOT_Q8_ROW_IMAGE_BYTES = INGOT_Q8_ROW_TABLE_BYTES + 2 * INGOT_Q8_ROW_SCALES,
+};
+
+struct ingot_qrow_reader;
+
+/**
+ * Fill out (INGOT_Q8_ROW_IMAGE_BYTES) from an opened Q8_0 row access payload.
+ *
+ * @return 0 or -INGOT_EINVAL (not Q8_0 row access: wrong context count)
+ *
+ * Thread-safe: yes   Reentrant: yes   Signal-safe: no
+ */
+int ingot_q8_row_image(const struct ingot_qrow_reader *r, uint8_t *out);
+
 #ifdef __cplusplus
 }
 #endif
