@@ -19,7 +19,8 @@ ARCH = sm_37
 # On-die causal GQA flash attention lives in attention.cu (kernels
 # fc_attn_qz_split, fc_attn_kv_append, fc_attn_flash_prefill).
 # Hyper-connection residual mixer + combine (Qwen4) lives in hyper_conn.cu.
-KERNELS = elementwise normalization matvec_q8 matvec_q3k matvec_kquants rope moe_routing moe_expert_group ssm_gated_delta fused_layer topk_logits attention ple_engram qsa_decode qsa_prefill hyper_conn moe_q80h
+# Ingot's decode kernels (ingot/cuda/) are embedded as ingot_decode for loaders on fc_cuda.
+KERNELS = elementwise normalization matvec_q8 matvec_q3k matvec_kquants rope moe_routing moe_expert_group ssm_gated_delta fused_layer topk_logits attention ple_engram qsa_decode qsa_prefill hyper_conn moe_q80h ingot_decode
 PTX_FILES = $(KERNELS:=.ptx)
 PTX_HEADER = ../cuda/fc_cuda_ptx.h
 
@@ -38,6 +39,8 @@ NVCCFLAGS_EXTRA ?=
 # -isystem nvcc_shim: wrapper for sys/cdefs.h to fix glibc 2.39 vs nvcc 11.4
 %.ptx: %.cu
 	$(NVCC) -ptx -arch=$(ARCH) -ccbin $(HOST_CC) -Wno-deprecated-gpu-targets -isystem nvcc_shim $(NVCCFLAGS_EXTRA) -o $@ $<
+
+ingot_decode.ptx: ../ingot/cuda/ingot_cuda_kernels.cu ../ingot/cuda/ingot_cuda_device.h
 
 # Embed all .ptx files into a single C header
 $(PTX_HEADER): $(PTX_FILES)

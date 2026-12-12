@@ -1955,6 +1955,15 @@ struct fc_module {
     CUfunction   fn[FC_MODULE_MAX_FUNCS];
 };
 
+const char *fc_ptx_ingot_decode(void)
+{
+#ifdef FC_PTX_HAVE_INGOT_DECODE
+    return FC_PTX_INGOT_DECODE;
+#else
+    return NULL;
+#endif
+}
+
 fc_module *fc_module_load_ctx(fc_cuda_ctx *ctx, const char *ptx)
 {
     if (!fc_cuda_ctx_available(ctx) || !ptx || !p_cuModuleLoadData)
@@ -2010,13 +2019,13 @@ int fc_module_has(fc_module *m, const char *name)
     return m && name && fc_module_fn(m, name) != NULL;
 }
 
-int fc_module_launch(fc_module *m, const char *name, unsigned grid, unsigned block,
+int fc_module_launch(fc_module *m, const char *name, unsigned gx, unsigned gy, unsigned block,
                      unsigned shared, void **args)
 {
     CUfunction f = m && name ? fc_module_fn(m, name) : NULL;
-    if (!f || !grid || !block || fc_ctx_enter(m->ctx) != 0)
+    if (!f || !gx || !gy || !block || fc_ctx_enter(m->ctx) != 0)
         return -1;
-    CUresult err = p_cuLaunchKernel(f, grid, 1, 1, block, 1, 1, shared, m->ctx->stream,
+    CUresult err = p_cuLaunchKernel(f, gx, gy, 1, block, 1, 1, shared, m->ctx->stream,
                                     args, NULL);
     fc_ctx_leave();
     return err == CUDA_SUCCESS ? 0 : -1;
