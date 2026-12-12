@@ -12,6 +12,7 @@
 
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #include "ingot/core/ingot_error.h"
 #include "ingot/cuda/ingot_cuda_image.h"
@@ -32,6 +33,7 @@ struct ingot_fc {
     uint8_t *stage[2];            /* pinned staging (NULL: blocking pageable copies) */
     fc_event *ev[2];
     int staged[2];                /* a copy through stage[i] may be in flight */
+    ingot_fc_stats stats;
 };
 
 /** One matrix: its image and status on the device. */
@@ -89,6 +91,17 @@ void ingot_fc_close(ingot_fc *k) {
     }
     fc_module_free(k->mod);
     free(k);
+}
+
+static double now_s(void) {
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (double)t.tv_sec + (double)t.tv_nsec * 1e-9;
+}
+
+void ingot_fc_get_stats(const ingot_fc *k, ingot_fc_stats *out) {
+    if (k && out)
+        *out = k->stats;
 }
 
 /* s holds at least n bytes (contents not kept). 0 or -INGOT_ENOMEM. */
@@ -206,10 +219,13 @@ static int decode_into(ingot_fc *k, const ingot_entry *e, const uint8_t *payload
     const char *kernel = q8 ? "ingot_cuda_q8" : "ingot_cuda_plain";
     if ((!q8 && !plain) || !fc_module_has(k->mod, kernel))
         return -INGOT_EUNSUPPORTED;
+    const double t0 = now_s();
     ingot_cuda_image img;
     int rc = ingot_cuda_image_build(e, payload, size, &img);
     if (rc)
         return rc;
+    const double t1 = now_s();
+    double t2 = t1;
     ingot_cuda_params p;
     const size_t status_bytes = (size_t)img.params.block_count * 4;
     uint32_t *st = malloc(status_bytes ? status_bytes : 4);
@@ -225,6 +241,7 @@ static int decode_into(ingot_fc *k, const ingot_entry *e, const uint8_t *payload
     if (!rc)
         rc = put(k, k->image.b, img.image, img.image_bytes);
     if (!rc) {
+        t2 = now_s();
         memset(st, 0, status_bytes);
         fc_buffer_from_cpu_n(k->status.b, st, status_bytes);
         ingot_cuda_image_params(&img, fc_buffer_device_address(k->image.b), &p);
@@ -249,6 +266,14 @@ static int decode_into(ingot_fc *k, const ingot_entry *e, const uint8_t *payload
         for (uint64_t b = 0; !rc && b < p.block_count; b++)
             rc = st[b] ? -INGOT_ECORRUPT : 0;
     }
+    if (!rc) {
+        k->stats.tensors++;
+        k->stats.coded_bytes += size;
+        k->stats.source_bytes += e->source_size;
+        k->stats.build_s += t1 - t0;
+        k->stats.put_s += t2 - t1;
+        k->stats.kernel_s += now_s() - t2;
+    }
     free(st);
     ingot_cuda_image_free(&img);
     return rc;
@@ -268,8 +293,10 @@ int ingot_fc_decode_to_host(ingot_fc *k, const ingot_entry *e, const uint8_t *pa
     int rc = scratch_fit(k->ctx, &k->out, (size_t)e->source_size);
     if (!rc)
         rc = decode_into(k, e, payload, size, k->out.b);
+    const double t0 = now_s();
     if (!rc)
         rc = get(k, dst, k->out.b, (size_t)e->source_size);
+    k->stats.get_s += rc ? 0 : now_s() - t0;
     return rc;
 }
 

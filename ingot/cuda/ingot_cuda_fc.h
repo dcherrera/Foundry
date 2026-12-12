@@ -72,6 +72,20 @@ int ingot_fc_decode(ingot_fc *k, const ingot_entry *e, const uint8_t *payload, u
 int ingot_fc_decode_to_host(ingot_fc *k, const ingot_entry *e, const uint8_t *payload,
                             uint64_t size, uint8_t *dst);
 
+/** Time spent in ingot_fc_decode / _to_host since ingot_fc_open, by phase (wall seconds). */
+typedef struct {
+    uint64_t tensors;      /* decoded on the die */
+    uint64_t coded_bytes;  /* their payloads */
+    uint64_t source_bytes; /* their decoded bytes */
+    double build_s;        /* checking the payload and laying out the image (reads the payload) */
+    double put_s;          /* queuing the image's copy to the die */
+    double kernel_s;       /* the copy's tail and the decode launch, to the die's sync */
+    double get_s;          /* copying the decoded tensor back (_to_host only) */
+} ingot_fc_stats;
+
+/** Copy out k's phase times. */
+void ingot_fc_get_stats(const ingot_fc *k, ingot_fc_stats *out);
+
 enum { INGOT_FC_MATRICES = 3 }; /* gate, up, down */
 
 /** One matrix of a layer's coded experts. */

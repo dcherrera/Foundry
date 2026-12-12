@@ -5,10 +5,12 @@
  * @brief  Decode at load through fc_cuda (Pantheon's driver layer), a whole .ingot on one die:
  *         every entry the kernels take (Q8_0 mode 3, BF16 plain) is decoded on the die and copied
  *         back (ingot_fc_decode_to_host, the loader's call), then compared byte for byte with the
- *         source tensor and its directory hash. Prints the decode + copy rate and the hash rate.
+ *         source tensor and its directory hash. Each payload is first read from the file on its
+ *         own (timed: the disk), then decoded; prints the disk, decode + copy (by phase) and hash rates.
  *
  * Build on the bank: make -C ingot CC=gcc cuda. Run on one die:
  *   CUDA_VISIBLE_DEVICES=<die> ingot/build/test_ingot_cuda_fc_file PTX|embedded FILE.ingot MODEL_DIR
+ * MODEL_DIR: the source directory or one source file (a GGUF shard).
  * `embedded` loads the kernels from foundry's fc_cuda_ptx.h (fc_ptx_ingot_decode), as Pantheon
  * does. Red: the red PTX (INGOT_CUDA_RED_WORDS) must fail every Q8_0 entry.
  */
@@ -70,7 +72,8 @@ int main(int argc, char **argv) {
     }
     int tensors = 0, failures = 0, left = 0;
     uint64_t bytes = 0, coded = 0, left_bytes = 0;
-    double t_decode = 0, t_hash = 0;
+    double t_read = 0, t_decode = 0, t_hash = 0;
+    volatile uint8_t sink = 0;
     for (size_t i = 0; i < ingot_reader_count(r); i++) {
         const ingot_entry *e = ingot_reader_entry(r, i);
         uint64_t size = 0;
@@ -81,6 +84,9 @@ int main(int argc, char **argv) {
             left_bytes += e->source_size;
             continue;
         }
+        double tr = now_s();
+        for (uint64_t at = 0; at < size; at += 4096) /* fault the payload in: the disk alone */
+            sink ^= payload[at];
         double t0 = now_s();
         int rc = ingot_fc_decode_to_host(k, e, payload, size, got);
         double t1 = now_s();
@@ -102,6 +108,7 @@ int main(int argc, char **argv) {
             failures += !same;
             bytes += e->source_size;
             coded += size;
+            t_read += t0 - tr;
             t_decode += t1 - t0;
             t_hash += t3 - t2;
             printf("%-48s m%d %10llu B %s rc %d  decode+copy %7.2f ms\n", e->name, e->mode,
@@ -112,8 +119,13 @@ int main(int argc, char **argv) {
     printf("tensors %d, mismatches %d, source %.3f GB, coded %.3f GB\n", tensors, failures,
            bytes / 1e9, coded / 1e9);
     printf("not decoded on the die: %d entries, %.3f GB of source\n", left, left_bytes / 1e9);
+    printf("read %.2f s (%.0f MB/s of coded)\n", t_read, coded / 1e6 / (t_read + 1e-9));
     printf("decode+copy %.2f s (%.0f MB/s of source), hash %.2f s (%.0f MB/s)\n", t_decode,
            bytes / 1e6 / (t_decode + 1e-9), t_hash, bytes / 1e6 / (t_hash + 1e-9));
+    ingot_fc_stats st;
+    ingot_fc_get_stats(k, &st);
+    printf("phases: build %.2f s, put %.2f s, kernel %.2f s, get %.2f s (%llu tensors)\n",
+           st.build_s, st.put_s, st.kernel_s, st.get_s, (unsigned long long)st.tensors);
     failures += tensors == 0;
     printf("%s: %d failure(s)\n", failures ? "FAILED" : "PASSED", failures);
     ingot_fc_close(k);
