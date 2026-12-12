@@ -12,7 +12,10 @@ cd "$(dirname "$0")/.." || exit 2
 M=build/mut_par
 
 # target@file@old@new  (fixed strings; each must occur once in the file). Targets: par = the
-# parallel suite (ASan), sha = the SHA-256 suite (default build: the ARMv8 path where there is one).
+# parallel suite (ASan); sha = the SHA-256 suite; match = the match suite (the transpose). A
+# target ending in :MACRO runs only where the compiler defines MACRO (the path it mutates is built
+# there: the ARMv8 SHA-256 rounds, the NEON or SSE2 transpose); elsewhere it is skipped.
+#   CC=... selects the compiler (e.g. CC="cc -arch x86_64" for the SSE2 path on an ARM Mac).
 MUTANTS='par@codec/ingot_tensor_codec.c@o->serial = ingot_tensor_decoder_serial(o->dec);@o->serial = 0;
 par@container/ingot_stream.c@    if (*bytes + need > s->ahead_limit)@    if (0)
 par@container/ingot_stream.c@        int out = s->held[i].emitted, in_order@        int out = 0, in_order
@@ -21,7 +24,9 @@ par@container/ingot_stream.c@    if (s->out && h->queued_end)\n        out_free_
 par@container/ingot_stream.c@    while (o->pos < pos)\n        pthread_cond_wait(&o->done, &o->mu);@    while (0)\n        pthread_cond_wait(&o->done, &o->mu);
 par@container/ingot_reader.c@            !m->done[m->pos[index[j]]])\n            return 0;@            !m->done[m->pos[index[j]]])\n            return 1;
 par@container/ingot_reader.c@            *failed = members[k];@            *failed = members[k] + 1;
-sha@../tt/convert/ft_sha256.c@            if (g < 12u)@            if (g < 11u)
+match:__ARM_NEON@codec/ingot_match.c@vcombine_u64(vget_low_u64(l), vget_low_u64(h))@vcombine_u64(vget_low_u64(h), vget_low_u64(l))
+match:__SSE2__@codec/ingot_match.c@                         _mm_unpacklo_epi64(c[k], c[k + 4]));@                         _mm_unpacklo_epi64(c[k + 4], c[k]));
+sha:__ARM_FEATURE_SHA2@../tt/convert/ft_sha256.c@            if (g < 12u)@            if (g < 11u)
 sha@../tt/convert/ft_sha256.c@    bytes %= sizeof(ctx->block);@    bytes %= sizeof(ctx->block) - 1;'
 
 fresh() {
@@ -33,8 +38,10 @@ fresh() {
     mkdir -p "$M/root/ingot/build/test_data"
 }
 
+CC=${CC:-cc}
 caught=0
 total=0
+skipped=0
 IFS='
 '
 for m in $MUTANTS; do
@@ -44,6 +51,13 @@ for m in $MUTANTS; do
     rest=${rest#*@}
     old=${rest%%@*}
     new=${rest#*@}
+    macro=
+    case $target in *:*) macro=${target#*:}; target=${target%%:*} ;; esac
+    if [ -n "$macro" ] && ! $CC -dM -E - < /dev/null | grep -q "define $macro "; then
+        echo "skipped  $file: $old (no $macro)"
+        skipped=$((skipped + 1))
+        continue
+    fi
     total=$((total + 1))
     fresh
     OLD="$old" NEW="$new" perl -0pi -e 'BEGIN { ($o, $n) = ($ENV{OLD}, $ENV{NEW});
@@ -51,7 +65,8 @@ for m in $MUTANTS; do
         "$M/root/ingot/$file" || { echo "MISSING  $file: $old"; continue; }
     bin=build/test_ingot_parallel_asan
     [ "$target" = sha ] && bin=build/test_ingot_sha256
-    if ! make -s -C "$M/root/ingot" "$bin" > "$M/build.log" 2>&1; then
+    [ "$target" = match ] && bin=build/test_ingot_match
+    if ! make -s -C "$M/root/ingot" CC="$CC" "$bin" > "$M/build.log" 2>&1; then
         echo "BUILD    $file: $old"
         continue
     fi
@@ -62,5 +77,5 @@ for m in $MUTANTS; do
         caught=$((caught + 1))
     fi
 done
-echo "ingot_parallel_mutants: $caught of $total caught"
+echo "ingot_parallel_mutants: $caught of $total caught ($skipped skipped: path not built here)"
 [ "$caught" -eq "$total" ]

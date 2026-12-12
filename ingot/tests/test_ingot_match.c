@@ -104,6 +104,29 @@ static uint8_t ref_context(const ctx_case *k, uint64_t u, uint64_t h) {
     return (uint8_t)((sum < 0 ? 0x80 : 0) | z);
 }
 
+/* The tiled SIMD transpose equals the element-by-element one on every shape (whole 8 x 8 tiles,
+ * ragged edges, fewer than 8 rows or columns). */
+static void test_transpose_matches_reference(void) {
+    const uint64_t shapes[][2] = {{1, 1}, {7, 9}, {8, 8}, {9, 17}, {64, 64}, {65, 130},
+                                  {300, 40}, {513, 257}, {16, 3}, {3, 16}};
+    int ok = 0;
+    for (size_t k = 0; k < sizeof(shapes) / sizeof(shapes[0]); k++) {
+        uint64_t r = shapes[k][0], c = shapes[k][1];
+        uint16_t *in = malloc(r * c * 2), *got = malloc(r * c * 2), *want = malloc(r * c * 2);
+        for (uint64_t i = 0; i < r * c; i++)
+            in[i] = (uint16_t)(test_next() >> 7);
+        for (uint64_t i = 0; i < r; i++)
+            for (uint64_t j = 0; j < c; j++)
+                want[j * r + i] = in[i * c + j];
+        ingot_match_transpose(in, r, c, got);
+        ok += !memcmp(got, want, r * c * 2);
+        free(in);
+        free(got);
+        free(want);
+    }
+    ASSERT_INT_EQ((int)(sizeof(shapes) / sizeof(shapes[0])), ok);
+}
+
 static void test_contexts_match_reference(void) {
     test_rng = 31;
     ctx_case k;
@@ -532,6 +555,7 @@ static void test_bad_source_count_refused(void) {
 
 /* "contexts" runs only the integer tests (the -O0 build). */
 int main(int argc, char **argv) {
+    RUN_TEST(transpose_matches_reference);
     RUN_TEST(contexts_match_reference);
     RUN_TEST(contexts_golden_hash);
     if (argc > 1 && !strcmp(argv[1], "contexts")) {

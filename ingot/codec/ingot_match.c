@@ -14,6 +14,12 @@
 #include <stdlib.h>
 #include <string.h>
 
+#if defined(__ARM_NEON)
+#include <arm_neon.h>
+#elif defined(__SSE2__)
+#include <emmintrin.h>
+#endif
+
 #include "ingot/core/ingot_error.h"
 #include "ingot/core/ingot_hash.h"
 
@@ -457,13 +463,70 @@ static int decode_side(const uint8_t *in, uint64_t avail, uint64_t table_bytes,
     return rc;
 }
 
+/* One 8 x 8 tile: rows r..r+7, columns c..c+7 of in (row length cols) to out (row length rows). */
+#if defined(__ARM_NEON)
+static void transpose8(const uint16_t *in, uint64_t cols, uint16_t *out, uint64_t rows) {
+    uint16x8_t a[8];
+    for (int k = 0; k < 8; k++)
+        a[k] = vld1q_u16(in + (uint64_t)k * cols);
+    uint16x8x2_t t0 = vtrnq_u16(a[0], a[1]), t1 = vtrnq_u16(a[2], a[3]);
+    uint16x8x2_t t2 = vtrnq_u16(a[4], a[5]), t3 = vtrnq_u16(a[6], a[7]);
+    uint32x4x2_t u0 = vtrnq_u32(vreinterpretq_u32_u16(t0.val[0]), vreinterpretq_u32_u16(t1.val[0]));
+    uint32x4x2_t u1 = vtrnq_u32(vreinterpretq_u32_u16(t0.val[1]), vreinterpretq_u32_u16(t1.val[1]));
+    uint32x4x2_t u2 = vtrnq_u32(vreinterpretq_u32_u16(t2.val[0]), vreinterpretq_u32_u16(t3.val[0]));
+    uint32x4x2_t u3 = vtrnq_u32(vreinterpretq_u32_u16(t2.val[1]), vreinterpretq_u32_u16(t3.val[1]));
+    uint32x4_t lo[4] = {u0.val[0], u1.val[0], u0.val[1], u1.val[1]};
+    uint32x4_t hi[4] = {u2.val[0], u3.val[0], u2.val[1], u3.val[1]};
+    for (int k = 0; k < 4; k++) {
+        uint64x2_t l = vreinterpretq_u64_u32(lo[k]), h = vreinterpretq_u64_u32(hi[k]);
+        vst1q_u16(out + (uint64_t)k * rows,
+                  vreinterpretq_u16_u64(vcombine_u64(vget_low_u64(l), vget_low_u64(h))));
+        vst1q_u16(out + (uint64_t)(k + 4) * rows,
+                  vreinterpretq_u16_u64(vcombine_u64(vget_high_u64(l), vget_high_u64(h))));
+    }
+}
+#elif defined(__SSE2__)
+static void transpose8(const uint16_t *in, uint64_t cols, uint16_t *out, uint64_t rows) {
+    __m128i a[8], b[8], c[8];
+    for (int k = 0; k < 8; k++)
+        a[k] = _mm_loadu_si128((const __m128i *)(const void *)(in + (uint64_t)k * cols));
+    for (int k = 0; k < 4; k++) {
+        b[2 * k] = _mm_unpacklo_epi16(a[2 * k], a[2 * k + 1]);
+        b[2 * k + 1] = _mm_unpackhi_epi16(a[2 * k], a[2 * k + 1]);
+    }
+    for (int k = 0; k < 2; k++) {
+        c[4 * k] = _mm_unpacklo_epi32(b[4 * k], b[4 * k + 2]);
+        c[4 * k + 1] = _mm_unpackhi_epi32(b[4 * k], b[4 * k + 2]);
+        c[4 * k + 2] = _mm_unpacklo_epi32(b[4 * k + 1], b[4 * k + 3]);
+        c[4 * k + 3] = _mm_unpackhi_epi32(b[4 * k + 1], b[4 * k + 3]);
+    }
+    for (int k = 0; k < 4; k++) {
+        _mm_storeu_si128((__m128i *)(void *)(out + (uint64_t)(2 * k) * rows),
+                         _mm_unpacklo_epi64(c[k], c[k + 4]));
+        _mm_storeu_si128((__m128i *)(void *)(out + (uint64_t)(2 * k + 1) * rows),
+                         _mm_unpackhi_epi64(c[k], c[k + 4]));
+    }
+}
+#else
+static void transpose8(const uint16_t *in, uint64_t cols, uint16_t *out, uint64_t rows) {
+    for (uint64_t i = 0; i < 8; i++)
+        for (uint64_t j = 0; j < 8; j++)
+            out[j * rows + i] = in[i * cols + j];
+}
+#endif
+
+/* 64 x 64 tiles of 8 x 8 kernels; the ragged edge element by element. */
 void ingot_match_transpose(const uint16_t *in, uint64_t rows, uint64_t cols, uint16_t *out) {
     enum { TILE = 64 };
-    for (uint64_t r0 = 0; r0 < rows; r0 += TILE)
-        for (uint64_t c0 = 0; c0 < cols; c0 += TILE)
-            for (uint64_t i = r0; i < rows && i < r0 + TILE; i++)
-                for (uint64_t j = c0; j < cols && j < c0 + TILE; j++)
-                    out[j * rows + i] = in[i * cols + j];
+    uint64_t rows8 = rows & ~(uint64_t)7, cols8 = cols & ~(uint64_t)7;
+    for (uint64_t r0 = 0; r0 < rows8; r0 += TILE)
+        for (uint64_t c0 = 0; c0 < cols8; c0 += TILE)
+            for (uint64_t i = r0; i < rows8 && i < r0 + TILE; i += 8)
+                for (uint64_t j = c0; j < cols8 && j < c0 + TILE; j += 8)
+                    transpose8(in + i * cols + j, cols, out + j * rows + i, rows);
+    for (uint64_t i = 0; i < rows; i++)
+        for (uint64_t j = i < rows8 ? cols8 : 0; j < cols; j++)
+            out[j * rows + i] = in[i * cols + j];
 }
 
 /* ---- Decoder ---- */
