@@ -37,7 +37,7 @@
  * PTX symbols emitted (for embedding into ../cuda/fc_cuda_ptx.h):
  *   FC_PTX_MOE_ROUTING -> kernels
  *     fc_moe_router_topk, fc_moe_router_topk_nx, fc_moe_router_topk_rank,
- *     fc_moe_weighted_add, fc_moe_shared_gate
+ *     fc_moe_weighted_add, fc_moe_shared_gate, fc_moe_topk_rescale
  *
  * Kepler notes: pure fp32; single-block reductions via shared memory (no
  * __shfl). Top-k selection is a serial selection sort on thread 0 — k=8 and
@@ -470,6 +470,33 @@ __global__ void fc_moe_shared_gate(float *shexp_out, float gate_logit,
         float sgate = 1.0f / (1.0f + expf(-gate_logit));
         shexp_out[i] *= sgate;
     }
+}
+
+/*
+ * Per-token top-k reweighting ("Watch Your Norms", Ebing & Glavaš, EMNLP 2026,
+ * arXiv 2612.13386, Eq. 4 token alpha): top_wt [ntok][k] as a router left it
+ * (renormalized over its k experts, times expert_weights_scale, slots in
+ * probability order) becomes renormalized over the first k_norm slots:
+ *   w_i <- expert_weights_scale * w_i / sum_{j < k_norm} w_j
+ * = expert_weights_scale * p_i / (p_0 + .. + p_{k_norm-1}). With k_norm = the
+ * trained top-k this is alpha = P_k / P_k_norm times the renormalized
+ * weights: > 1 when running more experts than trained, < 1 when fewer.
+ * k_norm <= k. One block per token, 32 threads; thread 0 sums in slot order.
+ */
+__global__ void fc_moe_topk_rescale(float *top_wt, int k, int k_norm,
+                                    float expert_weights_scale) {
+    __shared__ float sf;
+    float *tw = top_wt + (size_t)blockIdx.x * k;
+    int tid = threadIdx.x;
+    if (tid == 0) {
+        float s = 0.0f;
+        for (int j = 0; j < k_norm; j++)
+            s += tw[j];
+        sf = s > 0.0f ? expert_weights_scale / s : 0.0f;
+    }
+    __syncthreads();
+    if (tid < k)
+        tw[tid] *= sf;
 }
 
 } /* extern "C" */

@@ -1064,6 +1064,16 @@ void fc_moe_router_topk_nx_block_ctx(fc_cuda_ctx *ctx, fc_buffer *logits,
                                      int n_expert, int k,
                                      float expert_weights_scale, int ntok);
 
+/* Per-token reweighting of a router's top_wt [ntok][k] (slots in probability
+ * order, renormalized over k): w_i <- expert_weights_scale * w_i / sum of the
+ * first k_norm slots, i.e. renormalized over the top k_norm instead of k
+ * ("Watch Your Norms", arXiv 2612.13386, Eq. 4 token alpha, with k_norm = the
+ * trained top-k). 1 <= k_norm <= k <= 32. Returns 0 on launch, -1 when the
+ * kernel is missing (an older PTX) or an argument is out of range. */
+int fc_moe_topk_rescale_nx_ctx(fc_cuda_ctx *ctx, fc_buffer *top_wt, int k,
+                               int k_norm, float expert_weights_scale, int ntok);
+int fc_moe_topk_rescale_available_ctx(fc_cuda_ctx *ctx);
+
 /* Batched grouped gate+up SwiGLU: x [ntok][cols], top_idx [ntok][k],
  * hid [ntok][k*ff]. gguf_quant and the fail-closed contract are exactly
  * fc_moe_gateup_ctx's; per token the result is bit-exact with it. */

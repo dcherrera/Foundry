@@ -574,6 +574,7 @@ struct fc_cuda_ctx {
     CUfunction kern_rope_nx;            /* rope.ptx */
     CUfunction kern_moe_router_topk_nx; /* moe_routing.ptx */
     CUfunction kern_moe_router_topk_rank; /* moe_routing.ptx */
+    CUfunction kern_moe_topk_rescale;     /* moe_routing.ptx, optional */
     CUfunction kern_moe_gateup_q3k_nx;  /* moe_expert_group.ptx */
     CUfunction kern_moe_down_q3k_nx;
     CUfunction kern_moe_down_q4k_nx;
@@ -1154,6 +1155,9 @@ static void fc_ctx_load_kernels(fc_cuda_ctx *ctx)
                                moe_names, moe_funcs, 5) != 0)
             fprintf(stderr, "[fc_cuda] MoE routing PTX load failed "
                     "(kernels unavailable)\n");
+        else if (p_cuModuleGetFunction(&ctx->kern_moe_topk_rescale, ctx->mod_moe,
+                                       "fc_moe_topk_rescale") != CUDA_SUCCESS)
+            ctx->kern_moe_topk_rescale = NULL;   /* optional: an older PTX lacks it */
     }
     {
         const char *grp_names[] = { "fc_moe_gateup_q3k",
@@ -5179,6 +5183,34 @@ void fc_moe_router_topk_nx_ctx(fc_cuda_ctx *ctx, fc_buffer *logits,
     if (err != CUDA_SUCCESS)
         fprintf(stderr, "[fc_cuda] moe_router_topk_rank launch failed: %d\n",
                 err);
+}
+
+int fc_moe_topk_rescale_available_ctx(fc_cuda_ctx *ctx)
+{
+    return ctx && ctx->kern_moe_topk_rescale != NULL;
+}
+
+int fc_moe_topk_rescale_nx_ctx(fc_cuda_ctx *ctx, fc_buffer *top_wt, int k,
+                               int k_norm, float expert_weights_scale, int ntok)
+{
+    if (!fc_cuda_ctx_available(ctx) || !ctx->kern_moe_topk_rescale || !top_wt ||
+        ntok <= 0 || k < 1 || k > 32 || k_norm < 1 || k_norm > k)
+        return -1;
+    if (fc_ctx_enter(ctx) != 0)
+        return -1;
+    void *args[] = { &top_wt->dptr, &k, &k_norm, &expert_weights_scale };
+    CUresult err = fcw_cuLaunchKernel(
+        ctx->kern_moe_topk_rescale,
+        (unsigned int)ntok, 1, 1,               /* one block per token */
+        32, 1, 1,
+        0, ctx->stream, args, NULL
+    );
+    fc_ctx_leave();
+    if (err != CUDA_SUCCESS) {
+        fprintf(stderr, "[fc_cuda] moe_topk_rescale launch failed: %d\n", err);
+        return -1;
+    }
+    return 0;
 }
 
 /* Largest token count at which the batched Q8_0 MoE kernels use __ldg weight
