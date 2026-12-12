@@ -72,6 +72,9 @@ int ingot_fc_decode(ingot_fc *k, const ingot_entry *e, const uint8_t *payload, u
 int ingot_fc_decode_to_host(ingot_fc *k, const ingot_entry *e, const uint8_t *payload,
                             uint64_t size, uint8_t *dst);
 
+/** Free the device scratch _to_host keeps between calls (the next call allocates it again). */
+void ingot_fc_trim(ingot_fc *k);
+
 /** Time spent in ingot_fc_decode / _to_host since ingot_fc_open, by phase (wall seconds). */
 typedef struct {
     uint64_t tensors;      /* decoded on the die */

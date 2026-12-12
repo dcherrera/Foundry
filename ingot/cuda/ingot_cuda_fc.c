@@ -104,6 +104,17 @@ void ingot_fc_get_stats(const ingot_fc *k, ingot_fc_stats *out) {
         *out = k->stats;
 }
 
+void ingot_fc_trim(ingot_fc *k) {
+    if (!k)
+        return;
+    scratch *all[3] = {&k->image, &k->status, &k->out};
+    for (int i = 0; i < 3; i++) {
+        fc_buffer_free(all[i]->b);
+        all[i]->b = NULL;
+        all[i]->cap = 0;
+    }
+}
+
 /* s holds at least n bytes (contents not kept). 0 or -INGOT_ENOMEM. */
 static int scratch_fit(fc_cuda_ctx *ctx, scratch *s, size_t n) {
     if (s->b && s->cap >= n)
