@@ -22,6 +22,7 @@
 #include "lib/test.h"
 #include "cuda/fc_cuda.h"
 
+#include <math.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -182,6 +183,69 @@ static void test_qwen36_shape_under_budget(void)
     ASSERT_TRUE(rank < ROUTER_BUDGET_US);
 }
 
+/* Router + fc_moe_topk_rescale vs a double host reference of the probabilities: w_i must equal
+ * scale * p_i / (sum of the top k_norm p) within 1e-5 relative. With check_k_norm != k_norm the
+ * reference is the wrong one (the red case): it must then MISS the tolerance somewhere. */
+static int rescale_matches_host(int k, int k_norm, int check_k_norm, int ntok)
+{
+    const int ne = 256;
+    const float scale = 1.0f;
+    size_t nl = (size_t)ntok * ne, nk = (size_t)ntok * k;
+    float *x = malloc(nl * sizeof(float));
+    int *ti = malloc(nk * sizeof(int));
+    float *tw = malloc(nk * sizeof(float));
+    int ok = x && ti && tw, all_close = 1;
+    if (ok) {
+        fill_logits(x, nl, 0);
+        fc_buffer *blg = fc_buffer_from_ptr(x, nl * sizeof(float));
+        fc_buffer *bti = fc_buffer_alloc(nk * sizeof(int));
+        fc_buffer *btw = fc_buffer_alloc(nk * sizeof(float));
+        ok = blg && bti && btw;
+        if (ok) {
+            fc_moe_router_topk_nx_ctx(fc_default_ctx(), blg, bti, btw, ne, k, scale, ntok);
+            ok = fc_moe_topk_rescale_nx_ctx(fc_default_ctx(), btw, k, k_norm, scale, ntok) == 0;
+            fc_buffer_to_cpu(bti, ti);
+            fc_buffer_to_cpu(btw, tw);
+        }
+        fc_buffer_free(blg);
+        fc_buffer_free(bti);
+        fc_buffer_free(btw);
+    }
+    for (int t = 0; ok && t < ntok; t++) {
+        const float *xt = x + (size_t)t * ne;
+        double mx = xt[0], sum = 0.0, mass = 0.0;
+        for (int e = 1; e < ne; e++)
+            mx = xt[e] > mx ? xt[e] : mx;
+        for (int e = 0; e < ne; e++)
+            sum += exp((double)xt[e] - mx);
+        for (int j = 0; j < check_k_norm; j++)
+            mass += exp((double)xt[ti[(size_t)t * k + j]] - mx) / sum;
+        for (int j = 0; j < k; j++) {
+            const double p = exp((double)xt[ti[(size_t)t * k + j]] - mx) / sum;
+            const double want = scale * p / mass, got = tw[(size_t)t * k + j];
+            if (fabs(got - want) > 1e-5 * fabs(want))
+                all_close = 0;
+        }
+    }
+    free(x); free(ti); free(tw);
+    return ok ? all_close : -1;
+}
+
+static void test_topk_rescale_matches_host(void)
+{
+    static const int ks[] = { 8, 12, 16, 32 };
+    for (size_t i = 0; i < sizeof(ks) / sizeof(ks[0]); i++) {
+        ASSERT_INT_EQ(rescale_matches_host(ks[i], 8, 8, 1), 1);
+        ASSERT_INT_EQ(rescale_matches_host(ks[i], 8, 8, 37), 1);
+        ASSERT_INT_EQ(rescale_matches_host(ks[i], 4, 4, 5), 1);
+    }
+    /* red: renormalized over k = 16 is NOT the k_norm = 8 weighting, and the reverse */
+    ASSERT_INT_EQ(rescale_matches_host(16, 16, 8, 5), 0);
+    ASSERT_INT_EQ(rescale_matches_host(16, 8, 16, 5), 0);
+    /* a missing buffer or k_norm > k refuses */
+    ASSERT_INT_EQ(fc_moe_topk_rescale_nx_ctx(fc_default_ctx(), NULL, 16, 8, 1.0f, 1), -1);
+}
+
 int main(void)
 {
     printf("MoE Rank Router Tests\n");
@@ -193,6 +257,7 @@ int main(void)
     RUN_TEST(rank_matches_block_all_shapes);
     RUN_TEST(rank_matches_block_many_tokens);
     RUN_TEST(qwen36_shape_under_budget);
+    RUN_TEST(topk_rescale_matches_host);
     fc_free();
     TEST_REPORT();
     return __ft_failed > 0 ? 1 : 0;
