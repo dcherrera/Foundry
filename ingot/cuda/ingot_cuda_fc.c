@@ -135,11 +135,16 @@ static void stage_wait(ingot_fc *k, int i) {
     k->staged[i] = 0;
 }
 
-/* Host bytes to dst (device) through the two pinned buffers: the memcpy of a chunk overlaps
- * the DMA of the one before. Queued on the die's stream (ordered before later launches). */
-static int put(ingot_fc *k, fc_buffer *dst, const uint8_t *src, size_t n) {
+/* Host bytes to dst (device) at byte at, through the two pinned buffers: the memcpy of a chunk
+ * overlaps the DMA of the one before. Queued on the die's stream (ordered before later launches). */
+static int put(ingot_fc *k, fc_buffer *dst, size_t at, const uint8_t *src, size_t n) {
     if (!stage_ready(k)) {
-        fc_buffer_from_cpu_n(dst, src, n);
+        fc_buffer *v = at ? fc_buffer_offset_view(dst, at) : dst;
+        if (!v)
+            return -INGOT_EIO;
+        fc_buffer_from_cpu_n(v, src, n);
+        if (at)
+            fc_buffer_free_view(v);
         return 0;
     }
     for (size_t off = 0, c = 0; off < n; off += STAGE_BYTES, c++) {
@@ -147,7 +152,7 @@ static int put(ingot_fc *k, fc_buffer *dst, const uint8_t *src, size_t n) {
         const size_t len = n - off < STAGE_BYTES ? n - off : STAGE_BYTES;
         stage_wait(k, i);
         memcpy(k->stage[i], src + off, len);
-        fc_buffer *v = fc_buffer_offset_view(dst, off);
+        fc_buffer *v = fc_buffer_offset_view(dst, at + off);
         const int rc = v ? fc_buffer_from_cpu_n_async(v, k->stage[i], len) : -1;
         fc_buffer_free_view(v);
         if (rc || fc_event_record_ctx(k->ctx, k->ev[i]))
@@ -210,8 +215,8 @@ static fc_buffer *device_copy(fc_cuda_ctx *ctx, const void *src, size_t bytes, u
     return b;
 }
 
-/* Decode e into out (device): the image through the pinned staging, one launch. Waits for the
- * die; checks every block's end state. */
+/* Decode e into out (device): the image through the pinned staging (its block area straight from
+ * the payload), one launch. Waits for the die; checks every block's end state. */
 static int decode_into(ingot_fc *k, const ingot_entry *e, const uint8_t *payload, uint64_t size,
                        fc_buffer *out) {
     const int q8 = (int)e->dtype == INGOT_DTYPE_GGML + 8 && e->mode == INGOT_MODE_QUANT;
@@ -221,7 +226,7 @@ static int decode_into(ingot_fc *k, const ingot_entry *e, const uint8_t *payload
         return -INGOT_EUNSUPPORTED;
     const double t0 = now_s();
     ingot_cuda_image img;
-    int rc = ingot_cuda_image_build(e, payload, size, &img);
+    int rc = ingot_cuda_image_build_ref(e, payload, size, &img);
     if (rc)
         return rc;
     const double t1 = now_s();
@@ -239,7 +244,10 @@ static int decode_into(ingot_fc *k, const ingot_entry *e, const uint8_t *payload
         rc = k->params ? 0 : -INGOT_ENOMEM;
     }
     if (!rc)
-        rc = put(k, k->image.b, img.image, img.image_bytes);
+        rc = put(k, k->image.b, 0, img.area_src, (size_t)img.area_bytes);
+    if (!rc)
+        rc = put(k, k->image.b, (size_t)img.area_bytes, img.image + img.area_bytes,
+                 img.image_bytes - (size_t)img.area_bytes);
     if (!rc) {
         t2 = now_s();
         memset(st, 0, status_bytes);

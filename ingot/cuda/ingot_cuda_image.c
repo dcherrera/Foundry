@@ -135,9 +135,16 @@ static int image_alloc(ingot_cuda_image *img, const section_sizes *s, uint64_t *
         at[i] = total;
         total = align_up(total + sizes[i], SECTION_ALIGN);
     }
-    img->image = calloc(1, (size_t)total);
     img->image_bytes = (size_t)total;
-    return img->image ? 0 : -INGOT_ENOMEM;
+    if (!img->area_src) {
+        img->image = calloc(1, (size_t)total);
+        return img->image ? 0 : -INGOT_ENOMEM;
+    }
+    img->image = malloc((size_t)total); /* by reference: the area's pages stay untouched */
+    if (!img->image)
+        return -INGOT_ENOMEM;
+    memset(img->image + s->area, 0, (size_t)(total - s->area));
+    return 0;
 }
 
 /* Common part: copy the block area, write the tables, set the shared params. */
@@ -147,7 +154,11 @@ static int image_common(ingot_cuda_image *img, const uint8_t *payload, uint64_t 
     int rc = image_alloc(img, s, at);
     if (rc)
         return rc;
-    memcpy(img->image + at[0], payload + prefix, (size_t)(size - prefix));
+    if (img->area_src)
+        img->area_src = payload + prefix;
+    else
+        memcpy(img->image + at[0], payload + prefix, (size_t)(size - prefix));
+    img->area_bytes = size - prefix;
     tables_image_write(tl, img->image + at[1], img->image + at[2]);
     img->params.area = at[0];
     img->params.table_offsets = at[1];
@@ -433,11 +444,13 @@ static int validate_with_codec(const ingot_entry *e, const uint8_t *payload, uin
     return rc;
 }
 
-int ingot_cuda_image_build(const ingot_entry *e, const uint8_t *payload, uint64_t size,
-                           ingot_cuda_image *out) {
+/* by_ref: leave the area to the caller (image_alloc and image_common read area_src as the flag). */
+static int image_build(const ingot_entry *e, const uint8_t *payload, uint64_t size, int by_ref,
+                       ingot_cuda_image *out) {
     if (!e || !payload || !out)
         return -INGOT_EINVAL;
     memset(out, 0, sizeof(*out));
+    out->area_src = by_ref ? payload : NULL;
     uint64_t rows = 0, cols = 0;
     ingot_entry_rows_cols(e, &rows, &cols);
     const int bf16 = e->dtype == INGOT_DTYPE_BF16 &&
@@ -471,6 +484,16 @@ int ingot_cuda_image_build(const ingot_entry *e, const uint8_t *payload, uint64_
     if (rc)
         ingot_cuda_image_free(out);
     return rc;
+}
+
+int ingot_cuda_image_build(const ingot_entry *e, const uint8_t *payload, uint64_t size,
+                           ingot_cuda_image *out) {
+    return image_build(e, payload, size, 0, out);
+}
+
+int ingot_cuda_image_build_ref(const ingot_entry *e, const uint8_t *payload, uint64_t size,
+                               ingot_cuda_image *out) {
+    return image_build(e, payload, size, 1, out);
 }
 
 void ingot_cuda_image_free(ingot_cuda_image *img) {

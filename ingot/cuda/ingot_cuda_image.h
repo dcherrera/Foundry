@@ -51,6 +51,8 @@ typedef struct {
     int self_source;            /* a self source: the output must be stored (later rows read it) */
     uint64_t table_bytes;       /* lookup images (device memory beyond the payload) */
     uint64_t side_bytes;        /* unit records and partner lists */
+    const uint8_t *area_src;    /* the payload's block area: image bytes [0, area_bytes) */
+    uint64_t area_bytes;
 } ingot_cuda_image;
 
 /**
@@ -68,6 +70,16 @@ typedef struct {
  */
 int ingot_cuda_image_build(const ingot_entry *e, const uint8_t *payload, uint64_t size,
                            ingot_cuda_image *out);
+
+/**
+ * As ingot_cuda_image_build, but the block area is not copied: image bytes [0, area_bytes) are
+ * left unset (untouched memory) for the caller to copy from area_src straight to the device, so a
+ * load reads the payload once. Every other image byte is as ingot_cuda_image_build writes it.
+ *
+ * Thread-safe: yes   Reentrant: yes   Signal-safe: no
+ */
+int ingot_cuda_image_build_ref(const ingot_entry *e, const uint8_t *payload, uint64_t size,
+                               ingot_cuda_image *out);
 
 /**
  * Free (a zeroed image is a no-op).

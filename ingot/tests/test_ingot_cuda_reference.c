@@ -6,7 +6,8 @@
  *         (partner term over every BF16 value and shift, buckets at every threshold edge, table
  *         lookups over every slot), and the device image decoded by the CPU reference of the
  *         kernels against the codec's decoder on every case (bit-identical, status clean), the
- *         matvec close to a double dot and identical across runs, a corrupt block flagged.
+ *         matvec close to a double dot and identical across runs, a corrupt block flagged, and
+ *         the by-reference image (block area left to the caller) equal to the copied one.
  *
  * Red: build with -DINGOT_CUDA_RED_BUCKET (bucket off by one at equality) and the bucket test
  * must fail.
@@ -297,6 +298,40 @@ static void test_q8_reference_decodes_and_matvec(void) {
     case_free(&k);
 }
 
+/* The by-reference image with its area filled from area_src is the copied image, byte for byte,
+ * with the same params, on every case and a Q8_0 one. */
+static void build_ref_case(const cuda_case *k) {
+    ingot_cuda_image a, b;
+    ASSERT_INT_EQ(0, ingot_cuda_image_build(&k->e, k->payload, k->size, &a));
+    ASSERT_INT_EQ(0, ingot_cuda_image_build_ref(&k->e, k->payload, k->size, &b));
+    ASSERT_TRUE(a.area_src == NULL && b.area_src >= k->payload &&
+                b.area_src + b.area_bytes == k->payload + k->size);
+    ASSERT_TRUE(a.image_bytes == b.image_bytes && a.area_bytes == b.area_bytes);
+    memcpy(b.image, b.area_src, (size_t)b.area_bytes);
+    int same = !memcmp(a.image, b.image, a.image_bytes) &&
+               !memcmp(&a.params, &b.params, sizeof(a.params));
+    printf("    %-16s area %llu of %llu image bytes  %s\n", k->name,
+           (unsigned long long)b.area_bytes, (unsigned long long)b.image_bytes,
+           same ? "identical" : "DIFFERENT");
+    ASSERT_TRUE(same);
+    ingot_cuda_image_free(&a);
+    ingot_cuda_image_free(&b);
+}
+
+static void test_image_build_ref_matches_build(void) {
+    for (int i = 0; i < CASE_COUNT; i++) {
+        cuda_case k;
+        case_build(&k, i);
+        build_ref_case(&k);
+        case_free(&k);
+    }
+    cuda_case q;
+    test_rng = 0x5EED0101ull;
+    case_q8(&q, "q8", 300, 2048);
+    build_ref_case(&q);
+    case_free(&q);
+}
+
 int main(void) {
     RUN_TEST(partner_term_matches_codec);
     RUN_TEST(bucket_matches_thresholds);
@@ -308,6 +343,7 @@ int main(void) {
     RUN_TEST(corrupt_block_is_flagged);
     RUN_TEST(q8_scale_matches_codec);
     RUN_TEST(q8_reference_decodes_and_matvec);
+    RUN_TEST(image_build_ref_matches_build);
     TEST_REPORT();
     return __ft_failed > 0 ? 1 : 0;
 }

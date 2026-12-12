@@ -77,8 +77,8 @@ typedef struct {
     uint64_t tensors;      /* decoded on the die */
     uint64_t coded_bytes;  /* their payloads */
     uint64_t source_bytes; /* their decoded bytes */
-    double build_s;        /* checking the payload and laying out the image (reads the payload) */
-    double put_s;          /* queuing the image's copy to the die */
+    double build_s;        /* checking the payload and laying out the image's tables */
+    double put_s;          /* queuing the image's copy to the die (reads the block area) */
     double kernel_s;       /* the copy's tail and the decode launch, to the die's sync */
     double get_s;          /* copying the decoded tensor back (_to_host only) */
 } ingot_fc_stats;
