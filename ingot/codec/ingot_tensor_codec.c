@@ -10,6 +10,7 @@
  */
 #include "ingot_tensor_codec.h"
 
+#include <stdatomic.h>
 #include <stdlib.h>
 
 #include "ingot/codec/ingot_delta.h"
@@ -221,25 +222,28 @@ void ingot_tensor_decoder_close(ingot_tensor_decoder *d) {
     free(d);
 }
 
+/* An opened job: its decoder, block area and result (set by any of its items). */
 typedef struct {
-    const ingot_tensor_decoder *dec;
+    ingot_payload_job *job;
+    ingot_tensor_decoder *dec;
     ingot_block_area area;
-    const uint8_t *base;
-    uint8_t *out;
-} payload_job;
+    int serial; /* decoded whole, in block order, by one worker */
+    atomic_int rc;
+} open_job;
 
-static int payload_block(void *ctx, size_t b) {
-    payload_job *job = ctx;
-    ingot_block_view v;
-    uint64_t lo = 0, hi = 0;
-    int rc = ingot_block_view_get(&job->area, b, &v);
-    ingot_tensor_decoder_range(job->dec, b, &lo, &hi);
-    return rc ? rc
-              : ingot_tensor_decoder_block(job->dec, b, &v, job->base ? job->base + lo : NULL,
-                                           job->out + lo);
-}
+/* A unit of work: block `block` of a job, or (SERIAL_ALL) every block of a serial job in order. */
+#define SERIAL_ALL SIZE_MAX
+typedef struct {
+    open_job *job;
+    size_t block;
+} work_item;
 
-/* Bind every partner a predict payload names. */
+typedef struct {
+    open_job *jobs;
+    work_item *items;
+} payloads_ctx;
+
+/* Bind every partner a predict or match payload names. */
 static int bind_partners(ingot_tensor_decoder *d, const ingot_partner_data *partners) {
     uint32_t n = ingot_tensor_decoder_partners(d, NULL);
     if (n && !partners)
@@ -250,34 +254,112 @@ static int bind_partners(ingot_tensor_decoder *d, const ingot_partner_data *part
     return rc;
 }
 
+static int open_payload(void *ctx, size_t i) {
+    open_job *o = &((payloads_ctx *)ctx)->jobs[i];
+    ingot_payload_job *j = o->job;
+    uint64_t frame_prefix = 0, frame_blocks = 0, skip = 0, at = 0;
+    int rc = j->entry && j->payload && j->out ? 0 : -INGOT_EINVAL;
+    if (!rc && j->framed) {
+        rc = j->size < INGOT_PAYLOAD_FRAME_BYTES ? -INGOT_EFORMAT : 0;
+        frame_prefix = rc ? 0 : ingot_load_u64(j->payload);
+        frame_blocks = rc ? 0 : ingot_load_u64(j->payload + 8);
+        skip = INGOT_PAYLOAD_FRAME_BYTES;
+    }
+    if (!rc)
+        rc = ingot_tensor_decoder_open(j->entry, j->payload + skip, j->size - skip, &o->dec, &at);
+    if (!rc && j->framed && (frame_prefix != skip + at ||
+                             frame_blocks != ingot_tensor_decoder_blocks(o->dec)))
+        rc = -INGOT_EFORMAT;
+    if (!rc)
+        rc = bind_partners(o->dec, j->partners);
+    if (!rc)
+        rc = ingot_block_area_open(j->payload + skip + at, j->size - skip - at,
+                                   ingot_tensor_decoder_blocks(o->dec), &o->area);
+    if (!rc)
+        o->serial = ingot_tensor_decoder_serial(o->dec);
+    j->rc = rc;
+    return 0;
+}
+
+static int decode_block(const open_job *o, size_t b) {
+    ingot_block_view v;
+    uint64_t lo = 0, hi = 0;
+    int rc = ingot_block_view_get(&o->area, b, &v);
+    ingot_tensor_decoder_range(o->dec, b, &lo, &hi);
+    return rc ? rc
+              : ingot_tensor_decoder_block(o->dec, b, &v, o->job->base ? o->job->base + lo : NULL,
+                                           o->job->out + lo);
+}
+
+/* A failed block marks its job only, so the other jobs still finish. */
+static int run_item(void *ctx, size_t i) {
+    const work_item *w = &((payloads_ctx *)ctx)->items[i];
+    size_t first = w->block == SERIAL_ALL ? 0 : w->block;
+    size_t last = w->block == SERIAL_ALL ? ingot_tensor_decoder_blocks(w->job->dec) : first + 1;
+    int rc = 0;
+    for (size_t b = first; !rc && b < last; b++)
+        rc = decode_block(w->job, b);
+    if (rc) /* any failure is enough */
+        atomic_store(&w->job->rc, rc);
+    return 0;
+}
+
+int ingot_tensor_decode_payloads(ingot_payload_job *jobs, size_t n, int threads) {
+    if (!jobs && n)
+        return -INGOT_EINVAL;
+    payloads_ctx ctx = {calloc(n ? n : 1, sizeof(open_job)), NULL};
+    int rc = ctx.jobs ? 0 : -INGOT_ENOMEM;
+    for (size_t i = 0; !rc && i < n; i++) {
+        ctx.jobs[i].job = &jobs[i];
+        atomic_init(&ctx.jobs[i].rc, 0);
+    }
+    if (!rc)
+        rc = ingot_parallel_for(n, threads, open_payload, &ctx);
+    /* Serial jobs first, largest first: the longest single items start before the blocks. */
+    size_t items = 0, serial = 0;
+    for (size_t i = 0; !rc && i < n; i++)
+        if (!jobs[i].rc) {
+            items += ctx.jobs[i].serial ? 1 : ingot_tensor_decoder_blocks(ctx.jobs[i].dec);
+            serial += ctx.jobs[i].serial ? 1 : 0;
+        }
+    if (!rc && !(ctx.items = malloc((items ? items : 1) * sizeof(*ctx.items))))
+        rc = -INGOT_ENOMEM;
+    size_t k = 0, s = 0;
+    for (size_t i = 0; !rc && i < n; i++) {
+        open_job *o = &ctx.jobs[i];
+        if (jobs[i].rc)
+            continue;
+        if (o->serial) {
+            size_t at = s++;
+            while (at && ctx.items[at - 1].job->job->entry->source_size < jobs[i].entry->source_size) {
+                ctx.items[at] = ctx.items[at - 1];
+                at--;
+            }
+            ctx.items[at] = (work_item){o, SERIAL_ALL};
+            continue;
+        }
+        for (size_t b = 0; b < ingot_tensor_decoder_blocks(o->dec); b++)
+            ctx.items[serial + k++] = (work_item){o, b};
+    }
+    if (!rc)
+        rc = ingot_parallel_for(items, threads, run_item, &ctx);
+    for (size_t i = 0; ctx.jobs && i < n; i++) {
+        ingot_tensor_decoder_close(ctx.jobs[i].dec);
+        if (!jobs[i].rc)
+            jobs[i].rc = atomic_load(&ctx.jobs[i].rc);
+    }
+    for (size_t i = 0; !rc && i < n; i++)
+        rc = jobs[i].rc;
+    free(ctx.items);
+    free(ctx.jobs);
+    return rc;
+}
+
 int ingot_tensor_decode_payload(const ingot_entry *e, const uint8_t *payload, uint64_t size,
                                 int framed, const uint8_t *base,
                                 const ingot_partner_data *partners, int threads, uint8_t *out) {
     if (!e || !payload || !out)
         return -INGOT_EINVAL;
-    uint64_t frame_prefix = 0, frame_blocks = 0, skip = 0;
-    if (framed) {
-        if (size < INGOT_PAYLOAD_FRAME_BYTES)
-            return -INGOT_EFORMAT;
-        frame_prefix = ingot_load_u64(payload);
-        frame_blocks = ingot_load_u64(payload + 8);
-        skip = INGOT_PAYLOAD_FRAME_BYTES;
-    }
-    ingot_tensor_decoder *d = NULL;
-    uint64_t at = 0;
-    int rc = ingot_tensor_decoder_open(e, payload + skip, size - skip, &d, &at);
-    if (!rc && framed && (frame_prefix != skip + at ||
-                          frame_blocks != ingot_tensor_decoder_blocks(d)))
-        rc = -INGOT_EFORMAT;
-    if (!rc)
-        rc = bind_partners(d, partners);
-    payload_job job = {.dec = d, .base = base, .out = out};
-    if (!rc)
-        rc = ingot_block_area_open(payload + skip + at, size - skip - at,
-                                   ingot_tensor_decoder_blocks(d), &job.area);
-    if (!rc)
-        rc = ingot_parallel_for(ingot_tensor_decoder_blocks(d),
-                                ingot_tensor_decoder_serial(d) ? 1 : threads, payload_block, &job);
-    ingot_tensor_decoder_close(d);
-    return rc;
+    ingot_payload_job job = {e, payload, size, framed, base, partners, out, 0};
+    return ingot_tensor_decode_payloads(&job, 1, threads);
 }

@@ -126,6 +126,31 @@ int ingot_tensor_decode_payload(const ingot_entry *e, const uint8_t *payload, ui
                                 int framed, const uint8_t *base,
                                 const ingot_partner_data *partners, int threads, uint8_t *out);
 
+/** One payload of ingot_tensor_decode_payloads: the arguments of ingot_tensor_decode_payload. */
+typedef struct {
+    const ingot_entry *entry;
+    const uint8_t *payload;
+    uint64_t size;
+    int framed;
+    const uint8_t *base;
+    const ingot_partner_data *partners;
+    uint8_t *out;
+    int rc; /* out: this payload's result */
+} ingot_payload_job;
+
+/**
+ * Decode several independent payloads held in memory at once: one pool of `threads` workers
+ * takes every block of every parallel payload and each serial payload (a match self source)
+ * whole, so serial tensors decode side by side and small tensors fill the threads. The output
+ * is the same as ingot_tensor_decode_payload on each job in turn. No job may read another's
+ * output (partners must be complete before the call).
+ *
+ * @return 0, or the first failed job's rc (in job order); each job's rc is set
+ *
+ * Thread-safe: yes (distinct outputs)   Reentrant: yes   Signal-safe: no
+ */
+int ingot_tensor_decode_payloads(ingot_payload_job *jobs, size_t n, int threads);
+
 /**
  * Rows and columns of an entry for the row-based modes (cols = last dimension).
  *

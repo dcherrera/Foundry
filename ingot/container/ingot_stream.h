@@ -24,6 +24,15 @@
  * are also decoded ahead of their place; with `write_at` as well they are written at their offset
  * at once and read back only to be hashed when the output reaches them. Held memory is then the
  * sources of one tensor at a time.
+ *
+ * Threads (threads > 1): a run of consecutive tensors that are serial (a match self source) or
+ * small (at most 2 MiB a thread), with no source inside the run, is read whole and decoded side
+ * by side (ingot_tensor_decode_payloads); larger tensors stream block batches as above. A run's
+ * payloads, outputs and read-back sources stay within ahead_bytes (default threads x 64 MiB;
+ * result.ahead_peak). The file SHA-256, the write callback and progress run on an output thread:
+ * still one call at a time, in order, but beside write_at and read_back calls from the decoding
+ * thread. It reads bytes the decoder reuses from an 8 MiB copy ring and a held tensor's buffer in
+ * place, freed once passed (at most ahead_bytes pending). Output and errors equal threads = 1.
  */
 #ifndef FOUNDRY_INGOT_STREAM_H
 #define FOUNDRY_INGOT_STREAM_H
@@ -68,6 +77,9 @@ typedef struct {
                                      offset, and the write callback only observes the rebuilt
                                      file in order (it must not store) */
     void *write_at_ctx;
+    uint64_t ahead_bytes;         /* threads > 1: memory for runs decoded side by side (payloads,
+                                     outputs, sources read back; see Threads); 0 = threads x
+                                     64 MiB */
 } ingot_stream_options;
 
 /** What was rebuilt. */
@@ -77,6 +89,8 @@ typedef struct {
     uint8_t sha256[32];          /* of the rebuilt file (= the header's) */
     uint64_t coded_bytes;        /* source bytes of coded (non-raw) tensors */
     uint64_t held_peak;          /* most decoded tensor bytes held in memory at once */
+    uint64_t ahead_peak;         /* most bytes of a run decoded ahead at once (threads > 1:
+                                    payloads and outputs, not in held_peak) */
 } ingot_stream_result;
 
 /**
