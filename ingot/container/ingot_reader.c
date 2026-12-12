@@ -387,6 +387,20 @@ static int prepare_member(const many_set *m, size_t k, ingot_base_set *base, int
     return rc;
 }
 
+/* Ask the kernel to start reading members[0..c)'s payloads (the next chunk), so the disk
+ * reads them while the current chunk decodes. */
+static void prefetch_members(const many_set *m, const size_t *members, size_t c) {
+    long page = sysconf(_SC_PAGESIZE);
+    uintptr_t mask = (uintptr_t)(page > 0 ? page : 4096) - 1;
+    for (size_t k = 0; k < c; k++) {
+        const ingot_entry *e = &m->r->entries[m->index[members[k]]];
+        uintptr_t lo = (uintptr_t)(m->r->map + e->payload_offset) & ~mask;
+        uintptr_t hi = (uintptr_t)(m->r->map + e->payload_offset + e->payload_size);
+        if (hi > lo)
+            posix_madvise((void *)lo, (size_t)(hi - lo), POSIX_MADV_WILLNEED);
+    }
+}
+
 typedef struct {
     ingot_payload_job *jobs;
     const many_set *m;
@@ -462,8 +476,11 @@ int ingot_reader_decode_many(const ingot_reader *r, size_t n, const size_t *inde
             if (!m.done[k] && member_ready(&m, k))
                 wave[w++] = k;
         rc = w ? 0 : -INGOT_EFORMAT; /* sources come before their dependents */
+        prefetch_members(&m, wave, w < chunk ? w : chunk);
         for (size_t at = 0; !rc && at < w; at += chunk) {
             size_t c = w - at < chunk ? w - at : chunk;
+            if (at + c < w)
+                prefetch_members(&m, wave + at + c, w - at - c < chunk ? w - at - c : chunk);
             rc = decode_chunk(&m, wave + at, c, base, threads, &cache, jobs, parts, failed);
             for (size_t k = 0; k < c; k++)
                 m.done[wave[at + k]] = 1;
