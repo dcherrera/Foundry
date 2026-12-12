@@ -121,6 +121,28 @@ int ingot_reader_decode(const ingot_reader *r, size_t i, ingot_base_set *base, i
                         uint8_t *out);
 
 /**
+ * Decode a set of entries at once (a loader's form of ingot_reader_decode): entry index[k] into
+ * out[k], each hash checked. Threads work across the entries as well as inside them
+ * (ingot_tensor_decode_payloads), so small and serial tensors decode side by side. An entry
+ * whose sources are in the set waits for them and reads them from their out buffer; sources
+ * outside the set decode once per call. The output equals ingot_reader_decode on each entry.
+ *
+ * @param r        Reader
+ * @param n        Entries in the set
+ * @param index    Entry indexes, distinct
+ * @param out      Output buffers, out[k] entry index[k]'s source_size bytes, 2-aligned
+ * @param base     Base set for delta entries (NULL if the file has none)
+ * @param threads  Worker threads
+ * @param failed   Out (may be NULL): on failure, the set position of a failed entry
+ * @return         0, -INGOT_EINVAL, -INGOT_ENOMEM, or an error as ingot_reader_decode
+ *
+ * Thread-safe: as ingot_reader_decode   Reentrant: yes   Signal-safe: no
+ */
+int ingot_reader_decode_many(const ingot_reader *r, size_t n, const size_t *index,
+                             uint8_t *const *out, ingot_base_set *base, int threads,
+                             size_t *failed);
+
+/**
  * The ref set match entries read their external refs from (version 4; NULL: none). A match
  * entry decodes its sources first (each once per ingot_reader_decode call).
  *

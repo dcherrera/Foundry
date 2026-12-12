@@ -24,6 +24,7 @@
 #include "ingot/container/ingot_dirtail.h"
 #include "ingot/core/ingot_error.h"
 #include "ingot/core/ingot_hash.h"
+#include "ingot/core/ingot_parallel.h"
 
 struct ingot_reader {
     uint8_t *map;
@@ -300,6 +301,186 @@ int ingot_reader_decode(const ingot_reader *r, size_t i, ingot_base_set *base, i
         free(cache.ref[k]);
     free(cache.entry);
     free(cache.ref);
+    return rc;
+}
+
+/* Entries a decode_many chunk takes per thread. */
+enum { MANY_JOBS_PER_THREAD = 4 };
+
+/* Entry i's sources: predict partners or match sources, *n of them (0 for other modes). */
+static int entry_sources(const ingot_reader *r, size_t i, uint32_t *index, uint32_t *n) {
+    const ingot_entry *e = &r->entries[i];
+    const uint32_t *list = NULL;
+    *n = 0;
+    if (e->mode == INGOT_MODE_PREDICT) {
+        *n = ingot_partner_list(e->base_hash, index);
+    } else if (e->mode == INGOT_MODE_MATCH) {
+        *n = ingot_dir_tail_sources(&r->tail, i, &list);
+        if (*n > INGOT_MATCH_MAX_SOURCES)
+            return -INGOT_EFORMAT;
+        memcpy(index, list, *n * sizeof(*index));
+    }
+    return (e->mode == INGOT_MODE_PREDICT || e->mode == INGOT_MODE_MATCH) &&
+                   (!*n || *n > INGOT_MATCH_MAX_SOURCES)
+               ? -INGOT_EFORMAT
+               : 0;
+}
+
+typedef struct {
+    const ingot_reader *r;
+    size_t n;
+    const size_t *index;
+    uint8_t *const *out;
+    size_t *pos;   /* [entry_count]: set position, or SIZE_MAX */
+    uint8_t *done; /* [n] */
+} many_set;
+
+/* Every source of set member k that is itself in the set is done. */
+static int member_ready(const many_set *m, size_t k) {
+    uint32_t index[INGOT_MATCH_MAX_SOURCES], n = 0;
+    if (entry_sources(m->r, m->index[k], index, &n))
+        return 1; /* fails when prepared */
+    for (uint32_t j = 0; j < n; j++)
+        if (index[j] < m->r->header.entry_count && m->pos[index[j]] != SIZE_MAX &&
+            !m->done[m->pos[index[j]]])
+            return 0;
+    return 1;
+}
+
+/* Set member k as a payload job: its base or sources bound (raw entries are copied now). */
+static int prepare_member(const many_set *m, size_t k, ingot_base_set *base, int threads,
+                          decode_cache *cache, ingot_payload_job *job,
+                          ingot_partner_data *parts) {
+    const ingot_reader *r = m->r;
+    size_t i = m->index[k];
+    const ingot_entry *e = &r->entries[i];
+    uint32_t index[INGOT_MATCH_MAX_SOURCES], n = 0, count = r->header.entry_count;
+    *job = (ingot_payload_job){e, r->map + e->payload_offset, e->payload_size,
+                               r->header.version >= 2, NULL, NULL, m->out[k], 0};
+    if (e->mode == INGOT_MODE_RAW) {
+        memcpy(m->out[k], job->payload, (size_t)e->source_size);
+        job->entry = NULL;
+        return 0;
+    }
+    if (is_delta(e->mode))
+        return load_base(e, base, &job->base);
+    int rc = entry_sources(r, i, index, &n);
+    for (uint32_t j = 0; !rc && j < n; j++) {
+        const uint8_t *data = NULL;
+        if (index[j] == INGOT_MATCH_SELF_REF && e->mode == INGOT_MODE_MATCH) {
+            parts[j] = (ingot_partner_data){e, NULL};
+        } else if (index[j] >= count && e->mode == INGOT_MODE_MATCH) {
+            rc = index[j] - count < r->tail.ref_count
+                     ? cached_ref(r, index[j] - count, cache, &data)
+                     : -INGOT_EFORMAT;
+            parts[j] = (ingot_partner_data){&r->tail.refs[index[j] - count], data};
+        } else if (index[j] >= i) {
+            rc = -INGOT_EFORMAT;
+        } else {
+            size_t at = m->pos[index[j]];
+            rc = at != SIZE_MAX ? 0 : cached_entry(r, index[j], base, threads, cache, &data);
+            parts[j] = (ingot_partner_data){&r->entries[index[j]], at != SIZE_MAX ? m->out[at] : data};
+        }
+    }
+    job->framed = n ? 1 : job->framed; /* predict and match payloads are always framed */
+    job->partners = n ? parts : NULL;
+    return rc;
+}
+
+typedef struct {
+    ingot_payload_job *jobs;
+    const many_set *m;
+    const size_t *members;
+} many_hash_job;
+
+static int many_hash(void *ctx, size_t c) {
+    many_hash_job *h = ctx;
+    size_t k = h->members[c];
+    const ingot_entry *e = &h->m->r->entries[h->m->index[k]];
+    ingot_payload_job *j = &h->jobs[c];
+    if (!j->rc && ingot_hash64(h->m->out[k], (size_t)e->source_size) != e->hash)
+        j->rc = -INGOT_ECORRUPT;
+    return 0;
+}
+
+/* Members[0..c) of one chunk: prepared, decoded side by side, hashes checked. */
+static int decode_chunk(const many_set *m, const size_t *members, size_t c, ingot_base_set *base,
+                        int threads, decode_cache *cache, ingot_payload_job *jobs,
+                        ingot_partner_data (*parts)[INGOT_MATCH_MAX_SOURCES], size_t *failed) {
+    ingot_payload_job *coded = jobs + c; /* packed: the members with a payload to decode */
+    size_t nc = 0, from[64];
+    int rc = 0; /* chunk <= 32 */
+    for (size_t k = 0; k < c; k++) {
+        jobs[k].rc = prepare_member(m, members[k], base, threads, cache, &jobs[k], parts[k]);
+        if (!jobs[k].rc && jobs[k].entry) {
+            coded[nc] = jobs[k];
+            from[nc++] = k;
+        }
+    }
+    if (nc)
+        rc = ingot_tensor_decode_payloads(coded, nc, threads);
+    for (size_t q = 0; q < nc; q++)
+        jobs[from[q]].rc = coded[q].rc;
+    for (size_t k = 0; k < c; k++)
+        jobs[k].entry = &m->r->entries[m->index[members[k]]];
+    many_hash_job hj = {jobs, m, members};
+    rc = ingot_parallel_for(c, threads, many_hash, &hj);
+    for (size_t k = 0; !rc && k < c; k++)
+        if ((rc = jobs[k].rc) && failed)
+            *failed = members[k];
+    return rc;
+}
+
+int ingot_reader_decode_many(const ingot_reader *r, size_t n, const size_t *index,
+                             uint8_t *const *out, ingot_base_set *base, int threads,
+                             size_t *failed) {
+    if (!r || (n && (!index || !out)))
+        return -INGOT_EINVAL;
+    size_t count = r->header.entry_count, refs = r->tail.ref_count;
+    size_t chunk = (size_t)(threads > 1 ? threads : 1) * MANY_JOBS_PER_THREAD;
+    chunk = chunk < 32 ? chunk : 32;
+    many_set m = {r, n, index, out, malloc((count ? count : 1) * sizeof(size_t)),
+                  calloc(n ? n : 1, 1)};
+    decode_cache cache = {calloc(count ? count : 1, sizeof(uint8_t *)),
+                          calloc(refs ? refs : 1, sizeof(uint8_t *))};
+    size_t *wave = malloc((n ? n : 1) * sizeof(size_t));
+    ingot_payload_job *jobs = calloc(2 * chunk, sizeof(*jobs));
+    ingot_partner_data(*parts)[INGOT_MATCH_MAX_SOURCES] = calloc(chunk, sizeof(*parts));
+    int rc = m.pos && m.done && cache.entry && cache.ref && wave && jobs && parts ? 0
+                                                                                : -INGOT_ENOMEM;
+    for (size_t i = 0; !rc && i < count; i++)
+        m.pos[i] = SIZE_MAX;
+    for (size_t k = 0; !rc && k < n; k++) {
+        if (index[k] >= count || !out[k] || m.pos[index[k]] != SIZE_MAX)
+            rc = -INGOT_EINVAL;
+        else
+            m.pos[index[k]] = k;
+    }
+    for (size_t left = n; !rc && left;) {
+        size_t w = 0;
+        for (size_t k = 0; k < n; k++)
+            if (!m.done[k] && member_ready(&m, k))
+                wave[w++] = k;
+        rc = w ? 0 : -INGOT_EFORMAT; /* sources come before their dependents */
+        for (size_t at = 0; !rc && at < w; at += chunk) {
+            size_t c = w - at < chunk ? w - at : chunk;
+            rc = decode_chunk(&m, wave + at, c, base, threads, &cache, jobs, parts, failed);
+            for (size_t k = 0; k < c; k++)
+                m.done[wave[at + k]] = 1;
+        }
+        left -= rc ? 0 : w;
+    }
+    for (size_t j = 0; cache.entry && j < count; j++)
+        free(cache.entry[j]);
+    for (size_t k = 0; cache.ref && k < refs; k++)
+        free(cache.ref[k]);
+    free(cache.entry);
+    free(cache.ref);
+    free(parts);
+    free(jobs);
+    free(wave);
+    free(m.done);
+    free(m.pos);
     return rc;
 }
 

@@ -14,6 +14,7 @@
 #include <string.h>
 
 #include <fcntl.h>
+#include <pthread.h>
 #include <unistd.h>
 
 #include "ingot/codec/ingot_match.h"
@@ -27,6 +28,12 @@
 
 /* Blocks decoded per thread per batch, and the raw-copy chunk. */
 enum { BATCH_PER_THREAD = 2, COPY_CHUNK = 1 << 20, MAX_WRITE = 1 << 30 };
+/* With threads > 1: a run of entries read whole and decoded side by side when each is serial
+ * (a match self source) or small (at most SMALL_PER_THREAD bytes a thread), within
+ * AHEAD_PER_THREAD bytes a thread of payloads, outputs and sources read back; the output
+ * thread's copy ring and queue. */
+enum { SMALL_PER_THREAD = 2 << 20, AHEAD_PER_THREAD = 64 << 20, RING_BYTES = 8 << 20,
+       OUT_PIECES = 1024 };
 #define NO_PLACE UINT64_MAX /* output in order, not at an offset */
 
 /* An entry decoded ahead of its place in the output, or kept for the predict entries that
@@ -38,7 +45,12 @@ typedef struct {
     int emitted;         /* in order: written (or caught up) and hashed into the file sha256 */
     int written;         /* placed at its offset ahead of the output (write_at), not yet hashed */
     int reloaded;        /* data read back from the output for the entry being decoded */
+    uint64_t queued_end; /* emitted in place to the output thread: free only once it has
+                            passed this output position (0: not queued) */
+    int ahead;           /* decoded in a run, counted in ahead_now until the run ends */
 } held_entry;
+
+typedef struct out_thread out_thread;
 
 typedef struct {
     ingot_input *in;
@@ -55,22 +67,247 @@ typedef struct {
     ingot_dir_tail tail; /* version 4 */
     held_entry *refs;    /* [tail.ref_count]: loaded external refs */
     uint64_t held_now, held_peak; /* decoded entry bytes in memory */
-    uint32_t reloaded[INGOT_MATCH_MAX_SOURCES]; /* read back for the entry being decoded */
+    uint64_t ahead_now, ahead_peak; /* a run's payloads and outputs (decode_run) */
+    uint32_t *reloaded; /* [entry_count]: read back for the entries being decoded */
     uint32_t reloaded_count;
+    out_thread *out; /* threads > 1: SHA-256, write and progress run there; else NULL */
+    uint64_t ahead_limit; /* run budget: opt->ahead_bytes or threads x AHEAD_PER_THREAD */
 } stream_state;
 
-/* The next n output bytes, in order: placed (write_at), observed by the write callback, hashed. */
-static int emit(stream_state *s, const uint8_t *p, size_t n) {
-    int rc = s->opt->write_at ? s->opt->write_at(s->opt->write_at_ctx, s->out_pos, p, n) : 0;
-    if (!rc)
-        rc = s->write(s->write_ctx, p, n);
+/* Output bytes reached in order: the write callback, the file SHA-256, progress. */
+static int consume(stream_state *s, const uint8_t *p, size_t n, uint64_t pos_after) {
+    int rc = s->write(s->write_ctx, p, n);
     if (rc)
         return rc;
     ft_sha256_update(&s->sha, p, n);
-    s->out_pos += n;
     if (s->opt->progress)
-        s->opt->progress(s->opt->progress_ctx, s->out_pos, s->header.source_size);
+        s->opt->progress(s->opt->progress_ctx, pos_after, s->header.source_size);
     return 0;
+}
+
+/* The output thread: consumes queued pieces in order beside the decode. A piece is either in
+ * the copy ring (bytes the decoder reuses at once) or a held entry's buffer read in place (its
+ * unhold waits until the thread has passed it). After a failure it keeps draining the queue
+ * without consuming, so the decoder never waits on it forever. */
+typedef struct {
+    const uint8_t *p;
+    size_t n;
+    int in_ring;
+} out_piece;
+
+struct out_thread {
+    stream_state *s;
+    pthread_t id;
+    pthread_mutex_t mu;
+    pthread_cond_t wake; /* decoder -> thread: a piece queued, or closing */
+    pthread_cond_t done; /* thread -> decoder: a piece consumed */
+    out_piece q[OUT_PIECES];
+    uint64_t q_put, q_got;
+    uint8_t *ring;
+    uint64_t r_put, r_got; /* ring bytes queued / consumed */
+    uint64_t pos;          /* output bytes consumed */
+    int closing, rc;
+    /* Decoder side only: held buffers released while still queued, freed once passed. */
+    struct {
+        uint8_t *p;
+        uint64_t end, n;
+    } *late;
+    size_t late_count, late_cap;
+    uint64_t late_bytes, late_limit;
+};
+
+static void *out_main(void *arg) {
+    out_thread *o = arg;
+    pthread_mutex_lock(&o->mu);
+    for (;;) {
+        while (o->q_got == o->q_put && !o->closing)
+            pthread_cond_wait(&o->wake, &o->mu);
+        if (o->q_got == o->q_put)
+            break;
+        out_piece piece = o->q[o->q_got % OUT_PIECES];
+        uint64_t pos = o->pos + piece.n;
+        int failed = o->rc;
+        pthread_mutex_unlock(&o->mu);
+        int rc = failed ? 0 : consume(o->s, piece.p, piece.n, pos);
+        pthread_mutex_lock(&o->mu);
+        o->q_got++;
+        o->pos = pos;
+        o->r_got += piece.in_ring ? piece.n : 0;
+        o->rc = o->rc ? o->rc : rc;
+        pthread_cond_broadcast(&o->done);
+    }
+    pthread_mutex_unlock(&o->mu);
+    return NULL;
+}
+
+static int out_start(stream_state *s) {
+    out_thread *o = calloc(1, sizeof(*o));
+    if (o && !(o->ring = malloc(RING_BYTES))) {
+        free(o);
+        o = NULL;
+    }
+    if (!o)
+        return -INGOT_ENOMEM;
+    o->s = s;
+    pthread_mutex_init(&o->mu, NULL);
+    pthread_cond_init(&o->wake, NULL);
+    pthread_cond_init(&o->done, NULL);
+    o->late_limit = s->ahead_limit;
+    if (pthread_create(&o->id, NULL, out_main, o)) { /* no thread: consume inline */
+        pthread_cond_destroy(&o->done);
+        pthread_cond_destroy(&o->wake);
+        pthread_mutex_destroy(&o->mu);
+        free(o->ring);
+        free(o);
+        return 0;
+    }
+    s->out = o;
+    return 0;
+}
+
+/* Drain and stop the thread; its first failure, if any. */
+static int out_close(stream_state *s) {
+    out_thread *o = s->out;
+    if (!o)
+        return 0;
+    pthread_mutex_lock(&o->mu);
+    o->closing = 1;
+    pthread_cond_signal(&o->wake);
+    pthread_mutex_unlock(&o->mu);
+    pthread_join(o->id, NULL);
+    int rc = o->rc;
+    for (size_t i = 0; i < o->late_count; i++)
+        free(o->late[i].p);
+    free(o->late);
+    pthread_cond_destroy(&o->done);
+    pthread_cond_destroy(&o->wake);
+    pthread_mutex_destroy(&o->mu);
+    free(o->ring);
+    free(o);
+    s->out = NULL;
+    return rc;
+}
+
+/* Queue a piece (mutex held). */
+static int out_queue(out_thread *o, const uint8_t *p, size_t n, int in_ring) {
+    while (o->q_put - o->q_got == OUT_PIECES && !o->rc)
+        pthread_cond_wait(&o->done, &o->mu);
+    if (o->rc)
+        return o->rc;
+    o->q[o->q_put++ % OUT_PIECES] = (out_piece){p, n, in_ring};
+    pthread_cond_signal(&o->wake);
+    return 0;
+}
+
+/* Bytes the decoder reuses: copied into the ring (waiting for room), then queued. */
+static int out_copy(out_thread *o, const uint8_t *p, size_t n) {
+    pthread_mutex_lock(&o->mu);
+    int rc = o->rc;
+    while (!rc && n) {
+        while (o->r_put - o->r_got == RING_BYTES && !o->rc)
+            pthread_cond_wait(&o->done, &o->mu);
+        if ((rc = o->rc))
+            break;
+        size_t at = (size_t)(o->r_put % RING_BYTES), room = RING_BYTES - (size_t)(o->r_put - o->r_got);
+        room = room < RING_BYTES - at ? room : RING_BYTES - at;
+        room = room < n ? room : n;
+        pthread_mutex_unlock(&o->mu); /* [r_put, r_put + room) is not read until queued */
+        memcpy(o->ring + at, p, room);
+        pthread_mutex_lock(&o->mu);
+        o->r_put += room;
+        rc = out_queue(o, o->ring + at, room, 1);
+        p += room;
+        n -= room;
+    }
+    pthread_mutex_unlock(&o->mu);
+    return rc;
+}
+
+static int out_ref(out_thread *o, const uint8_t *p, size_t n) {
+    pthread_mutex_lock(&o->mu);
+    int rc = o->rc ? o->rc : out_queue(o, p, n, 0);
+    pthread_mutex_unlock(&o->mu);
+    return rc;
+}
+
+/* Wait until the thread has consumed output up to pos (at most what is queued); returns the
+ * position reached. */
+static uint64_t out_wait(out_thread *o, uint64_t pos) {
+    pthread_mutex_lock(&o->mu);
+    while (o->pos < pos)
+        pthread_cond_wait(&o->done, &o->mu);
+    pos = o->pos;
+    pthread_mutex_unlock(&o->mu);
+    return pos;
+}
+
+/* Free the late buffers the thread has passed. */
+static void out_reap(out_thread *o, uint64_t pos) {
+    size_t k = 0;
+    for (size_t i = 0; i < o->late_count; i++) {
+        if (o->late[i].end <= pos) {
+            free(o->late[i].p);
+            o->late_bytes -= o->late[i].n;
+        } else {
+            o->late[k++] = o->late[i];
+        }
+    }
+    o->late_count = k;
+}
+
+/* A held buffer released while the thread may still read it: freed later, and the decoder
+ * waits once more than late_limit bytes are pending. */
+static void out_free_late(out_thread *o, uint8_t *p, uint64_t end, uint64_t n) {
+    out_reap(o, out_wait(o, 0));
+    if (o->late_count == o->late_cap) {
+        size_t cap = o->late_cap ? 2 * o->late_cap : 16;
+        void *grown = realloc(o->late, cap * sizeof(*o->late));
+        if (!grown) { /* no room to defer: wait for the thread instead */
+            out_wait(o, end);
+            free(p);
+            return;
+        }
+        o->late = grown;
+        o->late_cap = cap;
+    }
+    o->late[o->late_count].p = p;
+    o->late[o->late_count].end = end;
+    o->late[o->late_count++].n = n;
+    o->late_bytes += n;
+    while (o->late_bytes > o->late_limit) {
+        uint64_t first = o->late[0].end;
+        for (size_t i = 1; i < o->late_count; i++)
+            first = o->late[i].end < first ? o->late[i].end : first;
+        out_reap(o, out_wait(o, first));
+    }
+}
+
+/* The next n output bytes, in order: placed (write_at), observed by the write callback, hashed
+ * (on the output thread, from a copy, when there is one). */
+static int emit(stream_state *s, const uint8_t *p, size_t n) {
+    int rc = s->opt->write_at ? s->opt->write_at(s->opt->write_at_ctx, s->out_pos, p, n) : 0;
+    if (!rc)
+        rc = s->out ? out_copy(s->out, p, n) : consume(s, p, n, s->out_pos + n);
+    if (!rc)
+        s->out_pos += n;
+    return rc;
+}
+
+/* Held entry i continues the output: emitted as above, but the output thread reads its buffer in
+ * place (unhold waits for it). */
+static int emit_held(stream_state *s, size_t i) {
+    held_entry *h = &s->held[i];
+    size_t n = (size_t)s->entries[i].source_size;
+    if (!s->out)
+        return emit(s, h->data, n);
+    int rc = s->opt->write_at ? s->opt->write_at(s->opt->write_at_ctx, s->out_pos, h->data, n) : 0;
+    if (!rc)
+        rc = out_ref(s->out, h->data, n);
+    if (!rc) {
+        s->out_pos += n;
+        h->queued_end = s->out_pos;
+    }
+    return rc;
 }
 
 /* Output bytes already placed ahead, reached in order: read back to be observed and hashed. */
@@ -79,14 +316,12 @@ static int catch_up(stream_state *s, uint64_t n) {
         size_t step = (size_t)(n < COPY_CHUNK ? n : COPY_CHUNK);
         int rc = s->opt->read_back(s->opt->read_back_ctx, s->out_pos, s->chunk, step);
         if (!rc)
-            rc = s->write(s->write_ctx, s->chunk, step);
+            rc = s->out ? out_copy(s->out, s->chunk, step)
+                        : consume(s, s->chunk, step, s->out_pos + step);
         if (rc)
             return rc;
-        ft_sha256_update(&s->sha, s->chunk, step);
         s->out_pos += step;
         n -= step;
-        if (s->opt->progress)
-            s->opt->progress(s->opt->progress_ctx, s->out_pos, s->header.source_size);
     }
     return 0;
 }
@@ -107,31 +342,58 @@ static int skip_to(stream_state *s, uint64_t at) {
     return ingot_input_skip(s->in, at - pos);
 }
 
-/* Memory for entry i's decoded bytes, counted in held_now / held_peak. */
-static int hold(stream_state *s, size_t i) {
+static void count_held(stream_state *s, uint64_t n) {
+    s->held_now += n;
+    s->held_peak = s->held_now > s->held_peak ? s->held_now : s->held_peak;
+}
+
+static void count_ahead(stream_state *s, uint64_t n) {
+    s->ahead_now += n;
+    s->ahead_peak = s->ahead_now > s->ahead_peak ? s->ahead_now : s->ahead_peak;
+}
+
+/* Memory for entry i's decoded bytes, counted in held_now / held_peak, or (a run member) in
+ * ahead_now / ahead_peak until its run ends. */
+static int hold_as(stream_state *s, size_t i, int ahead) {
     held_entry *h = &s->held[i];
     uint64_t n = s->entries[i].source_size;
     if (!(h->data = malloc((size_t)(n ? n : 1))))
         return -INGOT_ENOMEM;
-    s->held_now += n;
-    s->held_peak = s->held_now > s->held_peak ? s->held_now : s->held_peak;
+    h->ahead = ahead;
+    if (ahead)
+        count_ahead(s, n);
+    else
+        count_held(s, n);
     return 0;
 }
+
+static int hold(stream_state *s, size_t i) { return hold_as(s, i, 0); }
 
 static void unhold(stream_state *s, size_t i) {
     held_entry *h = &s->held[i];
     if (!h->data)
         return;
-    free(h->data);
+    if (s->out && h->queued_end)
+        out_free_late(s->out, h->data, h->queued_end, s->entries[i].source_size);
+    else
+        free(h->data);
+    h->queued_end = 0;
     h->data = NULL;
     h->reloaded = 0;
-    s->held_now -= s->entries[i].source_size;
+    if (h->ahead)
+        s->ahead_now -= s->entries[i].source_size;
+    else
+        s->held_now -= s->entries[i].source_size;
+    h->ahead = 0;
 }
 
-/* An earlier entry, written and checked, read back from the output for a dependent. */
-static int reload(stream_state *s, size_t i) {
+/* An earlier entry, written and checked, read back from the output for a dependent (for a run
+ * member: counted with the run). */
+static int reload(stream_state *s, size_t i, int ahead) {
     const ingot_entry *e = &s->entries[i];
-    int rc = hold(s, i);
+    if (s->out && !s->opt->write_at) /* emitted through the write callback: wait until written */
+        out_wait(s->out, e->source_offset + e->source_size);
+    int rc = hold_as(s, i, ahead);
     if (!rc)
         rc = s->opt->read_back(s->opt->read_back_ctx, e->source_offset, s->held[i].data,
                                (size_t)e->source_size);
@@ -139,7 +401,7 @@ static int reload(stream_state *s, size_t i) {
         rc = -INGOT_ECORRUPT;
     if (rc)
         unhold(s, i);
-    else if (s->reloaded_count < INGOT_MATCH_MAX_SOURCES) {
+    else {
         s->held[i].reloaded = 1;
         s->reloaded[s->reloaded_count++] = (uint32_t)i;
     }
@@ -368,7 +630,7 @@ static int bind_partners(stream_state *s, coded_entry *c) {
         }
         held_entry *h = index[j] < c->index ? &s->held[index[j]] : NULL;
         if (h && !h->data && h->verified && (h->emitted || h->written) && s->opt->read_back)
-            rc = reload(s, index[j]);
+            rc = reload(s, index[j], 0);
         rc = rc       ? rc
              : h && h->data && h->verified
                  ? ingot_tensor_decoder_bind(c->dec, j, &s->entries[index[j]], h->data)
@@ -482,6 +744,8 @@ static int read_directory(stream_state *s, ingot_entry **entries) {
         rc = -INGOT_ENOMEM;
     if (!rc && !(s->refs = calloc(s->tail.ref_count ? s->tail.ref_count : 1, sizeof(*s->refs))))
         rc = -INGOT_ENOMEM;
+    if (!rc && !(s->reloaded = calloc(h->entry_count ? h->entry_count : 1, sizeof(*s->reloaded))))
+        rc = -INGOT_ENOMEM;
     for (size_t i = 0; !rc && i < h->entry_count; i++) {
         const ingot_entry *e = &(*entries)[i];
         uint32_t index[2] = {0}, n = 0;
@@ -576,14 +840,47 @@ static int flush_held(stream_state *s) {
             held_entry *h = &s->held[i];
             if ((!h->data && !h->written) || h->emitted || s->entries[i].source_offset != s->out_pos)
                 continue;
-            rc = h->data ? emit(s, h->data, (size_t)s->entries[i].source_size)
-                         : catch_up(s, s->entries[i].source_size);
+            rc = h->data ? emit_held(s, i) : catch_up(s, s->entries[i].source_size);
             h->emitted = 1;
             release_if_done(s, i);
             found = 1;
         }
     }
     return rc;
+}
+
+/* Entries read back for the entries just decoded: freed again. */
+static void unhold_reloaded(stream_state *s) {
+    for (uint32_t j = 0; j < s->reloaded_count; j++)
+        if (s->held[s->reloaded[j]].reloaded)
+            unhold(s, s->reloaded[j]);
+    s->reloaded_count = 0;
+}
+
+/* Entry i is decoded (rc 0) or failed: its predict partners and sources lose a dependent; it is
+ * marked written or emitted (direct), else placed now (write_at), then the held output that
+ * continues the file is flushed. */
+static int finish_entry(stream_state *s, size_t i, int rc, int direct, int in_order) {
+    const ingot_entry *e = &s->entries[i];
+    held_entry *h = &s->held[i];
+    uint32_t index[2] = {0};
+    uint32_t n = e->mode == INGOT_MODE_PREDICT ? ingot_partner_list(e->base_hash, index) : 0;
+    for (uint32_t j = 0; !rc && j < n; j++) {
+        s->held[index[j]].dependents--;
+        release_if_done(s, index[j]);
+    }
+    if (!rc)
+        release_sources(s, i);
+    h->verified = !rc;
+    h->emitted = direct && in_order;
+    h->written = direct && !in_order;
+    if (!rc && h->data && !in_order && s->opt->write_at) { /* decoded in memory: place it now */
+        rc = s->opt->write_at(s->opt->write_at_ctx, e->source_offset, h->data,
+                              (size_t)e->source_size);
+        h->written = !rc;
+        release_if_done(s, i);
+    }
+    return rc ? rc : flush_held(s);
 }
 
 /* Decode entry i: straight to the output when it continues it (or to its offset ahead, with
@@ -607,34 +904,197 @@ static int decode_entry(stream_state *s, size_t i) {
     } else if (!rc) {
         rc = decode_coded(s, i, h->data, at);
     }
-    uint32_t index[2] = {0};
-    uint32_t n = e->mode == INGOT_MODE_PREDICT ? ingot_partner_list(e->base_hash, index) : 0;
+    unhold_reloaded(s);
+    return finish_entry(s, i, rc, direct, in_order);
+}
+
+static int is_delta_mode(ingot_mode m) {
+    return m == INGOT_MODE_DELTA || m == INGOT_MODE_QUANT_DELTA || m == INGOT_MODE_BLOCK_DELTA;
+}
+
+/* Entry i's predict partners or match sources (directory order = the payload's order). */
+static uint32_t entry_sources(const stream_state *s, size_t i, uint32_t *index) {
+    const ingot_entry *e = &s->entries[i];
+    const uint32_t *list = NULL;
+    if (e->mode == INGOT_MODE_PREDICT)
+        return ingot_partner_list(e->base_hash, index);
+    uint32_t m = e->mode == INGOT_MODE_MATCH ? ingot_dir_tail_sources(&s->tail, i, &list) : 0;
+    if (m > INGOT_MATCH_MAX_SOURCES)
+        return UINT32_MAX;
+    memcpy(index, list, m * sizeof(*index));
+    return m;
+}
+
+/* Can entry k join a run that starts at entry `first`, its payload at or after `in_at`, its
+ * output at `out_at` in a version 2 file (in order)? Adds what it needs in memory to *bytes. */
+static int joins_run(const stream_state *s, size_t k, size_t first, uint64_t in_at,
+                     uint64_t out_at, uint64_t *bytes) {
+    const ingot_entry *e = &s->entries[k];
+    uint64_t threads = (uint64_t)s->opt->threads, need = e->payload_size + e->source_size;
+    uint32_t index[INGOT_MATCH_MAX_SOURCES], count = s->header.entry_count;
+    if (is_delta_mode(e->mode) || e->payload_offset < in_at ||
+        (s->header.version < 3 && e->source_offset != out_at) ||
+        (!reads_itself(s, k) && e->source_size > threads * SMALL_PER_THREAD))
+        return 0;
+    uint32_t n = entry_sources(s, k, index);
+    if (n == UINT32_MAX)
+        return 0;
+    for (uint32_t j = 0; j < n; j++) {
+        if (index[j] == INGOT_MATCH_SELF_REF && e->mode == INGOT_MODE_MATCH)
+            continue;
+        if (index[j] >= count && e->mode == INGOT_MODE_MATCH) {
+            if (index[j] - count >= s->tail.ref_count)
+                return 0;
+            need += s->refs[index[j] - count].data ? 0 : s->tail.refs[index[j] - count].source_size;
+            continue;
+        }
+        const held_entry *h = index[j] < first ? &s->held[index[j]] : NULL;
+        if (!h || !h->verified || (!h->data && !((h->emitted || h->written) && s->opt->read_back)))
+            return 0; /* a source in the run, or not ready: the single path decides */
+        need += h->data ? 0 : s->entries[index[j]].source_size;
+    }
+    if (*bytes + need > s->ahead_limit)
+        return 0;
+    *bytes += need;
+    return 1;
+}
+
+/* Sources of run member i, bound as the in-memory decoder takes them. */
+static int run_partners(stream_state *s, size_t i, ingot_partner_data *parts) {
+    const ingot_entry *e = &s->entries[i];
+    uint32_t index[INGOT_MATCH_MAX_SOURCES], count = s->header.entry_count;
+    uint32_t n = entry_sources(s, i, index);
+    int rc = n == UINT32_MAX ? -INGOT_EFORMAT : 0;
     for (uint32_t j = 0; !rc && j < n; j++) {
-        s->held[index[j]].dependents--;
-        release_if_done(s, index[j]);
+        if (index[j] == INGOT_MATCH_SELF_REF && e->mode == INGOT_MODE_MATCH) {
+            parts[j] = (ingot_partner_data){e, NULL};
+        } else if (index[j] >= count && e->mode == INGOT_MODE_MATCH) {
+            rc = load_ref(s, index[j] - count);
+            parts[j] = (ingot_partner_data){&s->tail.refs[index[j] - count],
+                                            s->refs[index[j] - count].data};
+        } else {
+            held_entry *h = index[j] < i ? &s->held[index[j]] : NULL;
+            if (h && !h->data && h->verified && (h->emitted || h->written) && s->opt->read_back)
+                rc = reload(s, index[j], 1);
+            rc = rc ? rc : h && h->data && h->verified ? 0 : -INGOT_EFORMAT;
+            parts[j] = (ingot_partner_data){&s->entries[index[j]], h ? h->data : NULL};
+        }
+    }
+    return rc;
+}
+
+/* A whole payload in memory tiles exactly as open_coded requires of a streamed one: frame and
+ * mode prefix, offsets table, block area, nothing after. */
+static int payload_tiles(const uint8_t *p, uint64_t size) {
+    if (size < INGOT_PAYLOAD_FRAME_BYTES)
+        return -INGOT_EFORMAT;
+    uint64_t prefix = ingot_load_u64(p), blocks = ingot_load_u64(p + 8);
+    if (prefix < INGOT_PAYLOAD_FRAME_BYTES || prefix > size ||
+        blocks > size / INGOT_BLOCK_HEADER_BYTES || 8 * (blocks + 1) > size - prefix)
+        return -INGOT_EFORMAT;
+    uint64_t table = 8 * (blocks + 1), area = ingot_load_u64(p + prefix + 8 * blocks);
+    return area == size - prefix - table ? 0 : -INGOT_EFORMAT;
+}
+
+typedef struct {
+    stream_state *s;
+    ingot_payload_job *jobs;
+} run_hash_job;
+
+static int run_hash(void *ctx, size_t k) {
+    ingot_payload_job *j = &((run_hash_job *)ctx)->jobs[k];
+    if (!j->rc && ingot_hash64(j->out, (size_t)j->entry->source_size) != j->entry->hash)
+        j->rc = -INGOT_ECORRUPT;
+    return 0;
+}
+
+/* Entries [first, end): payloads read whole, decoded side by side into held memory, each hash
+ * checked, then finished in order as entries decoded into memory. */
+static int decode_run(stream_state *s, size_t first, size_t end) {
+    size_t n = end - first, m = 0;
+    ingot_payload_job *jobs = calloc(n, sizeof(*jobs));
+    ingot_partner_data(*parts)[INGOT_MATCH_MAX_SOURCES] = calloc(n, sizeof(*parts));
+    int rc = jobs && parts ? 0 : -INGOT_ENOMEM;
+    for (size_t i = first; !rc && i < end; i++) {
+        const ingot_entry *e = &s->entries[i];
+        uint64_t hash = 0;
+        rc = skip_to(s, e->payload_offset);
+        if (!rc)
+            rc = hold_as(s, i, 1);
+        if (!rc && e->mode == INGOT_MODE_RAW) {
+            rc = copy_through(s, e->payload_size, s->held[i].data, &hash, NO_PLACE);
+            rc = rc ? rc : hash != e->hash ? -INGOT_ECORRUPT : 0;
+            continue;
+        }
+        uint8_t *payload = rc ? NULL : malloc((size_t)(e->payload_size ? e->payload_size : 1));
+        rc = rc ? rc : payload ? ingot_input_read(s->in, payload, (size_t)e->payload_size)
+                               : -INGOT_ENOMEM;
+        rc = rc ? rc : payload_tiles(payload, e->payload_size);
+        count_ahead(s, payload ? e->payload_size : 0);
+        jobs[m] = (ingot_payload_job){e, payload, e->payload_size, 1, NULL, parts[m],
+                                      s->held[i].data, 0};
+        m += payload ? 1 : 0;
+        if (!rc)
+            rc = run_partners(s, i, parts[m - 1]);
     }
     if (!rc)
-        release_sources(s, i);
-    for (uint32_t j = 0; j < s->reloaded_count; j++)
-        if (s->held[s->reloaded[j]].reloaded)
-            unhold(s, s->reloaded[j]);
-    s->reloaded_count = 0;
-    h->verified = !rc;
-    h->emitted = direct && in_order;
-    h->written = direct && !in_order;
-    if (!rc && h->data && !in_order && s->opt->write_at) { /* decoded in memory: place it now */
-        rc = s->opt->write_at(s->opt->write_at_ctx, e->source_offset, h->data,
-                              (size_t)e->source_size);
-        h->written = !rc;
-        release_if_done(s, i);
+        rc = ingot_tensor_decode_payloads(jobs, m, s->opt->threads);
+    run_hash_job hj = {s, jobs};
+    if (!rc)
+        rc = ingot_parallel_for(m, s->opt->threads, run_hash, &hj);
+    for (size_t k = 0; !rc && k < m; k++)
+        rc = jobs[k].rc;
+    for (size_t k = 0; !rc && k < m; k++)
+        s->coded_bytes += jobs[k].entry->source_size;
+    for (size_t k = 0; jobs && k < m; k++) {
+        free((void *)jobs[k].payload);
+        s->ahead_now -= jobs[k].size;
     }
-    return rc ? rc : flush_held(s);
+    free(jobs);
+    free(parts);
+    /* A member may already be out: finishing an earlier one flushes held output that follows. */
+    for (size_t i = first; !rc && i < end; i++) {
+        const ingot_entry *e = &s->entries[i];
+        int out = s->held[i].emitted, in_order = out || e->source_offset == s->out_pos;
+        if (!out && (e->source_offset < s->out_pos || (!in_order && s->header.version < 3)))
+            rc = -INGOT_EFORMAT;
+        rc = finish_entry(s, i, rc, out, in_order);
+    }
+    unhold_reloaded(s);
+    for (size_t i = first; i < end; i++) { /* still in memory after the run: held from now on */
+        held_entry *h = &s->held[i];
+        if (h->data && h->ahead) {
+            h->ahead = 0;
+            s->ahead_now -= s->entries[i].source_size;
+            count_held(s, s->entries[i].source_size);
+        }
+    }
+    return rc;
+}
+
+/* With threads: a run of serial or small entries from i decodes side by side; else entry i
+ * alone. *next = the entry after what was decoded. */
+static int decode_next(stream_state *s, size_t i, size_t *next) {
+    uint64_t bytes = 0, in_at = ingot_input_pos(s->in), out_at = s->out_pos;
+    size_t end = i;
+    while (s->opt->threads > 1 && end < s->header.entry_count &&
+           joins_run(s, end, i, in_at, out_at, &bytes)) {
+        in_at = s->entries[end].payload_offset + s->entries[end].payload_size;
+        out_at = s->entries[end].source_offset + s->entries[end].source_size;
+        end++;
+    }
+    if (end - i < 2) {
+        *next = i + 1;
+        return decode_entry(s, i);
+    }
+    *next = end;
+    return decode_run(s, i, end);
 }
 
 static int decode_entries(stream_state *s) {
     int rc = 0;
-    for (size_t i = 0; !rc && i < s->header.entry_count; i++)
-        rc = decode_entry(s, i);
+    for (size_t i = 0, next = 0; !rc && i < s->header.entry_count; i = next)
+        rc = decode_next(s, i, &next);
     for (size_t i = 0; !rc && i < s->header.entry_count; i++)
         if (!s->held[i].emitted)
             rc = -INGOT_EFORMAT; /* entries do not tile the source */
@@ -653,9 +1113,12 @@ static int stream_run(stream_state *s, ingot_stream_result *result) {
     s->entries = entries;
     if (!rc)
         rc = decode_entries(s);
+    int orc = out_close(s);
+    rc = rc ? rc : orc;
     for (size_t i = 0; s->held && i < s->header.entry_count; i++)
         unhold(s, i);
     free(s->held);
+    free(s->reloaded);
     for (uint32_t r = 0; s->refs && r < s->tail.ref_count; r++)
         free(s->refs[r].data);
     free(s->refs);
@@ -673,7 +1136,8 @@ static int stream_run(stream_state *s, ingot_stream_result *result) {
         rc = check_base_identity(s);
     if (!rc && result) {
         *result = (ingot_stream_result){.kind = s->header.kind, .source_bytes = s->out_pos,
-                                        .coded_bytes = s->coded_bytes, .held_peak = s->held_peak};
+                                        .coded_bytes = s->coded_bytes, .held_peak = s->held_peak,
+                                        .ahead_peak = s->ahead_peak};
         memcpy(result->sha256, digest, sizeof(digest));
     }
     return rc;
@@ -688,7 +1152,14 @@ int ingot_stream_decode(ingot_input *in, ingot_write_fn write, void *write_ctx,
                       .opt = opt ? opt : &defaults};
     ft_sha256_init(&s.sha);
     s.chunk = malloc(COPY_CHUNK);
-    int rc = s.chunk ? stream_run(&s, result) : -INGOT_ENOMEM;
+    int rc = s.chunk ? 0 : -INGOT_ENOMEM;
+    s.ahead_limit = s.opt->ahead_bytes ? s.opt->ahead_bytes
+                                       : (uint64_t)(s.opt->threads > 1 ? s.opt->threads : 1) *
+                                             AHEAD_PER_THREAD;
+    if (!rc && s.opt->threads > 1)
+        rc = out_start(&s);
+    rc = rc ? rc : stream_run(&s, result);
+    out_close(&s);
     free(s.chunk);
     return rc;
 }

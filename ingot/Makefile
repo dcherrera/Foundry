@@ -30,7 +30,8 @@ TESTS := $(B)/test_ingot_rans $(B)/test_ingot_codec $(B)/test_ingot_container $(
          $(B)/test_ingot_rows \
          $(B)/test_ingot_quant $(B)/test_ingot_stream $(B)/test_ingot_kquant \
          $(B)/test_ingot_predict $(B)/test_ingot_predict_O0 $(B)/test_ingot_match \
-         $(B)/test_ingot_match_O0 $(B)/test_ingot_roles $(B)/test_ingot_header
+         $(B)/test_ingot_match_O0 $(B)/test_ingot_roles $(B)/test_ingot_header \
+         $(B)/test_ingot_parallel $(B)/test_ingot_sha256 $(B)/test_ingot_sha256_portable
 
 # IngotTS: our own Zstandard decoder (ingotts/, RFC 8878).  `make its-test` needs the zstd CLI
 # (it writes the round-trip frames); `make its-asan` runs the must-fail suite under ASan+UBSan;
@@ -61,9 +62,9 @@ TSAN := -O1 -g -fsanitize=thread
 SAN := -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer
 FUZZ_CC ?= /opt/homebrew/opt/llvm/bin/clang -isysroot $(shell xcrun --show-sdk-path)
 
-.PHONY: all test clean bench its its-test its-asan its-fuzz
+.PHONY: all test clean bench its its-test its-asan its-fuzz parallel-tsan parallel-asan
 .PHONY: its2 its2-test its2-asan its2-tsan its2-fuzz its-enc-test its-enc-fuzz ingot-fuzz
-bench: $(B)/bench_ingot_qtensor $(B)/bench_ingot_plain_blocks
+bench: $(B)/bench_ingot_qtensor $(B)/bench_ingot_plain_blocks $(B)/bench_ingot_reader
 all: $(B)/ingot $(TESTS)
 
 $(B):
@@ -185,8 +186,32 @@ $(B)/test_ingot_match_O0: tests/test_ingot_match.c tests/ingot_test_files.h $(LI
                           $(HEADERS) | $(B)
 	$(CC) $(subst -O2,-O0,$(CFLAGS)) -o $@ $< $(LIB_SRC) $(LDLIBS)
 
+# Decoding across tensors under ThreadSanitizer and ASan+UBSan: make parallel-tsan parallel-asan
+$(B)/test_ingot_parallel_tsan: tests/test_ingot_parallel.c $(LIB_SRC) $(HEADERS) | $(B)
+	$(CC) $(subst -O2,,$(CFLAGS)) $(TSAN) -o $@ $< $(LIB_SRC) $(LDLIBS)
+
+$(B)/test_ingot_parallel_asan: tests/test_ingot_parallel.c $(LIB_SRC) $(HEADERS) | $(B)
+	$(CC) $(subst -O2,,$(CFLAGS)) $(SAN) -o $@ $< $(LIB_SRC) $(LDLIBS)
+
+parallel-tsan: $(B)/test_ingot_parallel_tsan
+	mkdir -p $(B)/test_data
+	./$(B)/test_ingot_parallel_tsan
+
+parallel-asan: $(B)/test_ingot_parallel_asan
+	mkdir -p $(B)/test_data
+	./$(B)/test_ingot_parallel_asan
+
+# SHA-256 again with the C rounds forced (on ARMv8 the default build uses the SHA-256
+# instructions): both must give the shasum digests.
+$(B)/test_ingot_sha256_portable: tests/test_ingot_sha256.c $(LIB_SRC) $(HEADERS) | $(B)
+	$(CC) $(CFLAGS) -DFT_SHA256_PORTABLE -o $@ $< $(LIB_SRC) $(LDLIBS)
+
 # Coder benchmark on a real GGUF (not part of all / test): build/bench_ingot_qtensor FILE.gguf
 $(B)/bench_ingot_qtensor: tests/bench_ingot_qtensor.c $(LIB_SRC) $(HEADERS) | $(B)
+	$(CC) $(CFLAGS) -o $@ $< $(LIB_SRC) $(LDLIBS)
+
+# Loader-style random-access decode speed: build/bench_ingot_reader FILE.ingot THREADS each|many
+$(B)/bench_ingot_reader: tests/bench_ingot_reader.c $(LIB_SRC) $(HEADERS) | $(B)
 	$(CC) $(CFLAGS) -o $@ $< $(LIB_SRC) $(LDLIBS)
 
 # Plain size against block size on real experts: build/bench_ingot_plain_blocks FILE TENSOR [E]
@@ -217,6 +242,9 @@ test: $(TESTS) $(B)/ingot $(B)/test_its_zstd $(B)/test_its_container $(B)/test_i
 	./$(B)/test_ingot_match_O0 contexts
 	./$(B)/test_ingot_roles
 	./$(B)/test_ingot_header
+	./$(B)/test_ingot_sha256
+	./$(B)/test_ingot_sha256_portable
+	./$(B)/test_ingot_parallel
 	./tests/test_ingot_cli.sh
 
 clean:
