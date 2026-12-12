@@ -2,7 +2,9 @@
 /* Copyright (C) 2026 David (Corey) Herrera */
 /**
  * @file ft_sha256.c
- * @brief Implementation of SHA-256, from FIPS 180-4 §4.1.2, §4.2.2, §5.1.1 and §6.2.
+ * @brief Implementation of SHA-256, from FIPS 180-4 §4.1.2, §4.2.2, §5.1.1 and §6.2. On ARMv8 with the
+ *        SHA2 extension the compression runs on the SHA-256 instructions (same digest; define
+ *        FT_SHA256_PORTABLE to force the C rounds).
  *
  * @status None
  * @issues None
@@ -12,6 +14,11 @@
 #include "ft_sha256.h"
 
 #include <string.h>
+
+#if defined(__ARM_FEATURE_SHA2) && !defined(FT_SHA256_PORTABLE)
+#include <arm_neon.h>
+#define FT_SHA256_ARM 1
+#endif
 
 /* FIPS 180-4 §4.2.2: the first 32 bits of the fractional parts of the cube roots of the
  * first 64 primes. */
@@ -25,13 +32,14 @@ static const uint32_t SHA256_K[64] = {
     0x19a4c116u, 0x1e376c08u, 0x2748774cu, 0x34b0bcb5u, 0x391c0cb3u, 0x4ed8aa4au, 0x5b9cca4fu, 0x682e6ff3u,
     0x748f82eeu, 0x78a5636fu, 0x84c87814u, 0x8cc70208u, 0x90befffau, 0xa4506cebu, 0xbef9a3f7u, 0xc67178f2u};
 
+#ifndef FT_SHA256_ARM
 static uint32_t sha256_rotr(uint32_t x, unsigned n)
 {
     return (x >> n) | (x << (32u - n));
 }
 
 /** One 64-byte block, §6.2.2. */
-static void sha256_compress(uint32_t state[8], const unsigned char block[64])
+static inline void sha256_compress(uint32_t state[8], const unsigned char block[64])
 {
     uint32_t w[64];
     uint32_t a = state[0], b = state[1], c = state[2], d = state[3];
@@ -73,6 +81,42 @@ static void sha256_compress(uint32_t state[8], const unsigned char block[64])
     state[7] += h;
 }
 
+/** `blocks` consecutive 64-byte blocks. */
+static void sha256_blocks(uint32_t state[8], const unsigned char *p, size_t blocks)
+{
+    for (; blocks; blocks--, p += 64)
+        sha256_compress(state, p);
+}
+#else
+/** `blocks` consecutive 64-byte blocks on the SHA-256 instructions: four rounds a step (SHA256H /
+ *  SHA256H2 on the ABCD / EFGH halves), the schedule W[t] for t >= 16 by SHA256SU0 / SHA256SU1. */
+static void sha256_blocks(uint32_t state[8], const unsigned char *p, size_t blocks)
+{
+    uint32x4_t abcd = vld1q_u32(state), efgh = vld1q_u32(state + 4);
+
+    for (; blocks; blocks--, p += 64) {
+        uint32x4_t w[4], abcd0 = abcd, efgh0 = efgh;
+
+        for (unsigned i = 0; i < 4u; i++)
+            w[i] = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(p + 16u * i)));
+        for (unsigned g = 0; g < 16u; g++) {
+            uint32x4_t wk = vaddq_u32(w[g & 3u], vld1q_u32(SHA256_K + 4u * g));
+            uint32x4_t prev = abcd;
+
+            abcd = vsha256hq_u32(abcd, efgh, wk);
+            efgh = vsha256h2q_u32(efgh, prev, wk);
+            if (g < 12u)
+                w[g & 3u] = vsha256su1q_u32(vsha256su0q_u32(w[g & 3u], w[(g + 1u) & 3u]),
+                                            w[(g + 2u) & 3u], w[(g + 3u) & 3u]);
+        }
+        abcd = vaddq_u32(abcd, abcd0);
+        efgh = vaddq_u32(efgh, efgh0);
+    }
+    vst1q_u32(state, abcd);
+    vst1q_u32(state + 4, efgh);
+}
+#endif
+
 void ft_sha256_init(ft_sha256_ctx *ctx)
 {
     /* §5.3.3: the first 32 bits of the fractional parts of the square roots of the first
@@ -101,14 +145,12 @@ void ft_sha256_update(ft_sha256_ctx *ctx, const void *data, size_t bytes)
         bytes -= take;
         if (ctx->block_used < sizeof(ctx->block))
             return;
-        sha256_compress(ctx->state, ctx->block);
+        sha256_blocks(ctx->state, ctx->block, 1);
         ctx->block_used = 0;
     }
-    while (bytes >= sizeof(ctx->block)) {
-        sha256_compress(ctx->state, cursor);
-        cursor += sizeof(ctx->block);
-        bytes -= sizeof(ctx->block);
-    }
+    sha256_blocks(ctx->state, cursor, bytes / sizeof(ctx->block));
+    cursor += bytes / sizeof(ctx->block) * sizeof(ctx->block);
+    bytes %= sizeof(ctx->block);
     memcpy(ctx->block, cursor, bytes);
     ctx->block_used = bytes;
 }
@@ -121,13 +163,13 @@ void ft_sha256_final(ft_sha256_ctx *ctx, unsigned char out[FT_SHA256_BYTES])
     ctx->block[ctx->block_used++] = 0x80u;
     if (ctx->block_used > 56u) {
         memset(ctx->block + ctx->block_used, 0, sizeof(ctx->block) - ctx->block_used);
-        sha256_compress(ctx->state, ctx->block);
+        sha256_blocks(ctx->state, ctx->block, 1);
         ctx->block_used = 0;
     }
     memset(ctx->block + ctx->block_used, 0, 56u - ctx->block_used);
     for (unsigned i = 0; i < 8u; i++)
         ctx->block[56u + i] = (unsigned char)(bit_length >> (56u - 8u * i));
-    sha256_compress(ctx->state, ctx->block);
+    sha256_blocks(ctx->state, ctx->block, 1);
 
     for (unsigned i = 0; i < 8u; i++) {
         out[4u * i] = (unsigned char)(ctx->state[i] >> 24);
