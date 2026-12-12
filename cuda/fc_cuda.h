@@ -252,6 +252,10 @@ uint64_t fc_buffer_device_address(const fc_buffer *b);
 
 typedef struct fc_module fc_module;
 
+/* Ingot's decode kernels (ingot/cuda/ingot_cuda_kernels.cu) as embedded
+ * PTX text for fc_module_load_ctx, or NULL when fc_cuda_ptx.h predates them. */
+const char *fc_ptx_ingot_decode(void);
+
 /* Load a NUL-terminated PTX image into ctx. NULL on failure (message on
  * stderr). */
 fc_module *fc_module_load_ctx(fc_cuda_ctx *ctx, const char *ptx);
@@ -262,10 +266,10 @@ void fc_module_free(fc_module *m);
 /* 1 when the module has a kernel called name. */
 int fc_module_has(fc_module *m, const char *name);
 
-/* Launch kernel `name` (1-D grid and block, `shared` dynamic shared bytes,
- * args as cuLaunchKernel's kernelParams) on the module's die stream. No
- * sync. Returns 0, or -1 (unknown kernel or launch error). */
-int fc_module_launch(fc_module *m, const char *name, unsigned grid, unsigned block,
+/* Launch kernel `name` (grid gx x gy, 1-D block, `shared` dynamic shared
+ * bytes, args as cuLaunchKernel's kernelParams) on the module's die stream.
+ * No sync. Returns 0, or -1 (unknown kernel or launch error). */
+int fc_module_launch(fc_module *m, const char *name, unsigned gx, unsigned gy, unsigned block,
                      unsigned shared, void **args);
 
 /* Copy GPU buffer contents back to CPU (Device-to-Host). */
