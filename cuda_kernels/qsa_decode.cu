@@ -760,10 +760,13 @@ __global__ void fc_qsa_attn_decode_q8(const float *q, const void *k_cache, const
  * the sink rows [n_head_kv][FC_KVQ4_SINKMAX][head_dim] for positions < sink, and the window ring
  * [n_head_kv][FC_KVQ4_WMAX][head_dim] at slot pos % WMAX when win > 0.
  */
-__global__ void fc_qsa_kv_append_kvt(const float *k_new, const float *v_new, void *k_cache,
-                                     void *v_cache, __half *k_sink, __half *v_sink,
-                                     __half *k_win, __half *v_win, int n_head_kv, int head_dim,
-                                     int max_seq, int pos0, int sink, int win, int kv_type) {
+static __device__ __forceinline__ void kv_append_kvt_body(const float *k_new, const float *v_new,
+                                                          void *k_cache, void *v_cache,
+                                                          __half *k_sink, __half *v_sink,
+                                                          __half *k_win, __half *v_win,
+                                                          int n_head_kv, int head_dim, int max_seq,
+                                                          int pos0, int sink, int win,
+                                                          int kv_type) {
     extern __shared__ float row[];
     const int t = blockIdx.x, h = blockIdx.y, e = threadIdx.x;
     const float *src = (blockIdx.z ? v_new : k_new) + ((size_t)t * n_head_kv + h) * head_dim;
@@ -798,6 +801,25 @@ __global__ void fc_qsa_kv_append_kvt(const float *k_new, const float *v_new, voi
 #endif
     fc_kvq8_quant_block(row + bq * FC_KVQ8_BLK, dst + (size_t)b * FC_KVQ8_BLK_BYTES,
                         e & (FC_KVQ8_BLK - 1));
+}
+
+__global__ void fc_qsa_kv_append_kvt(const float *k_new, const float *v_new, void *k_cache,
+                                     void *v_cache, __half *k_sink, __half *v_sink,
+                                     __half *k_win, __half *v_win, int n_head_kv, int head_dim,
+                                     int max_seq, int pos0, int sink, int win, int kv_type) {
+    kv_append_kvt_body(k_new, v_new, k_cache, v_cache, k_sink, v_sink, k_win, v_win, n_head_kv,
+                       head_dim, max_seq, pos0, sink, win, kv_type);
+}
+
+/* fc_qsa_kv_append_kvt with the first row's position in device int pos[0] (CUDA-graph capture).
+ * Same body and launch shape, so the same bytes as the host-position kernel at pos0 = pos[0]. */
+__global__ void fc_qsa_kv_append_kvt_dpos(const float *k_new, const float *v_new, void *k_cache,
+                                          void *v_cache, __half *k_sink, __half *v_sink,
+                                          __half *k_win, __half *v_win, int n_head_kv,
+                                          int head_dim, int max_seq, const int *pos, int sink,
+                                          int win, int kv_type) {
+    kv_append_kvt_body(k_new, v_new, k_cache, v_cache, k_sink, v_sink, k_win, v_win, n_head_kv,
+                       head_dim, max_seq, pos[0], sink, win, kv_type);
 }
 
 } /* extern "C" */

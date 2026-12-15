@@ -56,7 +56,8 @@
  * keep the identical fp op order, so results stay bit-identical.
  *
  * PTX symbols emitted (for embedding into ../cuda/fc_cuda_ptx.h):
- *   FC_PTX_FUSED_LAYER -> kernels fc_fused_multi, fc_attn_qknorm_rope
+ *   FC_PTX_FUSED_LAYER -> kernels fc_fused_multi, fc_attn_qknorm_rope,
+ *                         fc_attn_qknorm_rope_dpos (position from a device int)
  *
  * Kepler notes: pure fp32; __shfl_down is the non-_sync Kepler variant.
  */
@@ -994,10 +995,10 @@ __global__ void fc_fused_multi(const fc_fused_seg_dev *segs, int nseg,
  * Launch: grid = n_head + n_head_kv, block = min(256, head_dim), shared =
  * blockDim.x * sizeof(float).
  */
-__global__ void fc_attn_qknorm_rope(float *q, float *k, const float *q_norm_w,
-                                    const float *k_norm_w, int n_head,
-                                    int n_head_kv, int head_dim, float eps,
-                                    int rope_dim, int pos, float theta_base) {
+static __device__ __forceinline__ void qknorm_rope_body(float *q, float *k, const float *q_norm_w,
+                                                        const float *k_norm_w, int n_head,
+                                                        int n_head_kv, int head_dim, float eps,
+                                                        int rope_dim, int pos, float theta_base) {
     extern __shared__ float sdata[];
 
     int b = blockIdx.x;
@@ -1057,6 +1058,27 @@ __global__ void fc_attn_qknorm_rope(float *q, float *k, const float *q_norm_w,
         h[j]        = __fmaf_rn(x1, -sin_a, __fmul_rn(x0, cos_a));
         h[j + half] = __fmaf_rn(x1, cos_a, __fmul_rn(x0, sin_a));
     }
+}
+
+__global__ void fc_attn_qknorm_rope(float *q, float *k, const float *q_norm_w,
+                                    const float *k_norm_w, int n_head,
+                                    int n_head_kv, int head_dim, float eps,
+                                    int rope_dim, int pos, float theta_base) {
+    qknorm_rope_body(q, k, q_norm_w, k_norm_w, n_head, n_head_kv, head_dim, eps, rope_dim, pos,
+                     theta_base);
+}
+
+/*
+ * fc_attn_qknorm_rope at the position in device int pos[0] (CUDA-graph capture: the recorded
+ * launch replays at every position). Same body, so bit-identical to the host-position kernel at
+ * pos = pos[0]. Same launch shape.
+ */
+__global__ void fc_attn_qknorm_rope_dpos(float *q, float *k, const float *q_norm_w,
+                                         const float *k_norm_w, int n_head,
+                                         int n_head_kv, int head_dim, float eps,
+                                         int rope_dim, const int *pos, float theta_base) {
+    qknorm_rope_body(q, k, q_norm_w, k_norm_w, n_head, n_head_kv, head_dim, eps, rope_dim, pos[0],
+                     theta_base);
 }
 
 } /* extern "C" */

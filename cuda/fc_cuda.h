@@ -957,6 +957,14 @@ int fc_attn_qknorm_rope_ctx(fc_cuda_ctx *ctx, fc_buffer *q, fc_buffer *k,
                             int n_head, int n_head_kv, int head_dim, float eps,
                             int rope_dim, int pos, float theta_base);
 
+/* fc_attn_qknorm_rope_ctx at the position in device int pos[0] (position-invariant launch, for
+ * CUDA-graph capture; the same bits as the host-position launch at pos[0]). -1 if the kernel is
+ * not in the PTX (fc_qsa_dpos_available_ctx). */
+int fc_attn_qknorm_rope_dpos_ctx(fc_cuda_ctx *ctx, fc_buffer *q, fc_buffer *k,
+                                 fc_buffer *q_norm_w, fc_buffer *k_norm_w,
+                                 int n_head, int n_head_kv, int head_dim, float eps,
+                                 int rope_dim, fc_buffer *pos, float theta_base);
+
 /* ================================================================
  * SSM Gated-Delta-Net kernels (loaded from embedded PTX)
  *
@@ -2168,6 +2176,19 @@ int fc_qsa_kv_append_sw_ctx(fc_cuda_ctx *ctx, fc_buffer *k_new, fc_buffer *v_new
                             fc_buffer *v_sink, fc_buffer *k_win, fc_buffer *v_win, int n_head_kv,
                             int head_dim, int max_seq, int pos0, int npos, int sink, int win,
                             int kv_type);
+
+/* fc_qsa_kv_append_sw_ctx of one row at the position in device int pos[0] (position-invariant
+ * launch, for CUDA-graph capture; the same bytes as the host-position append at pos[0]; the
+ * caller guarantees pos[0] < max_seq). FC_KV_Q4 is refused (fc_attn_kv_append_q4_dev_ctx). */
+int fc_qsa_kv_append_dpos_ctx(fc_cuda_ctx *ctx, fc_buffer *k_new, fc_buffer *v_new,
+                              fc_buffer *k_cache, fc_buffer *v_cache, fc_buffer *k_sink,
+                              fc_buffer *v_sink, fc_buffer *k_win, fc_buffer *v_win,
+                              int n_head_kv, int head_dim, int max_seq, fc_buffer *pos, int sink,
+                              int win, int kv_type);
+
+/* 1 if fc_attn_qknorm_rope_dpos_ctx and fc_qsa_kv_append_dpos_ctx can run for kv_type (and
+ * fc_qsa_kv_available_ctx holds). */
+int fc_qsa_dpos_available_ctx(fc_cuda_ctx *ctx, int kv_type);
 
 /* fc_qsa_attn_decode_q4_ctx for a shadowed cache of kv_type FC_KV_Q4 or FC_KV_Q8W. */
 int fc_qsa_attn_decode_sw_ctx(fc_cuda_ctx *ctx, fc_buffer *q, fc_buffer *z,
