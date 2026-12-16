@@ -132,7 +132,8 @@ static FT_BH_INLINE ft_sfpu_vector ft_inksw_capped_tanh(ft_sfpu_vector x, uint32
 }
 
 /** act for one SFPU row: g at register 0, u at register 32 (the next tile), result to 0. Under `probe` the
- *  row gets one raw SFPMAD instead, g * u + g (the rounding probe, read through a Float32 output). */
+ *  row gets one raw SFPMAD instead (the rounding probe, read through a Float32 output), chosen by the T word's
+ *  low two bits (T is unused there): 0 g * u + g, 1 g * 1 + 0 (the load), 2 g * u + 0, 3 g * 1 + u. */
 static FT_BH_INLINE void ft_sfpu_inksw_face(uint32_t t_bits, uint32_t probe)
 {
     int iteration;
@@ -144,7 +145,10 @@ static FT_BH_INLINE void ft_sfpu_inksw_face(uint32_t t_bits, uint32_t probe)
         ft_sfpu_vector uraw = FT_SFPU_DST_LOAD_FLOAT(32);
 
         if (probe) {
-            FT_SFPU_DST_STORE_FLOAT(0, ft_inksw_mad(graw, uraw, graw));
+            const uint32_t kind = t_bits & 3u;
+
+            FT_SFPU_DST_STORE_FLOAT(0, ft_inksw_mad(graw, (kind & 1u) ? one : uraw,
+                                                    kind == 0u ? graw : (kind == 3u ? uraw : zero)));
         } else {
             ft_sfpu_vector g = ft_inksw_mad(graw, ft_inksw_k(t_bits), zero);
             ft_sfpu_vector u = ft_inksw_mad(uraw, ft_inksw_k(t_bits), zero);

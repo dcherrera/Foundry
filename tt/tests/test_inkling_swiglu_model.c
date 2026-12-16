@@ -60,8 +60,8 @@ int main(void)
             worst[m] = fmax(worst[m], fabs((double)ft_inksw_model_float(got[m]) - want) / scale);
         }
         differ += got[0] != got[1];
-        probe_differ += ft_inksw_model_probe(ft_inksw_model_bits(g), ft_inksw_model_bits(u), FT_INKSW_MAD_FUSED) !=
-                        ft_inksw_model_probe(ft_inksw_model_bits(g), ft_inksw_model_bits(u), FT_INKSW_MAD_TWO_ROUNDINGS);
+        probe_differ += ft_inksw_model_probe(ft_inksw_model_bits(g), ft_inksw_model_bits(u), 0u, FT_INKSW_MAD_FUSED) !=
+                        ft_inksw_model_probe(ft_inksw_model_bits(g), ft_inksw_model_bits(u), 0u, FT_INKSW_MAD_TWO_ROUNDINGS);
     }
     printf("        worst relative error: fused %.3g, two roundings %.3g; act differs between modes on %zu, "
            "the probe on %zu of 200000\n", worst[0], worst[1], differ, probe_differ);

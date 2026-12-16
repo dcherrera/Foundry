@@ -144,10 +144,11 @@ static inline uint32_t ft_inksw_model_act(uint32_t graw, uint32_t uraw, uint32_t
     return ft_inksw_model_mad(ft_inksw_model_mad(a, s, 0u, m), b, 0u, m);
 }
 
-/** The probe row: g * u + g, one SFPMAD. */
-static inline uint32_t ft_inksw_model_probe(uint32_t graw, uint32_t uraw, ft_inksw_mad_mode m)
+/** The probe row of kind `kind` (resident_matmul_moe_protocol.h FT_TT_NVFP4_PROBE_MAD), one SFPMAD. */
+static inline uint32_t ft_inksw_model_probe(uint32_t graw, uint32_t uraw, uint32_t kind, ft_inksw_mad_mode m)
 {
-    return ft_inksw_model_mad(graw, uraw, graw, m);
+    return ft_inksw_model_mad(graw, (kind & 1u) ? FT_INKSW_K_ONE : uraw,
+                              kind == 0u ? graw : (kind == 3u ? uraw : 0u), m);
 }
 
 #endif /* FT_TT_INKLING_SWIGLU_MODEL_H */

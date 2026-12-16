@@ -277,7 +277,8 @@ static inline uint32_t ftmoe_list_a1(uint32_t s0, uint32_t col0, uint32_t column
 #define FT_TT_NVFP4_SWIGLU (1u << 27)
 #define FT_TT_NVFP4_RED_T_OFF (1u << 28)
 #define FT_TT_NVFP4_RED_PAIR_SWAP (1u << 29)
-/** Bit 30, the ROUNDING PROBE (tests only): each row gets g * u + g, one SFPMAD, instead of act. */
+/** Bit 30, the ROUNDING PROBE (tests only): each row gets one SFPMAD instead of act, chosen by the slot T word's
+ *  low two bits: 0 g * u + g, 1 g * 1 + 0, 2 g * u + 0, 3 g * 1 + u. */
 #define FT_TT_NVFP4_PROBE_MAD (1u << 30)
 /** The T13 hand-off ring: 16 words at this offset from the queue control block. */
 #define FT_TT_NVFP4_T_RING_OFFSET FT_TT_MOE_MAILBOX_OFFSET
