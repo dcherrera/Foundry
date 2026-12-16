@@ -59,7 +59,7 @@ static void ftnv_pack_format(uint32_t cb)
 }
 #endif
 
-/** The output CB and FTNV_CB_W pack alike (the shipped case: no switch). */
+/** The output CB and FTNV_CB_W pack alike (the shipped case: no switch). PACK thread only. */
 #define FTNV_PACK_SAME(cb_out) (ft_cb_pack_dst_format[cb_out] == ft_cb_pack_dst_format[FTNV_CB_W])
 
 /** Decode tile `index` of the waited codes / scales chunk into the next page of FTNV_CB_W. */
@@ -180,11 +180,9 @@ static void compute_one_nvfp4(ftq_context *ctx, volatile FTQ_L1_PTR uint32_t *pa
         for (uint32_t nt = 0; nt < tile_cols; nt += column_block) {
             const uint32_t columns = (tile_cols - nt) < column_block ? (tile_cols - nt) : column_block;
 
-            if (!FTNV_PACK_SAME(cb_out))
-                FT_TENSIX_PACK(ftnv_pack_format(FTNV_CB_W));
+            FT_TENSIX_PACK(if (!FTNV_PACK_SAME(cb_out)) ftnv_pack_format(FTNV_CB_W));
             ftnv_decode_pass(ctx, cb_in1, tile_inner, depth, column_block, columns, wait_mode);
-            if (!FTNV_PACK_SAME(cb_out))
-                FT_TENSIX_PACK(ftnv_pack_format(cb_out));
+            FT_TENSIX_PACK(if (!FTNV_PACK_SAME(cb_out)) ftnv_pack_format(cb_out));
             ftnv_matmul_restore(cb_in0, depth, column_block, transpose);
 
             FT_TENSIX_MATH(ft_tensix_math_wait_for_dest_available());
@@ -201,8 +199,9 @@ static void compute_one_nvfp4(ftq_context *ctx, volatile FTQ_L1_PTR uint32_t *pa
                 FT_TENSIX_UNPACK(ft_tensix_compute_cb_pop_front(cb_in0, a_chunk));
                 FT_TENSIX_UNPACK(ft_tensix_compute_cb_pop_front(FTNV_CB_W, chunk));
             }
-            if (pairs)
+            if (pairs) {
                 FT_TENSIX_MATH(ftnv_epilogue(ctx, columns));
+            }
             FT_TENSIX_MATH(ftmm_math_dest_section_done());
 
             FT_TENSIX_PACK(ft_tensix_packer_wait_for_math_done());
