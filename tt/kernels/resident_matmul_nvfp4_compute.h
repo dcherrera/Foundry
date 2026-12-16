@@ -41,6 +41,27 @@
 #define FTNV_CB_SCALES FT_TT_NVFP4_CB_SCALES
 #define FTNV_CB_W FT_TT_NVFP4_CB_W
 
+#ifdef FT_TRISC_PACK
+/**
+ * Point the packer at `cb`'s format. The triad configures it once for the output CB; the decode packs bf16
+ * pages into FTNV_CB_W, so an output CB of another format (the Float32 control of plan 1.2's gate,
+ * matmul_nvfp4_f32out.cbtable) switches around every decode pass. Waits for the packer to go idle first.
+ * When the two formats agree (every shipped table) the callers' condition is false at compile time.
+ */
+static void ftnv_pack_format(uint32_t cb)
+{
+    FT_BH_TTINSN_STALLWAIT(FT_BH_STALLWAIT_BLOCK_CFG, FT_BH_STALLWAIT_COND_PACK);
+    ft_tensix_pack_hw_configure(ft_cb_pack_src_format[cb], ft_cb_pack_dst_format[cb], ft_tensix_cb(cb)->fifo_page_size,
+                                ft_cb_pack_tile_num_faces[cb], ft_cb_pack_partial_face[cb], 0 /*relu_config*/,
+                                FT_CB_DST_ACCUM_FP32);
+    ft_tensix_pack_init(ft_cb_pack_src_format[cb], ft_cb_pack_tile_face_rows[cb], ft_cb_pack_tile_num_faces[cb],
+                        1 /*num_tiles*/);
+}
+#endif
+
+/** The output CB and FTNV_CB_W pack alike (the shipped case: no switch). */
+#define FTNV_PACK_SAME(cb_out) (ft_cb_pack_dst_format[cb_out] == ft_cb_pack_dst_format[FTNV_CB_W])
+
 /** Decode tile `index` of the waited codes / scales chunk into the next page of FTNV_CB_W. */
 static void ftnv_decode_tile(ftq_context *ctx, uint32_t cb_codes, uint32_t index, uint32_t wait_mode)
 {
@@ -159,7 +180,11 @@ static void compute_one_nvfp4(ftq_context *ctx, volatile FTQ_L1_PTR uint32_t *pa
         for (uint32_t nt = 0; nt < tile_cols; nt += column_block) {
             const uint32_t columns = (tile_cols - nt) < column_block ? (tile_cols - nt) : column_block;
 
+            if (!FTNV_PACK_SAME(cb_out))
+                FT_TENSIX_PACK(ftnv_pack_format(FTNV_CB_W));
             ftnv_decode_pass(ctx, cb_in1, tile_inner, depth, column_block, columns, wait_mode);
+            if (!FTNV_PACK_SAME(cb_out))
+                FT_TENSIX_PACK(ftnv_pack_format(cb_out));
             ftnv_matmul_restore(cb_in0, depth, column_block, transpose);
 
             FT_TENSIX_MATH(ft_tensix_math_wait_for_dest_available());
