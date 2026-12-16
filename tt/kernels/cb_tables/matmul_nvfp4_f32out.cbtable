@@ -15,4 +15,6 @@ cb  0  Float16_b 32 32 16 4
 cb  1  Bfp4_b    32 32 16 4
 cb  2  Bfp4_b    32 32 16 4
 cb  3  Float16_b 32 32 16 4
+cb  4  Bfp8_b    32 32 16 4
+cb  5  Bfp8_b    32 32 16 4
 cb 16  Float32   32 32 16 4

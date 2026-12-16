@@ -21,7 +21,12 @@
  * MVMUL, pop, Dst handshake and push is issued even while aborting.
  *
  * Fixed CB indices (the CB table is matmul_nvfp4.cbtable): 0 activation, 1 codes (compile-time arg 1),
- * 2 scales, 3 decoded weights, 16 output.
+ * 2 scales, 3 decoded weights, 16 output; 4 / 5 the MXFP8 codes and scales.
+ *
+ * MXFP8 (plan 1.3, column-block word bit FT_TT_MXFP8_FLAG): phase D reads cb 4 / cb 5 (Bfp8_b) and decodes
+ * with the plan 0.4 software decode (ft_tensix_sfpu_mxfp8_decode.h) into the same FTNV_CB_W; phase M, the
+ * EPILOGUE and the pack are the NVFP4 ones. Phase D reconfigures SrcA for its codes CB every pass, so a
+ * residency may mix NVFP4 and MXFP8 descriptors.
  *
  * @status New 2026-12-16 (Inkling-2-Mini on p150, plan 1.1).
  * @issues None
@@ -34,6 +39,7 @@
 
 #include "ft_tensix_compute_sfpu.h"
 #include "ft_tensix_sfpu_inkling_swiglu.h"
+#include "ft_tensix_sfpu_mxfp8_decode.h"
 #include "ft_tensix_sfpu_nvfp4_decode.h"
 
 #include "resident_matmul_moe_protocol.h"
@@ -62,20 +68,29 @@ static void ftnv_pack_format(uint32_t cb)
 /** The output CB and FTNV_CB_W pack alike (the shipped case: no switch). PACK thread only. */
 #define FTNV_PACK_SAME(cb_out) (ft_cb_pack_dst_format[cb_out] == ft_cb_pack_dst_format[FTNV_CB_W])
 
-/** Decode tile `index` of the waited codes / scales chunk into the next page of FTNV_CB_W. */
-static void ftnv_decode_tile(ftq_context *ctx, uint32_t cb_codes, uint32_t index, uint32_t wait_mode)
+/** Decode tile `index` of the waited codes / scales chunk (NVFP4, or MXFP8 when `mx`) into the next page of
+ *  FTNV_CB_W. */
+static void ftnv_decode_tile(ftq_context *ctx, uint32_t cb_codes, uint32_t cb_scales, bool mx, uint32_t index,
+                             uint32_t wait_mode)
 {
     (void)cb_codes; /* each thread uses only some arguments */
+    (void)cb_scales;
+    (void)mx;
     (void)index;
     FT_TENSIX_MATH(ft_tensix_math_datacopy_init((uint32_t)ft_cb_unpack_num_face_rows[cb_codes] *
                                                 ft_cb_unpack_num_face_cols[cb_codes]));
     FT_TENSIX_MATH(ft_tensix_math_wait_for_dest_available());
     FT_TENSIX_UNPACK(ft_tensix_unpack_a(cb_codes, index));
     FT_TENSIX_MATH(ft_tensix_math_datacopy(0));
-    FT_TENSIX_UNPACK(ft_tensix_unpack_a(FTNV_CB_SCALES, index));
+    FT_TENSIX_UNPACK(ft_tensix_unpack_a(cb_scales, index));
     FT_TENSIX_MATH(ft_tensix_math_datacopy(1));
-    FT_TENSIX_MATH(ft_tensix_math_nvfp4_decode_tile_init());
-    FT_TENSIX_MATH(ft_tensix_math_nvfp4_decode_tile());
+    if (mx) {
+        FT_TENSIX_MATH(ft_tensix_math_mxfp8_decode_tile_init());
+        FT_TENSIX_MATH(ft_tensix_math_mxfp8_decode_tile());
+    } else {
+        FT_TENSIX_MATH(ft_tensix_math_nvfp4_decode_tile_init());
+        FT_TENSIX_MATH(ft_tensix_math_nvfp4_decode_tile());
+    }
     FT_TENSIX_MATH(ftmm_math_dest_section_done());
     (void)ftq_cb_reserve_back_stoppable(ctx, (int32_t)FTNV_CB_W, 1, wait_mode);
     FT_TENSIX_PACK(ft_tensix_packer_wait_for_math_done());
@@ -85,10 +100,12 @@ static void ftnv_decode_tile(ftq_context *ctx, uint32_t cb_codes, uint32_t index
 }
 
 /** Phase D of one pass: every K block's `columns * depth` real tiles decoded, pad pages after. */
-static void ftnv_decode_pass(ftq_context *ctx, uint32_t cb_codes, uint32_t tile_inner, uint32_t depth,
+static void ftnv_decode_pass(ftq_context *ctx, bool mx, uint32_t cb_in1, uint32_t tile_inner, uint32_t depth,
                              uint32_t column_block, uint32_t columns, uint32_t wait_mode)
 {
     const uint32_t chunk = depth * column_block;
+    const uint32_t cb_codes = mx ? FT_TT_MXFP8_CB_CODES : cb_in1;
+    const uint32_t cb_scales = mx ? FT_TT_MXFP8_CB_SCALES : FTNV_CB_SCALES;
 
     FT_TENSIX_UNPACK(ft_tensix_unpack_reconfigure_srca_format(ft_cb_unpack_src_format[cb_codes],
                                                               ft_cb_unpack_dst_format[cb_codes],
@@ -98,15 +115,15 @@ static void ftnv_decode_pass(ftq_context *ctx, uint32_t cb_codes, uint32_t tile_
                                                  ft_cb_unpack_num_face_cols[cb_codes]));
     for (uint32_t kt = 0; kt < tile_inner; kt += depth) {
         (void)ftq_cb_wait_front_stoppable(ctx, (int32_t)cb_codes, (int32_t)chunk, wait_mode);
-        (void)ftq_cb_wait_front_stoppable(ctx, (int32_t)FTNV_CB_SCALES, (int32_t)chunk, wait_mode);
+        (void)ftq_cb_wait_front_stoppable(ctx, (int32_t)cb_scales, (int32_t)chunk, wait_mode);
         for (uint32_t t = 0; t < columns * depth; t++)
-            ftnv_decode_tile(ctx, cb_codes, t, wait_mode);
+            ftnv_decode_tile(ctx, cb_codes, cb_scales, mx, t, wait_mode);
         for (uint32_t t = columns * depth; t < chunk; t++) {
             (void)ftq_cb_reserve_back_stoppable(ctx, (int32_t)FTNV_CB_W, 1, wait_mode);
             FT_TENSIX_PACK(ft_tensix_compute_cb_push_back(FTNV_CB_W, 1));
         }
         FT_TENSIX_UNPACK(ft_tensix_compute_cb_pop_front(cb_codes, chunk));
-        FT_TENSIX_UNPACK(ft_tensix_compute_cb_pop_front(FTNV_CB_SCALES, chunk));
+        FT_TENSIX_UNPACK(ft_tensix_compute_cb_pop_front(cb_scales, chunk));
     }
 }
 
@@ -173,6 +190,7 @@ static void compute_one_nvfp4(ftq_context *ctx, volatile FTQ_L1_PTR uint32_t *pa
     const uint32_t transpose = (parameters[kMatmulBNMajor] & FT_TT_NVFP4_FLAG_NO_TRANSPOSE) != 0u ? 0u : 1u;
     /* EPILOGUE (plan 1.2): pairs (g_j, u_j) -> act_j, one bf16 tile a pair; the reader refuses other shapes. */
     const bool pairs = (block_word & FT_TT_NVFP4_SWIGLU) != 0u;
+    const bool mx = (block_word & FT_TT_MXFP8_FLAG) != 0u;
 
     for (uint32_t mt = 0; mt < tile_rows; mt += row_block) {
         const uint32_t rows = (tile_rows - mt) < row_block ? (tile_rows - mt) : row_block;
@@ -181,7 +199,7 @@ static void compute_one_nvfp4(ftq_context *ctx, volatile FTQ_L1_PTR uint32_t *pa
             const uint32_t columns = (tile_cols - nt) < column_block ? (tile_cols - nt) : column_block;
 
             FT_TENSIX_PACK(if (!FTNV_PACK_SAME(cb_out)) ftnv_pack_format(FTNV_CB_W));
-            ftnv_decode_pass(ctx, cb_in1, tile_inner, depth, column_block, columns, wait_mode);
+            ftnv_decode_pass(ctx, mx, cb_in1, tile_inner, depth, column_block, columns, wait_mode);
             FT_TENSIX_PACK(if (!FTNV_PACK_SAME(cb_out)) ftnv_pack_format(cb_out));
             ftnv_matmul_restore(cb_in0, depth, column_block, transpose);
 

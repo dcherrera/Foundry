@@ -89,7 +89,11 @@ enum { kArgMoeExpertStride = 26 };
 enum { kArgMoeExpertCount = 27 };
 /** A 64 B, 64 B-aligned L1 scratch on this core the slot segment is read into. */
 enum { kArgMoeScratch = 28 };
-enum { kArgMoeCount = 29 };
+/** The NVFP4 build only: bytes from one MXFP8 expert to the next (FT_TT_MXFP8_FLAG descriptors), 64 B
+ *  aligned; 0 = the residency placed no MXFP8 rings and runs no MXFP8 descriptor. Every other build reads
+ *  nothing here. */
+enum { kArgMoeMxfp8Stride = 29 };
+enum { kArgMoeCount = 30 };
 
 /** The bytes the reader reads from the slot: the aligned 64 B segment holding the entry. */
 #define FT_TT_MOE_SLOT_SEGMENT_BYTES 64u
@@ -283,6 +287,34 @@ static inline uint32_t ftmoe_list_a1(uint32_t s0, uint32_t col0, uint32_t column
 /** The T13 hand-off ring: 16 words at this offset from the queue control block. */
 #define FT_TT_NVFP4_T_RING_OFFSET FT_TT_MOE_MAILBOX_OFFSET
 #define FT_TT_NVFP4_T_RING_MASK 15u
+
+/* ------------------------------------------------------------------------------------
+ * MXFP8 EXPERTS in the NVFP4 build (Inkling p150 plan 1.3, spec §5.4 / §16; layers 20-23): column-block
+ * word (15) bit 26. B is a stack of MXFP8 tiles in the artifact's per-COLUMN grouping (foundry
+ * convert/ft_mxfp8.h): a column of `kc` K-tiles is kc x 1024 B of e4m3 datums, then kc x 32 B of ue8m0
+ * scales (tile row r's at byte r), so column n of an expert starts at n x kc x 1056 B (kc = Kt, or one
+ * expert's Kt for K-experts). The e4m3 bytes land in a codes page (cb 4, Bfp8_b, exponents preset 127) and
+ * the scale bytes, copied by the reader into each row's exponent slots, in a scale page (cb 5, Bfp8_b,
+ * datums preset 1.0); the compute decodes them in software (kernels/ft_tensix_sfpu_mxfp8_decode.h, plan
+ * 0.4: exact on every byte, subnormals included) into the same bf16 pass ring (cb 3), then the same
+ * transposed matmul and EPILOGUE as NVFP4 (T13 from the slot, as for NVFP4; the host writes 1.0 there for
+ * a layer without T). The expert stride is kArgMoeMxfp8Stride; indirect, K-experts and LIST resolve as for
+ * NVFP4 with it. Host contract: an MXFP8 descriptor only on a residency that placed cb 4 / cb 5 and passes
+ * a nonzero kArgMoeMxfp8Stride (the reader presets those rings at boot only then; a zero stride refuses the
+ * descriptor). A block's scale bytes are staged in the scratch's staging area (unused by this build
+ * otherwise): at most FT_TT_MXFP8_STAGE_TILES tiles a block.
+ * ---------------------------------------------------------------------------------- */
+#define FT_TT_MXFP8_FLAG (1u << 26)
+#define FT_TT_MXFP8_DATA_BYTES 1024u
+#define FT_TT_MXFP8_SCALE_BYTES 32u
+#define FT_TT_MXFP8_DRAM_TILE_BYTES (FT_TT_MXFP8_DATA_BYTES + FT_TT_MXFP8_SCALE_BYTES) /* 1056 */
+#define FT_TT_MXFP8_EXPONENT_BYTES 64u
+#define FT_TT_MXFP8_PAGE_BYTES (FT_TT_MXFP8_EXPONENT_BYTES + FT_TT_MXFP8_DATA_BYTES) /* a Bfp8_b page */
+#define FT_TT_MXFP8_CB_CODES 4u
+#define FT_TT_MXFP8_CB_SCALES 5u
+#define FT_TT_MXFP8_EXPONENT_127_WORD 0x7F7F7F7Fu
+#define FT_TT_MXFP8_DATUM_ONE_WORD 0x40404040u /* four Bfp8_b datums, sign 0, magnitude 64 = 1.0 */
+#define FT_TT_MXFP8_STAGE_TILES ((2u * FT_TT_MOE_STAGE_HALF_BYTES) / FT_TT_MXFP8_SCALE_BYTES)
 
 /* ------------------------------------------------------------------------------------
  * Error code, continuing resident_queue_protocol.h's kErr list (which ends at 12).

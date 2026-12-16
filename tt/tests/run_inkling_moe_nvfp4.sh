@@ -2,13 +2,14 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright (C) 2026 David (Corey) Herrera
 #
-# run_inkling_moe_nvfp4.sh — Inkling-2-Mini on p150, plan 1.1 (gate G2) + 1.2 (epilogue) on the card host: build
-#   the stock bf16 rtriad (the reference arm), rtriad_nvfp4, its two red builds and its Float32-output control,
-#   the card binary, probe the cores, run, probe again, and check every core is idle. The caller holds the card (a scheduler --tt job); this script takes none.
+# run_inkling_moe_nvfp4.sh — Inkling-2-Mini on p150, plan 1.1 (gate G2) + 1.2 (epilogue) + 1.3 (MXFP8 experts)
+#   on the card host: build the stock bf16 rtriad (the reference arm), rtriad_nvfp4, its two NVFP4 and two MXFP8
+#   red builds and its Float32-output control, the card binary, probe the cores, run the NVFP4 pass and the
+#   --mxfp8 pass, probe again, and check every core is idle. The caller holds the card (a scheduler --tt job); this script takes none.
 #
 #   OUT=<dir> FD=<foundry checkout> PROG=<dir> [CORE_INDEX=75] [PROBE_CORES=all] bash run_inkling_moe_nvfp4.sh
 #
-# Result: $OUT/result.txt (ALLDONE last), $OUT/moe.txt the full card log.
+# Result: $OUT/result.txt (ALLDONE last), $OUT/moe.txt and $OUT/moe_mx.txt the full card logs.
 # status: new 2026-12-16.  issues: none known.  todo: none.
 set -u
 FD=${FD:?foundry checkout}
@@ -39,9 +40,11 @@ build rtriad 0,1,2048,2048,1 0,1,16,1 16,2048,1 matmul_float16b ""
 build rtriad_nvfp4 0,1,2048,576,1 0,1,16,1 16,2048,1 matmul_nvfp4 "$NV"
 build rtriad_nvfp4_lutred 0,1,2048,576,1 0,1,16,1 16,2048,1 matmul_nvfp4 "$NV -DFT_E2M1_LUT_RED"
 build rtriad_nvfp4_scalered 0,1,2048,576,1 0,1,16,1 16,2048,1 matmul_nvfp4 "$NV -DFT_NVFP4_DECODE_RED_SCALE"
+build rtriad_nvfp4_mxrebias 0,1,2048,576,1 0,1,16,1 16,2048,1 matmul_nvfp4 "$NV -DFT_MXFP8_DECODE_RED_REBIAS"
+build rtriad_nvfp4_mxsubnorm 0,1,2048,576,1 0,1,16,1 16,2048,1 matmul_nvfp4 "$NV -DFT_MXFP8_DECODE_RED_SUBNORMAL"
 # plan 1.2's control: the same program packing Float32 (the card's own gate / up sums for the epilogue gate).
 build rtriad_nvfp4_f32out 0,1,2048,576,1 0,1,16,1 16,4096,1 matmul_nvfp4_f32out "$NV"
-for r in rtriad_nvfp4_lutred rtriad_nvfp4_scalered; do
+for r in rtriad_nvfp4_lutred rtriad_nvfp4_scalered rtriad_nvfp4_mxrebias rtriad_nvfp4_mxsubnorm; do
   cmp -s "$PROG/rtriad_nvfp4/trisc1.elf" "$PROG/$r/trisc1.elf" && stop "RED BUILD $r IDENTICAL TO THE REAL ONE"
 done
 for f in fw_brisc.elf fw_ncrisc.elf fw_trisc0.elf fw_trisc1.elf fw_trisc2.elf; do
@@ -71,6 +74,11 @@ FT_TT_EPILOGUE_DUMP=$OUT/probe FT_TT_DRIVER=udrv FT_TT_FIRMWARE_DIR=$PROG/rtriad
   "$PROG/rtriad_nvfp4_lutred" "$PROG/rtriad_nvfp4_scalered" "$PROG/rtriad_nvfp4_f32out" > "$OUT/moe.txt" 2>&1
 say "moe rc=$?"
 grep -a "ok \|FAIL\|PRICE\|EPILOGUE\|PACKER\|MODEL\|DIAG\|^==\|^--\|checks," "$OUT/moe.txt" | cut -c1-260 | sed 's/^/   /' >> "$RES"
+FT_TT_EPILOGUE_DUMP=$OUT/probe_mx FT_TT_DRIVER=udrv FT_TT_FIRMWARE_DIR=$PROG/rtriad FT_TT_TENSIX_INDEX=$CORE_INDEX \
+  timeout 1500 ./build-inkmoe/test_inkling_moe_nvfp4 --mxfp8 "$PROG/rtriad" "$PROG/rtriad_nvfp4" \
+  "$PROG/rtriad_nvfp4_mxrebias" "$PROG/rtriad_nvfp4_mxsubnorm" "$PROG/rtriad_nvfp4_f32out" > "$OUT/moe_mx.txt" 2>&1
+say "moe --mxfp8 rc=$?"
+grep -a "ok \|FAIL\|PRICE\|EPILOGUE\|PACKER\|MODEL\|DIAG\|^==\|^--\|checks," "$OUT/moe_mx.txt" | cut -c1-260 | sed 's/^/   /' >> "$RES"
 # shellcheck disable=SC2086
 FT_TT_DRIVER=udrv "$T" probe "$PROBE_CORES" --write --driver udrv $VA > "$OUT/cores_after.txt" 2>&1
 say "cores after: $(grep -a '^probe:' "$OUT/cores_after.txt" | tail -1)"

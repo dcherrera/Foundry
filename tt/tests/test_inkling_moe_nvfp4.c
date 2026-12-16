@@ -32,11 +32,19 @@
  *            Pantheon's float act (sanity); reds t13_off and pair_swap DIFFER. Two rounds (max |T g| 6, 40).
  * Price: host wall around each arm (the decode is the difference).
  *
+ * --mxfp8 (plan 1.3): the same stages with MXFP8 stacks (FT_TT_MXFP8_FLAG descriptors, the artifact's per-column
+ * grouping, random e4m3 bytes incl. every subnormal, ue8m0 100..140) on the same rtriad_nvfp4 with the MXFP8 rings
+ * placed beside the NVFP4 ones (the member layout Pantheon uses), gate/up depth 18 (the 72-page MXFP8 rings hold
+ * two chunks). kArgMoeExpertStride holds a decoy, so a reader that took the NVFP4 stride would DIFFER. The red
+ * programs are the MXFP8 decode reds (rebias, subnormal path off). One more stage, mixed: one residency running
+ * MXFP8 and NVFP4 descriptors alternately from two stacks, each IDENTICAL to its reference.
+ *
  * Usage (run_inkling_moe_nvfp4.sh builds the programs and probes the cores):
  *   FT_TT_FIRMWARE_DIR=<prog>/rtriad FT_TT_TENSIX_INDEX=75 ./build-inkmoe/test_inkling_moe_nvfp4 \
  *     <prog>/rtriad <prog>/rtriad_nvfp4 <prog>/rtriad_nvfp4_lutred <prog>/rtriad_nvfp4_scalered [<prog>/rtriad_nvfp4_f32out]
+ *   ... --mxfp8 <prog>/rtriad <prog>/rtriad_nvfp4 <prog>/rtriad_nvfp4_mxrebias <prog>/rtriad_nvfp4_mxsubnorm [f32out]
  *
- * @status New 2026-12-16 (Inkling-2-Mini on p150, plan 1.1).
+ * @status New 2026-12-16 (Inkling-2-Mini on p150, plan 1.1); --mxfp8 2026-12-16 (plan 1.3).
  * @issues None
  * @todo None
  */
@@ -50,6 +58,7 @@
 #include <string.h>
 #include <time.h>
 
+#include "../convert/ft_mxfp8.h"
 #include "../convert/ft_nvfp4.h"
 #include "../kernels/resident_matmul_block_protocol.h"
 #include "../kernels/resident_matmul_moe_protocol.h"
@@ -68,6 +77,14 @@
 #define TILE_VALUES 1024u
 #define BF16_TILE 2048u
 #define NV_TILE FT_NVFP4_TILE_BYTES
+#define MX_TILE FT_TT_MXFP8_DRAM_TILE_BYTES
+/** --mxfp8: the B stacks are MXFP8 (plan 1.3), else NVFP4. */
+static bool g_mx;
+/** DRAM bytes a B tile takes in the run's format (MXFP8: per column, kc x 1056 B). */
+#define B_TILE (g_mx ? MX_TILE : NV_TILE)
+#define FMT (g_mx ? "MXFP8" : "NVFP4")
+/** A check's label in the run's format. */
+#define LABEL(nvfp4_text, mxfp8_text) (g_mx ? (mxfp8_text) : (nvfp4_text))
 #define EXPERTS 8u
 #define RANKS 8u
 /* Gate/up (w13): 2304 out (gate rows then up rows) x 2304 in; a member's slice of NT columns at C0. */
@@ -75,14 +92,15 @@
 #define NT_FULL 72u
 #define NT 16u
 #define C0 24u
-#define DEPTH 24u
+#define DEPTH (g_mx ? 18u : 24u) /* MXFP8: two chunks of NB 2 in the 72-page rings */
 #define EXPERT_TILES (KT * NT_FULL)
-#define STRIDE (EXPERT_TILES * NV_TILE) /* 2,985,984 B */
+#define STRIDE (EXPERT_TILES * B_TILE) /* 2,985,984 B NVFP4, 5,474,304 B MXFP8 */
+#define NV_STRIDE (EXPERT_TILES * NV_TILE)
 /* Down (w2): 2304 out x 1152 in, per expert Kt 36; the same NT slice at C0D. */
 #define DOWN_KT 36u
 #define C0D 40u
 #define DOWN_TILES (DOWN_KT * NT_FULL)
-#define DOWN_STRIDE (DOWN_TILES * NV_TILE) /* 1,492,992 B */
+#define DOWN_STRIDE (DOWN_TILES * B_TILE) /* 1,492,992 B NVFP4, 2,737,152 B MXFP8 */
 /* LIST mode. */
 #define LIST_N 3u
 #define LIST_CELL0 96u
@@ -95,6 +113,7 @@
 /* Rings: every chunk (24, 48, 36) divides them; the decoded-weight ring holds the longest pass (288). */
 #define RING_IN 144u
 #define RING_W 288u
+#define RING_MX 72u /* the MXFP8 rings (Bfp8_b pages): chunks 18, 36 */
 
 #define BANK_A 0u
 #define BANK_B 1u
@@ -104,7 +123,8 @@
 #define DRAM_BASE 0x00200000u
 #define A_DOWN_BASE (DRAM_BASE + 0x00080000u)
 #define SLOT_ADDRESS (DRAM_BASE + 0x00400000u)
-#define DOWN_BASE (DRAM_BASE + 0x02000000u)
+#define DOWN_BASE (DRAM_BASE + (g_mx ? 0x04000000u : 0x02000000u)) /* past the gate/up stack */
+#define MIX_NV_BASE (DRAM_BASE + 0x08000000u) /* the mixed stage's NVFP4 stack */
 #define R_KEXP_BASE (DRAM_BASE + 0x02000000u)
 #define R_LIST_BASE (DRAM_BASE + 0x03000000u)
 #define R_LISTD_BASE (DRAM_BASE + 0x04800000u)
@@ -145,7 +165,9 @@ typedef struct {
 typedef struct {
     const ft_tt_program_directory *program;
     bool nvfp4;                /* the CB layout of rtriad_nvfp4 (else the stock bf16 rtriad's) */
-    uint32_t stride, count;    /* the residency's kArgMoeExpertStride / kArgMoeExpertCount */
+    uint32_t stride, count;    /* the residency's kArgMoeExpertStride / kArgMoeExpertCount (MXFP8 runs:
+                                  kArgMoeMxfp8Stride) */
+    uint32_t nv_stride;        /* MXFP8 runs: kArgMoeExpertStride; 0 = a decoy (half the stride) */
     uint32_t descriptors;
     uint32_t words[MAX_DESCRIPTORS][FT_TT_QUEUE_MATMUL_WORDS];
     uint32_t a1[MAX_DESCRIPTORS];
@@ -215,9 +237,31 @@ static int dram_io(moe_test *t, uint32_t bank, uint32_t address, void *bytes, si
     return FT_TT_OK;
 }
 
-/** `tiles` random NVFP4_IN tiles: random nibbles, S uniform over the normal e4m3 range. */
-static void random_nvfp4(unsigned char *out, size_t tiles)
+/** MXFP8: `tiles` (whole columns of `kt`) of random e4m3 bytes (every code but the NaNs 0x7f / 0xff, so every
+ *  subnormal) and ue8m0 scales uniform over 100..140, in the artifact's per-column grouping. */
+static void random_mxfp8(unsigned char *out, size_t tiles, uint32_t kt)
 {
+    for (size_t c = 0; c < tiles / kt; c++) {
+        unsigned char *column = out + c * kt * MX_TILE;
+
+        for (size_t b = 0; b < (size_t)kt * FT_MXFP8_TILE_DATA_BYTES; b++) {
+            unsigned char v = (unsigned char)random_u32();
+
+            column[b] = (v & 0x7Fu) == 0x7Fu ? (unsigned char)(v ^ 1u) : v;
+        }
+        for (size_t b = 0; b < (size_t)kt * FT_MXFP8_TILE_SCALE_BYTES; b++)
+            column[(size_t)kt * FT_MXFP8_TILE_DATA_BYTES + b] = (unsigned char)(100u + random_u32() % 41u);
+    }
+}
+
+/** `tiles` random tiles of the format (`kt` tiles a column): NVFP4_IN (random nibbles, S uniform over the
+ *  normal e4m3 range) or MXFP8 (random_mxfp8). */
+static void random_stack(bool mx, unsigned char *out, size_t tiles, uint32_t kt)
+{
+    if (mx) {
+        random_mxfp8(out, tiles, kt);
+        return;
+    }
     for (size_t t = 0; t < tiles; t++) {
         unsigned char *tile = out + t * NV_TILE;
 
@@ -228,13 +272,28 @@ static void random_nvfp4(unsigned char *out, size_t tiles)
     }
 }
 
-/** bf16 tiles of `count` NVFP4_IN tiles, transposed into the stock rtriad's orientation (rows = K). */
-static int expand_transposed(const unsigned char *tiles, size_t count, uint16_t *out)
+/** bf16 IN tiles of `count` tiles of the format from a column start (`kt` tiles a column). */
+static int expand_tiles(bool mx, const unsigned char *tiles, size_t count, uint32_t kt, uint16_t *out)
+{
+    if (!mx)
+        return ft_nvfp4_expand_tiles(tiles, count, out) == FT_NVFP4_OK ? 0 : -1;
+    for (size_t c = 0; c < count / kt; c++) {
+        const unsigned char *column = tiles + c * kt * MX_TILE;
+
+        if (ft_mxfp8_expand_tiles(column, column + (size_t)kt * FT_MXFP8_TILE_DATA_BYTES, kt,
+                                  out + c * kt * TILE_VALUES) != FT_MXFP8_OK)
+            return -1;
+    }
+    return count % kt == 0u ? 0 : -1;
+}
+
+/** bf16 tiles of `count` tiles of the format, transposed into the stock rtriad's orientation (rows = K). */
+static int expand_transposed(bool mx, const unsigned char *tiles, size_t count, uint32_t kt, uint16_t *out)
 {
     uint16_t *in = malloc(count * BF16_TILE);
     int rc = -1;
 
-    if (in && ft_nvfp4_expand_tiles(tiles, count, in) == FT_NVFP4_OK) {
+    if (in && expand_tiles(mx, tiles, count, kt, in) == 0) {
         ft_tt_nvfp4_decode_transpose_tiles(in, (uint32_t)count, out);
         rc = 0;
     }
@@ -250,9 +309,8 @@ static int upload_gate_up(moe_test *t, uint32_t seed)
     g_random = seed;
     for (size_t i = 0; i < (size_t)KT * TILE_VALUES; i++)
         t->a[i] = bf16_of(random_value());
-    random_nvfp4(t->stack, (size_t)EXPERTS * EXPERT_TILES);
-    rc = ft_nvfp4_expand_tiles(t->stack, (size_t)EXPERTS * EXPERT_TILES, t->expanded) == FT_NVFP4_OK ? FT_TT_OK
-                                                                                                 : FT_TT_ERROR;
+    random_stack(g_mx, t->stack, (size_t)EXPERTS * EXPERT_TILES, KT);
+    rc = expand_tiles(g_mx, t->stack, (size_t)EXPERTS * EXPERT_TILES, KT, t->expanded) == 0 ? FT_TT_OK : FT_TT_ERROR;
     if (rc == FT_TT_OK)
         rc = dram_io(t, BANK_A, DRAM_BASE, t->a, (size_t)KT * BF16_TILE, true);
     if (rc == FT_TT_OK)
@@ -269,8 +327,8 @@ static int upload_rank_reference(moe_test *t)
     if (ref) {
         rc = FT_TT_OK;
         for (uint32_t r = 0; r < RANKS && rc == FT_TT_OK; r++)
-            if (expand_transposed(t->stack + ((size_t)t->idx[r] * EXPERT_TILES + (size_t)C0 * KT) * NV_TILE,
-                                  (size_t)NT * KT, ref + (size_t)r * NT * KT * TILE_VALUES) != 0)
+            if (expand_transposed(g_mx, t->stack + ((size_t)t->idx[r] * EXPERT_TILES + (size_t)C0 * KT) * B_TILE,
+                                  (size_t)NT * KT, KT, ref + (size_t)r * NT * KT * TILE_VALUES) != 0)
                 rc = FT_TT_ERROR;
         if (rc == FT_TT_OK)
             rc = dram_io(t, BANK_R, DRAM_BASE, ref, (size_t)RANKS * NT * KT * BF16_TILE, true);
@@ -306,9 +364,20 @@ static int place_cbs(moe_test *t, bool nvfp4, uint32_t out_tile)
         { CB_OUT, out_tile, 2u },
         { CB_SCRATCH, FT_TT_MOE_SCRATCH_BYTES, 1u },
     };
-    ft_tt_launch_cb_entry placed[6];
-    const unsigned count = nvfp4 ? 6u : 4u;
-    int rc = ft_tt_op_cb_place(nvfp4 ? nv : bf16, count, placed, t->cb_buffer, sizeof(t->cb_buffer),
+    /* MXFP8 runs: the NVFP4 member's CBs and the MXFP8 rings, the layout a Pantheon member holds. */
+    ft_tt_op_cb_request mx[8] = {
+        { CB_IN0, BF16_TILE, RING_IN },
+        { CB_IN1, NV_TILE, RING_IN },
+        { FT_TT_NVFP4_CB_SCALES, NV_TILE, RING_IN },
+        { FT_TT_NVFP4_CB_W, BF16_TILE, RING_W },
+        { FT_TT_MXFP8_CB_CODES, FT_TT_MXFP8_PAGE_BYTES, RING_MX },
+        { FT_TT_MXFP8_CB_SCALES, FT_TT_MXFP8_PAGE_BYTES, RING_MX },
+        { CB_OUT, out_tile, 2u },
+        { CB_SCRATCH, FT_TT_MOE_SCRATCH_BYTES, 1u },
+    };
+    ft_tt_launch_cb_entry placed[8];
+    const unsigned count = !nvfp4 ? 4u : g_mx ? 8u : 6u;
+    int rc = ft_tt_op_cb_place(!nvfp4 ? bf16 : g_mx ? mx : nv, count, placed, t->cb_buffer, sizeof(t->cb_buffer),
                                &t->config.local_cb_mask);
 
     t->scratch = placed[count - 1u].address;
@@ -337,6 +406,8 @@ static void base_words(moe_test *t, uint32_t *w, uint32_t kt, uint32_t nt, uint3
     w[FT_TT_QUEUE_MATMUL_DEPTH] = depth;
     w[FT_TT_QUEUE_MATMUL_B_N_MAJOR] = 1u | (1u << 8) | flags;
     w[FT_TT_QUEUE_MATMUL_COLUMN_BLOCK] = ftmm_block_word(1u, column_block);
+    if (g_mx && (flags & FT_TT_MOE_FLAG_INDIRECT) != 0u)
+        w[FT_TT_QUEUE_MATMUL_COLUMN_BLOCK] |= FT_TT_MXFP8_FLAG;
 }
 
 /** The 8 rank descriptors of the gate/up slice: NVFP4 (indirect, constant B base) or bf16 (host address). */
@@ -351,7 +422,7 @@ static void rank_arm(moe_test *t, moe_arm *arm, const ft_tt_program_directory *p
     arm->descriptors = RANKS;
     for (uint32_t r = 0; r < RANKS; r++) {
         if (nvfp4)
-            base_words(t, arm->words[r], KT, NT, DEPTH, DRAM_BASE, BANK_B, DRAM_BASE + C0 * KT * NV_TILE, r * NT,
+            base_words(t, arm->words[r], KT, NT, DEPTH, DRAM_BASE, BANK_B, DRAM_BASE + C0 * KT * B_TILE, r * NT,
                        ftmoe_flags(r) | flags, column_block);
         else
             base_words(t, arm->words[r], KT, NT, DEPTH, DRAM_BASE, BANK_R, DRAM_BASE + r * NT * KT * BF16_TILE,
@@ -399,6 +470,10 @@ static int run_arm(moe_test *t, moe_arm *arm)
     args[0][kArgMoeSlotY] = t->dram[BANK_SLOT].y;
     args[0][kArgMoeSlotAddress] = SLOT_ADDRESS;
     args[0][kArgMoeExpertStride] = arm->stride;
+    if (g_mx && arm->nvfp4) {
+        args[0][kArgMoeMxfp8Stride] = arm->stride;
+        args[0][kArgMoeExpertStride] = arm->nv_stride != 0u ? arm->nv_stride : (arm->stride / 2u) & ~63u;
+    }
     args[0][kArgMoeExpertCount] = arm->count;
     args[0][kArgMoeScratch] = t->scratch;
     if (rc == FT_TT_OK) {
@@ -555,10 +630,12 @@ static void stage_rounds(moe_test *t)
 
         rank_arm(t, &arm, &t->nvfp4, true, 0u, 1u);
         rc = run_arm(t, &arm);
-        ft_tt_test_check_fmt("NVFP4 arm (rtriad_nvfp4, NVFP4 stack, expert from the slot) completes",
+        ft_tt_test_check_fmt(LABEL("NVFP4 arm (rtriad_nvfp4, NVFP4 stack, expert from the slot) completes",
+                                   "MXFP8 arm (rtriad_nvfp4, MXFP8 stack, expert from the slot) completes"),
                              rc == FT_TT_OK && arm.completed && arm.error == 0u, "rc=%d completed=%d error=%u", rc,
                              arm.completed, arm.error);
-        ft_tt_test_check_fmt("GATE G2: NVFP4 output BYTE-IDENTICAL to the reference (8 ranks x 16 tiles)",
+        ft_tt_test_check_fmt(LABEL("GATE G2: NVFP4 output BYTE-IDENTICAL to the reference (8 ranks x 16 tiles)",
+                                   "GATE G2: MXFP8 output BYTE-IDENTICAL to the reference (8 ranks x 16 tiles)"),
                              differing_bytes(t->observed, t->reference, (size_t)RANKS * NT * BF16_TILE) == 0u,
                              "%zu of %u bytes differ",
                              differing_bytes(t->observed, t->reference, (size_t)RANKS * NT * BF16_TILE),
@@ -569,10 +646,10 @@ static void stage_rounds(moe_test *t)
                              "%zu poison bytes", poison_bytes(t->observed, (size_t)RANKS * NT * BF16_TILE));
         nv_us += arm.microseconds;
     }
-    printf("PRICE: 8 descriptors (Mt=1 Kt=%u Nt=%u), mean of 3 rounds, host wall: bf16 %.1f us, NVFP4 %.1f us "
-           "(%.4f us a weight tile more; %.4f us a weight tile NVFP4)\n",
-           KT, NT, (double)ref_us / 3.0, (double)nv_us / 3.0,
-           ((double)nv_us - (double)ref_us) / 3.0 / (RANKS * NT * KT), (double)nv_us / 3.0 / (RANKS * NT * KT));
+    printf("PRICE: 8 descriptors (Mt=1 Kt=%u Nt=%u), mean of 3 rounds, host wall: bf16 %.1f us, %s %.1f us "
+           "(%.4f us a weight tile more; %.4f us a weight tile %s)\n",
+           KT, NT, (double)ref_us / 3.0, FMT, (double)nv_us / 3.0,
+           ((double)nv_us - (double)ref_us) / 3.0 / (RANKS * NT * KT), (double)nv_us / 3.0 / (RANKS * NT * KT), FMT);
 }
 
 /** Round 2's operands are still on the card: NB = 2 and the reds against its reference. */
@@ -605,7 +682,7 @@ static void stage_nb2_and_reds(moe_test *t)
 
     rc = write_slot(t, t->idx, RANKS, 0u);
     rank_arm(t, &arm, &t->nvfp4, true, 0u, 1u);
-    arm.stride = STRIDE + NV_TILE;
+    arm.stride = STRIDE + (g_mx ? 2u * MX_TILE : NV_TILE); /* one tile (MXFP8: two, to stay 64 B aligned) */
     if (rc == FT_TT_OK)
         rc = run_arm(t, &arm);
     ft_tt_test_check_fmt("RED stride_off: completes and DIFFERS",
@@ -615,14 +692,16 @@ static void stage_nb2_and_reds(moe_test *t)
 
     rank_arm(t, &arm, &t->lutred, true, 0u, 1u);
     rc = run_arm(t, &arm);
-    ft_tt_test_check_fmt("RED nvfp4_lut_bit (rtriad_nvfp4_lutred): completes and DIFFERS",
+    ft_tt_test_check_fmt(LABEL("RED nvfp4_lut_bit (rtriad_nvfp4_lutred): completes and DIFFERS",
+                               "RED mxfp8_rebias (rtriad_nvfp4_mxrebias): completes and DIFFERS"),
                          rc == FT_TT_OK && arm.completed && differing_bytes(t->observed, t->reference, bytes) > 0u,
                          "rc=%d completed=%d, %zu bytes differ", rc, arm.completed,
                          differing_bytes(t->observed, t->reference, bytes));
 
     rank_arm(t, &arm, &t->scalered, true, 0u, 1u);
     rc = run_arm(t, &arm);
-    ft_tt_test_check_fmt("RED nvfp4_scale_off (rtriad_nvfp4_scalered): completes and DIFFERS",
+    ft_tt_test_check_fmt(LABEL("RED nvfp4_scale_off (rtriad_nvfp4_scalered): completes and DIFFERS",
+                               "RED mxfp8_subnormal_off (rtriad_nvfp4_mxsubnorm): completes and DIFFERS"),
                          rc == FT_TT_OK && arm.completed && differing_bytes(t->observed, t->reference, bytes) > 0u,
                          "rc=%d completed=%d, %zu bytes differ", rc, arm.completed,
                          differing_bytes(t->observed, t->reference, bytes));
@@ -655,14 +734,86 @@ static void stage_nb2_and_reds(moe_test *t)
     rc = write_slot(t, t->idx, RANKS, 0u);
     if (rc == FT_TT_OK)
         rc = run_arm(t, &arm);
-    ft_tt_test_check_fmt("after the refusal the NVFP4 arm runs again on the same core, IDENTICAL",
+    ft_tt_test_check_fmt("after the refusal the arm runs again on the same core, IDENTICAL",
                          rc == FT_TT_OK && arm.completed && arm.error == 0u &&
                              differing_bytes(t->observed, t->reference, bytes) == 0u,
                          "rc=%d completed=%d error=%u, %zu bytes differ", rc, arm.completed, arm.error,
                          differing_bytes(t->observed, t->reference, bytes));
 }
 
-/** A down stack of EXPERTS experts (NVFP4) uploaded; the K-concatenation of `blocks` entries of `list`
+/**
+ * Plan 1.3, MXFP8 runs: ONE residency running MXFP8 (even ranks) and NVFP4 (odd ranks) descriptors from two
+ * stacks with their own strides, the way a member serves layers 20-23 between the NVFP4 ones: every block
+ * IDENTICAL to its reference. Red: the NVFP4 stride arg wrong, the NVFP4 blocks DIFFER and the MXFP8 ones stay
+ * IDENTICAL (the stride is chosen per descriptor).
+ */
+static void stage_mixed(moe_test *t)
+{
+    static const uint32_t route[RANKS] = { 4u, 1u, 6u, 3u, 0u, 7u, 2u, 5u };
+    const size_t block = (size_t)NT * BF16_TILE, bytes = (size_t)RANKS * block;
+    unsigned char *nv = malloc((size_t)EXPERTS * NV_STRIDE);
+    uint16_t *ref = malloc((size_t)RANKS * NT * KT * BF16_TILE);
+    size_t diff[2] = { 0u, 0u };
+    moe_arm arm;
+    int rc = nv && ref ? FT_TT_OK : FT_TT_ENOMEM;
+
+    ft_tt_test_step("mixed: one residency, MXFP8 (even ranks) and NVFP4 (odd ranks) descriptors alternating");
+    memcpy(t->idx, route, sizeof(t->idx));
+    if (rc == FT_TT_OK)
+        rc = upload_gate_up(t, 0x3C000000u);
+    if (rc == FT_TT_OK) {
+        random_stack(false, nv, (size_t)EXPERTS * EXPERT_TILES, KT);
+        rc = dram_io(t, BANK_B, MIX_NV_BASE, nv, (size_t)EXPERTS * NV_STRIDE, true);
+    }
+    for (uint32_t r = 0; r < RANKS && rc == FT_TT_OK; r++) {
+        const bool mx = (r & 1u) == 0u;
+        const unsigned char *stack = mx ? t->stack : nv;
+        const size_t first = ((size_t)t->idx[r] * EXPERT_TILES + (size_t)C0 * KT) * (mx ? MX_TILE : NV_TILE);
+
+        if (expand_transposed(mx, stack + first, (size_t)NT * KT, KT, ref + (size_t)r * NT * KT * TILE_VALUES) != 0)
+            rc = FT_TT_ERROR;
+    }
+    if (rc == FT_TT_OK)
+        rc = dram_io(t, BANK_R, DRAM_BASE, ref, (size_t)RANKS * NT * KT * BF16_TILE, true);
+    if (rc == FT_TT_OK)
+        rc = write_slot(t, t->idx, RANKS, 0u);
+    ft_tt_test_check_fmt("both stacks, the reference and the slot uploaded", rc == FT_TT_OK, "rc=%d", rc);
+    free(ref);
+    if (rc != FT_TT_OK) {
+        free(nv);
+        return;
+    }
+    rank_arm(t, &arm, &t->bf16, false, 0u, 1u);
+    rc = run_arm(t, &arm);
+    memcpy(t->reference, t->observed, bytes);
+    ft_tt_test_check_fmt("REFERENCE arm over both formats' expansions completes",
+                         rc == FT_TT_OK && arm.completed && arm.error == 0u, "rc=%d", rc);
+    for (uint32_t pass = 0; pass < 2u && rc == FT_TT_OK; pass++) {
+        rank_arm(t, &arm, &t->nvfp4, true, 0u, 1u);
+        arm.nv_stride = pass == 0u ? NV_STRIDE : NV_STRIDE + NV_TILE;
+        for (uint32_t r = 1u; r < RANKS; r += 2u) {
+            arm.words[r][FT_TT_QUEUE_MATMUL_B_BASE] = MIX_NV_BASE + C0 * KT * NV_TILE;
+            arm.words[r][FT_TT_QUEUE_MATMUL_COLUMN_BLOCK] &= ~FT_TT_MXFP8_FLAG;
+        }
+        rc = run_arm(t, &arm);
+        diff[0] = diff[1] = 0u;
+        for (uint32_t r = 0; r < RANKS; r++)
+            diff[r & 1u] += differing_bytes(t->observed + r * block, t->reference + r * block, block);
+        if (pass == 0u)
+            ft_tt_test_check_fmt("GATE: mixed MXFP8 / NVFP4 descriptors, every block BYTE-IDENTICAL",
+                                 rc == FT_TT_OK && arm.completed && arm.error == 0u && diff[0] == 0u && diff[1] == 0u,
+                                 "rc=%d completed=%d error=%u, MXFP8 blocks %zu, NVFP4 blocks %zu bytes differ", rc,
+                                 arm.completed, arm.error, diff[0], diff[1]);
+        else
+            ft_tt_test_check_fmt("RED nvfp4 stride_off in the mixed residency: NVFP4 blocks DIFFER, MXFP8 IDENTICAL",
+                                 rc == FT_TT_OK && arm.completed && diff[0] == 0u && diff[1] > 0u,
+                                 "rc=%d completed=%d, MXFP8 blocks %zu, NVFP4 blocks %zu bytes differ", rc,
+                                 arm.completed, diff[0], diff[1]);
+    }
+    free(nv);
+}
+
+/** A down stack of EXPERTS experts (the run's format) uploaded; the K-concatenation of `blocks` entries of `list`
  *  (columns C0D.., transposed bf16; entries >= n zero) at `ref_base` in bank R; A of `blocks` x 36 tiles. */
 static int upload_down(moe_test *t, uint32_t seed, const uint32_t *list, uint32_t n, uint32_t blocks,
                        uint32_t ref_base, unsigned char *stack)
@@ -677,12 +828,13 @@ static int upload_down(moe_test *t, uint32_t seed, const uint32_t *list, uint32_
         g_random = seed;
         for (size_t i = 0; i < a_tiles * TILE_VALUES; i++)
             a[i] = bf16_of(random_value());
-        random_nvfp4(stack, (size_t)EXPERTS * DOWN_TILES);
+        random_stack(g_mx, stack, (size_t)EXPERTS * DOWN_TILES, DOWN_KT);
         rc = FT_TT_OK;
         for (uint32_t c = 0; c < NT && rc == FT_TT_OK; c++)
             for (uint32_t b = 0; b < n && rc == FT_TT_OK; b++) {
-                if (expand_transposed(stack + ((size_t)list[b] * DOWN_TILES + (size_t)(C0D + c) * DOWN_KT) * NV_TILE,
-                                      DOWN_KT, column) != 0)
+                if (expand_transposed(g_mx,
+                                      stack + ((size_t)list[b] * DOWN_TILES + (size_t)(C0D + c) * DOWN_KT) * B_TILE,
+                                      DOWN_KT, DOWN_KT, column) != 0)
                     rc = FT_TT_ERROR;
                 else
                     memcpy(cat + ((size_t)c * blocks * DOWN_KT + (size_t)b * DOWN_KT) * TILE_VALUES, column,
@@ -712,7 +864,7 @@ static void kexp_arm(moe_test *t, moe_arm *arm, bool nvfp4, uint32_t blocks, uin
     arm->a1[0] = a1;
     if (nvfp4)
         base_words(t, arm->words[0], blocks * DOWN_KT, NT, DOWN_KT, A_DOWN_BASE, BANK_B,
-                   DOWN_BASE + C0D * DOWN_KT * NV_TILE, 0u, ftmoe_flags(0u) | FT_TT_MOE_FLAG_K_EXPERTS, 1u);
+                   DOWN_BASE + C0D * DOWN_KT * B_TILE, 0u, ftmoe_flags(0u) | FT_TT_MOE_FLAG_K_EXPERTS, 1u);
     else
         base_words(t, arm->words[0], blocks * DOWN_KT, NT, DOWN_KT, A_DOWN_BASE, BANK_R, ref_base, 0u, 0u, 1u);
 }
@@ -740,12 +892,13 @@ static void stage_k_experts(moe_test *t)
                              "rc=%d completed=%d", rc, arm.completed);
         kexp_arm(t, &arm, true, RANKS, 0u, 0u);
         rc = run_arm(t, &arm);
-        ft_tt_test_check_fmt("GATE G2: K-experts NVFP4 descriptor BYTE-IDENTICAL to the reference K-concatenation",
+        ft_tt_test_check_fmt(LABEL("GATE G2: K-experts NVFP4 descriptor BYTE-IDENTICAL to the reference K-concat",
+                                   "GATE G2: K-experts MXFP8 descriptor BYTE-IDENTICAL to the reference K-concat"),
                              rc == FT_TT_OK && arm.completed && differing_bytes(t->observed, t->reference, bytes) == 0u,
                              "rc=%d completed=%d error=%u, %zu bytes differ", rc, arm.completed, arm.error,
                              differing_bytes(t->observed, t->reference, bytes));
-        printf("PRICE: K-experts down (Kt=%u Nt=%u, %u NVFP4 tiles) %.1f us host wall\n", RANKS * DOWN_KT, NT,
-               RANKS * DOWN_KT * NT, (double)arm.microseconds);
+        printf("PRICE: K-experts down (Kt=%u Nt=%u, %u %s tiles) %.1f us host wall\n", RANKS * DOWN_KT, NT,
+               RANKS * DOWN_KT * NT, FMT, (double)arm.microseconds);
         for (uint32_t k = 0; k < RANKS; k++)
             shifted[k] = (t->idx[k] + 1u) % EXPERTS;
         rc = write_slot(t, shifted, RANKS, 0u);
@@ -768,8 +921,9 @@ static int list_gate_up(moe_test *t, const uint32_t *list, uint32_t cell0, uint3
     for (uint32_t j = 0; j < nt && rc == FT_TT_OK; j++) {
         const uint32_t cell = cell0 + j, s = cell / NT_FULL, col = cell % NT_FULL;
 
-        if (s < LIST_N && expand_transposed(t->stack + ((size_t)list[s] * EXPERT_TILES + (size_t)col * KT) * NV_TILE,
-                                            KT, dense + (size_t)j * KT * TILE_VALUES) != 0)
+        if (s < LIST_N &&
+            expand_transposed(g_mx, t->stack + ((size_t)list[s] * EXPERT_TILES + (size_t)col * KT) * B_TILE, KT, KT,
+                              dense + (size_t)j * KT * TILE_VALUES) != 0)
             rc = FT_TT_ERROR;
     }
     if (rc == FT_TT_OK)
@@ -863,7 +1017,7 @@ static void stage_list(moe_test *t)
 #define EP_PAIRS 8u      /* a member's slice: gate columns EP_C0..EP_C0+7 and their up columns */
 #define EP_C0 10u
 #define EP_UP_COLUMN 36u /* up column j is gate column j + 36 (1152 / 32) */
-#define EP_UP_OFFSET (EP_UP_COLUMN * KT * NV_TILE)
+#define EP_UP_OFFSET (EP_UP_COLUMN * KT * B_TILE)
 #define FP32_TILE 4096u
 
 static float float_of_bits(uint32_t u)
@@ -932,7 +1086,7 @@ static void epilogue_arm(moe_test *t, moe_arm *arm, const ft_tt_program_director
         arm->descriptors = RANKS;
         for (uint32_t r = 0; r < RANKS; r++) {
             base_words(t, arm->words[r], KT, 2u * EP_PAIRS, DEPTH, DRAM_BASE, BANK_B,
-                       DRAM_BASE + EP_C0 * KT * NV_TILE, r * EP_PAIRS, ftmoe_flags(r), 2u);
+                       DRAM_BASE + EP_C0 * KT * B_TILE, r * EP_PAIRS, ftmoe_flags(r), 2u);
             arm->words[r][FT_TT_QUEUE_MATMUL_COLUMN_BLOCK] |= FT_TT_NVFP4_SWIGLU | red;
             arm->words[r][FT_TT_QUEUE_MATMUL_C_BASE] =
                 DRAM_BASE + r * EP_PAIRS * (out_tile != 0u ? out_tile : BF16_TILE);
@@ -946,7 +1100,7 @@ static void epilogue_arm(moe_test *t, moe_arm *arm, const ft_tt_program_director
         const uint32_t r = d / 2u, up = d % 2u;
 
         base_words(t, arm->words[d], KT, EP_PAIRS, DEPTH, DRAM_BASE, BANK_B,
-                   DRAM_BASE + (EP_C0 + up * EP_UP_COLUMN) * KT * NV_TILE, 0u, ftmoe_flags(r), 1u);
+                   DRAM_BASE + (EP_C0 + up * EP_UP_COLUMN) * KT * B_TILE, 0u, ftmoe_flags(r), 1u);
         arm->words[d][FT_TT_QUEUE_MATMUL_C_BASE] = DRAM_BASE + (r * 2u * EP_PAIRS + up * EP_PAIRS) * out_tile;
     }
 }
@@ -1324,9 +1478,19 @@ int main(int argc, char **argv)
     static moe_test t;
     int rc;
 
-    if (argc < 5) {
-        fprintf(stderr, "usage: %s <rtriad> <rtriad_nvfp4> <rtriad_nvfp4_lutred> <rtriad_nvfp4_scalered> "
-                        "[<rtriad_nvfp4_f32out>]\n",
+    const char *program[5] = { NULL, NULL, NULL, NULL, NULL };
+    int programs = 0;
+
+    for (int i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "--mxfp8") == 0)
+            g_mx = true;
+        else if (programs < 5)
+            program[programs++] = argv[i];
+    }
+    if (programs < 4) {
+        fprintf(stderr, "usage: %s [--mxfp8] <rtriad> <rtriad_nvfp4> <red program 1> <red program 2> "
+                        "[<rtriad_nvfp4_f32out>]\n  reds: rtriad_nvfp4_lutred, rtriad_nvfp4_scalered (NVFP4) or "
+                        "rtriad_nvfp4_mxrebias, rtriad_nvfp4_mxsubnorm (--mxfp8)\n",
                 argv[0]);
         return 2;
     }
@@ -1344,21 +1508,25 @@ int main(int argc, char **argv)
     if (rc != FT_TT_OK)
         return ft_tt_test_finish();
     (void)ft_tt_tensix_index_from_environment(&t.index);
-    rc = ft_tt_hardware_session_claim_cores(&t.session, &t.index, 1u, "inkling p150 1.1 nvfp4 moe", NULL, NULL);
+    rc = ft_tt_hardware_session_claim_cores(&t.session, &t.index, 1u,
+                                            g_mx ? "inkling p150 1.3 mxfp8 moe" : "inkling p150 1.1 nvfp4 moe", NULL,
+                                            NULL);
+    ft_tt_test_step("format %s (B tile %u B a column tile, stride %u B, gate/up depth %u)", FMT, B_TILE, STRIDE,
+                    DEPTH);
     for (uint32_t bank = 0; bank < 8u && rc == FT_TT_OK; bank++)
         rc = ft_tt_coord_dram_bank(&t.session.grid, bank, FT_TT_COORD_TRANSLATED, &t.dram[bank]);
     if (rc == FT_TT_OK)
         rc = ft_tt_firmware_set_load(ft_tt_firmware_directory(), &t.firmware);
     if (rc == FT_TT_OK)
-        rc = ft_tt_program_directory_load(argv[1], TRIAD_MASK, &t.bf16);
+        rc = ft_tt_program_directory_load(program[0], TRIAD_MASK, &t.bf16);
     if (rc == FT_TT_OK)
-        rc = ft_tt_program_directory_load(argv[2], TRIAD_MASK, &t.nvfp4);
+        rc = ft_tt_program_directory_load(program[1], TRIAD_MASK, &t.nvfp4);
     if (rc == FT_TT_OK)
-        rc = ft_tt_program_directory_load(argv[3], TRIAD_MASK, &t.lutred);
+        rc = ft_tt_program_directory_load(program[2], TRIAD_MASK, &t.lutred);
     if (rc == FT_TT_OK)
-        rc = ft_tt_program_directory_load(argv[4], TRIAD_MASK, &t.scalered);
-    if (rc == FT_TT_OK && argc > 5)
-        rc = ft_tt_program_directory_load(argv[5], TRIAD_MASK, &t.f32out);
+        rc = ft_tt_program_directory_load(program[3], TRIAD_MASK, &t.scalered);
+    if (rc == FT_TT_OK && programs > 4)
+        rc = ft_tt_program_directory_load(program[4], TRIAD_MASK, &t.f32out);
     if (rc == FT_TT_OK) {
         memset(&t.group, 0, sizeof(t.group));
         t.group.first_tensix_index = t.index;
@@ -1376,9 +1544,11 @@ int main(int argc, char **argv)
     if (rc == FT_TT_OK) {
         stage_rounds(&t);
         stage_nb2_and_reds(&t);
+        if (g_mx)
+            stage_mixed(&t);
         stage_k_experts(&t);
         stage_list(&t);
-        if (argc > 5)
+        if (programs > 4)
             stage_epilogue(&t);
     }
     ft_tt_hardware_session_close(&t.session);
