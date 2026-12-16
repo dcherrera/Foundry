@@ -56,6 +56,7 @@
 #include "../kernels/resident_matmul_multicast_protocol.h"
 #include "ft_tt_group.h"
 #include "ft_tt_hardware_session.h"
+#include "ft_tt_inkling_swiglu_model.h"
 #include "ft_tt_nvfp4_decode.h"
 #include "ft_tt_op_dispatch.h"
 #include "ft_tt_op_l1_layout.h"
@@ -933,6 +934,8 @@ static void epilogue_arm(moe_test *t, moe_arm *arm, const ft_tt_program_director
             base_words(t, arm->words[r], KT, 2u * EP_PAIRS, DEPTH, DRAM_BASE, BANK_B,
                        DRAM_BASE + EP_C0 * KT * NV_TILE, r * EP_PAIRS, ftmoe_flags(r), 2u);
             arm->words[r][FT_TT_QUEUE_MATMUL_COLUMN_BLOCK] |= FT_TT_NVFP4_SWIGLU | red;
+            arm->words[r][FT_TT_QUEUE_MATMUL_C_BASE] =
+                DRAM_BASE + r * EP_PAIRS * (out_tile != 0u ? out_tile : BF16_TILE);
             arm->a2[r] = EP_UP_OFFSET;
         }
         return;
@@ -1112,6 +1115,68 @@ static void stage_epilogue(moe_test *t)
                              rc == FT_TT_OK && arm.completed && arm.error == 0u, "rc=%d completed=%d error=%u", rc,
                              arm.completed, arm.error);
         memcpy(green, t->observed, (size_t)RANKS * EP_PAIRS * BF16_TILE);
+        {
+            /* MODEL GATES (David 12-16, option (a)): the SFPMAD rounding probed, then the act bit for bit. */
+            size_t probe_match[FT_INKSW_MAD_MODES] = { 0u, 0u }, act_match = 0u, bf16_match = 0u;
+            ft_inksw_mad_mode mode = FT_INKSW_MAD_FUSED;
+            unsigned char *act32 = malloc((size_t)RANKS * EP_PAIRS * FP32_TILE);
+            moe_arm probe_arm;
+            int prc;
+
+            epilogue_arm(t, &probe_arm, &t->f32out, true, FT_TT_NVFP4_PROBE_MAD, FP32_TILE);
+            prc = act32 ? run_arm(t, &probe_arm) : FT_TT_ENOMEM;
+            for (uint32_t r = 0; prc == FT_TT_OK && r < RANKS; r++)
+                for (uint32_t j = 0; j < EP_PAIRS; j++)
+                    for (uint32_t row = 0; row < 32u; row++)
+                        for (uint32_t col = 0; col < 32u; col++) {
+                            const uint32_t g = bits_of_float(control_value(control, r * 2u * EP_PAIRS + j, row, col));
+                            const uint32_t u =
+                                bits_of_float(control_value(control, r * 2u * EP_PAIRS + EP_PAIRS + j, row, col));
+                            const uint32_t got = bits_of_float(control_value(t->observed, r * EP_PAIRS + j, row, col));
+
+                            for (int m = 0; m < FT_INKSW_MAD_MODES; m++)
+                                probe_match[m] += got == ft_inksw_model_probe(g, u, (ft_inksw_mad_mode)m);
+                        }
+            printf("MODEL: SFPMAD probe g*u+g: %zu fused, %zu two-roundings of %zu\n", probe_match[0], probe_match[1],
+                   values);
+            mode = probe_match[1] > probe_match[0] ? FT_INKSW_MAD_TWO_ROUNDINGS : FT_INKSW_MAD_FUSED;
+            ft_tt_test_check_fmt("SFPMAD rounding measured: one model rule matches every probe value",
+                                 prc == FT_TT_OK && probe_match[mode] == values &&
+                                     probe_match[mode == FT_INKSW_MAD_FUSED ? 1 : 0] < values,
+                                 "%s (%zu / %zu)", mode == FT_INKSW_MAD_FUSED ? "fused" : "two roundings",
+                                 probe_match[mode], values);
+            epilogue_arm(t, &probe_arm, &t->f32out, true, 0u, FP32_TILE);
+            prc = prc == FT_TT_OK ? run_arm(t, &probe_arm) : prc;
+            if (prc == FT_TT_OK)
+                memcpy(act32, t->observed, (size_t)RANKS * EP_PAIRS * FP32_TILE);
+            for (uint32_t r = 0; prc == FT_TT_OK && r < RANKS; r++)
+                for (uint32_t j = 0; j < EP_PAIRS; j++)
+                    for (uint32_t row = 0; row < 32u; row++)
+                        for (uint32_t col = 0; col < 32u; col++) {
+                            const uint32_t g = bits_of_float(control_value(control, r * 2u * EP_PAIRS + j, row, col));
+                            const uint32_t u =
+                                bits_of_float(control_value(control, r * 2u * EP_PAIRS + EP_PAIRS + j, row, col));
+                            const uint32_t want = ft_inksw_model_act(g, u, bits_of_float(t_rank[r]), mode);
+                            const uint32_t got = bits_of_float(control_value(act32, r * EP_PAIRS + j, row, col));
+                            /* The packer: to nearest, ties away from zero (measured above and in j-20261216-6542). */
+                            const uint16_t want16 = (uint16_t)((want + 0x8000u) >> 16);
+                            uint16_t got16;
+
+                            memcpy(&got16, green + ((size_t)r * EP_PAIRS + j) * BF16_TILE +
+                                               ft_tt_nvfp4_decode_face_index(row, col) * 2u, 2);
+                            act_match += got == want;
+                            bf16_match += got16 == want16;
+                        }
+            printf("MODEL: act fp32 %zu, act bf16 %zu of %zu bit-identical to the host model\n", act_match, bf16_match,
+                   values);
+            ft_tt_test_check_fmt("GATE 1.2 (model): the card's fp32 act BIT-IDENTICAL to the host model on the card's "
+                                 "own fp32 sums, every value", prc == FT_TT_OK && act_match == values,
+                                 "%zu of %zu", act_match, values);
+            ft_tt_test_check_fmt("GATE 1.2 (model): the shipped bf16 act BIT-IDENTICAL to the model rounded to "
+                                 "nearest, ties away", prc == FT_TT_OK && bf16_match == values, "%zu of %zu",
+                                 bf16_match, values);
+            free(act32);
+        }
         for (uint32_t r = 0; r < RANKS; r++)
             for (uint32_t j = 0; j < EP_PAIRS; j++)
                 for (uint32_t row = 0; row < 32u; row++)

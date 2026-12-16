@@ -271,11 +271,14 @@ static inline uint32_t ftmoe_list_a1(uint32_t s0, uint32_t col0, uint32_t column
  * T13 is slot entry FT_TT_MOE_SLOT_T13_0 + rank (the sigmoid router writes it); the reader hands it to the
  * math thread through ring word (cursor & 15) of the mailbox (unused by this build otherwise).
  * Requires: indirect, Mt = 1, MB = 1, NB even, Nt even, not LIST, not K-experts; refused otherwise.
- * Reds (same word): bit 28 T13 not applied (1.0); bit 29 gate and up swapped in the pairing.
+ * Reds (same word): bit 28 T13 not applied (1.0); bit 29 gate and up swapped in the pairing. The SFPU sequence is
+ * host-modelable (kernels/ft_tensix_sfpu_inkling_swiglu.h, tests/ft_tt_inkling_swiglu_model.h).
  * ---------------------------------------------------------------------------------- */
 #define FT_TT_NVFP4_SWIGLU (1u << 27)
 #define FT_TT_NVFP4_RED_T_OFF (1u << 28)
 #define FT_TT_NVFP4_RED_PAIR_SWAP (1u << 29)
+/** Bit 30, the ROUNDING PROBE (tests only): each row gets g * u + g, one SFPMAD, instead of act. */
+#define FT_TT_NVFP4_PROBE_MAD (1u << 30)
 /** The T13 hand-off ring: 16 words at this offset from the queue control block. */
 #define FT_TT_NVFP4_T_RING_OFFSET FT_TT_MOE_MAILBOX_OFFSET
 #define FT_TT_NVFP4_T_RING_MASK 15u
