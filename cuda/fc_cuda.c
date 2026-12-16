@@ -548,6 +548,7 @@ struct fc_cuda_ctx {
     CUfunction kern_ssm_qknorm_gqa;     /* SSM glue: L2-norm + GQA repeat */
     CUfunction kern_fused_multi;        /* from mod_fused (fused_layer.ptx) */
     CUfunction kern_attn_qknorm_rope;
+    CUfunction kern_attn_qknorm_rope_dpos;   /* optional: absent from an older PTX */
     CUfunction kern_topk_blockmax;      /* from mod_topk (topk_logits.ptx) */
     CUfunction kern_topk_thresh;
     CUfunction kern_topk_filter;
@@ -568,6 +569,7 @@ struct fc_cuda_ctx {
     CUfunction kern_qsa_attn_decode_kvt[5];  /* [FC_KV_*]: [0] unused, f16, Q8_0; NULL when the
                                                 PTX predates them */
     CUfunction kern_qsa_kv_append_kvt;
+    CUfunction kern_qsa_kv_append_kvt_dpos;  /* optional: absent from an older PTX */
 
     /* Batched (prefill) kernels — one launch covers n positions/tokens. */
     CUfunction kern_rms_norm_nx;        /* normalization.ptx */
@@ -1286,6 +1288,9 @@ static void fc_ctx_load_kernels(fc_cuda_ctx *ctx)
                                fu_names, fu_funcs, 2) != 0)
             fprintf(stderr, "[fc_cuda] Fused-layer PTX load failed "
                     "(kernels unavailable)\n");
+        else if (p_cuModuleGetFunction(&ctx->kern_attn_qknorm_rope_dpos, ctx->mod_fused,
+                                       "fc_attn_qknorm_rope_dpos") != CUDA_SUCCESS)
+            ctx->kern_attn_qknorm_rope_dpos = NULL;   /* older header */
     }
     {
         const char *tk_names[] = { "fc_topk_blockmax", "fc_topk_thresh", "fc_topk_filter",
@@ -1413,12 +1418,14 @@ static void fc_ctx_load_kernels(fc_cuda_ctx *ctx)
             fprintf(stderr, "[fc_cuda] QSA decode PTX load failed (kernels unavailable)\n");
         else {   /* the f16 / Q8_0 KV kernels: optional, absent from an older PTX */
             const char *kvt_names[] = { "fc_qsa_attn_decode_f16", "fc_qsa_attn_decode_q8",
-                                        "fc_qsa_kv_append_kvt", "fc_qsa_attn_decode_q8w" };
+                                        "fc_qsa_kv_append_kvt", "fc_qsa_attn_decode_q8w",
+                                        "fc_qsa_kv_append_kvt_dpos" };
             CUfunction *kvt_funcs[] = { &ctx->kern_qsa_attn_decode_kvt[FC_KV_F16],
                                         &ctx->kern_qsa_attn_decode_kvt[FC_KV_Q8],
                                         &ctx->kern_qsa_kv_append_kvt,
-                                        &ctx->kern_qsa_attn_decode_kvt[FC_KV_Q8W] };
-            for (int i = 0; i < 4; i++)
+                                        &ctx->kern_qsa_attn_decode_kvt[FC_KV_Q8W],
+                                        &ctx->kern_qsa_kv_append_kvt_dpos };
+            for (int i = 0; i < 5; i++)
                 if (p_cuModuleGetFunction(kvt_funcs[i], ctx->mod_qsa, kvt_names[i]) != CUDA_SUCCESS)
                     *kvt_funcs[i] = NULL;
         }
@@ -4824,13 +4831,14 @@ void fc_fused_multi_ctx(fc_cuda_ctx *ctx, fc_buffer *desc, int nseg,
         fprintf(stderr, "[fc_cuda] fused_multi launch failed: %d\n", err);
 }
 
-int fc_attn_qknorm_rope_ctx(fc_cuda_ctx *ctx, fc_buffer *q, fc_buffer *k,
+/* The fused QK-norm + RoPE launch at host position pos, or (dpos) at device int dpos[0]. */
+static int attn_qknorm_rope(fc_cuda_ctx *ctx, fc_buffer *q, fc_buffer *k,
                             fc_buffer *q_norm_w, fc_buffer *k_norm_w,
                             int n_head, int n_head_kv, int head_dim, float eps,
-                            int rope_dim, int pos, float theta_base)
+                            int rope_dim, int pos, fc_buffer *dpos, float theta_base)
 {
-    if (!fc_cuda_ctx_available(ctx) || !ctx->kern_attn_qknorm_rope ||
-        !q || !k)
+    CUfunction fn = dpos ? ctx->kern_attn_qknorm_rope_dpos : ctx->kern_attn_qknorm_rope;
+    if (!fc_cuda_ctx_available(ctx) || !fn || !q || !k)
         return -1;
 
     /* fused_layer.cu fc_attn_qknorm_rope: one block per (Q then K) head,
@@ -4845,10 +4853,10 @@ int fc_attn_qknorm_rope_ctx(fc_cuda_ctx *ctx, fc_buffer *q, fc_buffer *k,
         return -1;
     void *args[] = {
         &q->dptr, &k->dptr, &qw_ptr, &kw_ptr, &n_head, &n_head_kv, &head_dim,
-        &eps, &rope_dim, &pos, &theta_base
+        &eps, &rope_dim, dpos ? (void *)&dpos->dptr : (void *)&pos, &theta_base
     };
     CUresult err = fcw_cuLaunchKernel(
-        ctx->kern_attn_qknorm_rope,
+        fn,
         (unsigned int)(n_head + n_head_kv), 1, 1,
         (unsigned int)threads, 1, 1,
         shared_bytes, ctx->stream, args, NULL
@@ -4859,6 +4867,25 @@ int fc_attn_qknorm_rope_ctx(fc_cuda_ctx *ctx, fc_buffer *q, fc_buffer *k,
         return -1;
     }
     return 0;
+}
+
+int fc_attn_qknorm_rope_ctx(fc_cuda_ctx *ctx, fc_buffer *q, fc_buffer *k,
+                            fc_buffer *q_norm_w, fc_buffer *k_norm_w,
+                            int n_head, int n_head_kv, int head_dim, float eps,
+                            int rope_dim, int pos, float theta_base)
+{
+    return attn_qknorm_rope(ctx, q, k, q_norm_w, k_norm_w, n_head, n_head_kv, head_dim, eps,
+                            rope_dim, pos, NULL, theta_base);
+}
+
+int fc_attn_qknorm_rope_dpos_ctx(fc_cuda_ctx *ctx, fc_buffer *q, fc_buffer *k,
+                                 fc_buffer *q_norm_w, fc_buffer *k_norm_w,
+                                 int n_head, int n_head_kv, int head_dim, float eps,
+                                 int rope_dim, fc_buffer *pos, float theta_base)
+{
+    return pos ? attn_qknorm_rope(ctx, q, k, q_norm_w, k_norm_w, n_head, n_head_kv, head_dim,
+                                  eps, rope_dim, 0, pos, theta_base)
+               : -1;
 }
 
 /* ================================================================
@@ -8915,11 +8942,13 @@ int fc_qsa_kv_append_ctx(fc_cuda_ctx *ctx, fc_buffer *k_new, fc_buffer *v_new,
                                    n_head_kv, head_dim, max_seq, pos0, npos, 0, 0, kv_type);
 }
 
-int fc_qsa_kv_append_sw_ctx(fc_cuda_ctx *ctx, fc_buffer *k_new, fc_buffer *v_new,
-                            fc_buffer *k_cache, fc_buffer *v_cache, fc_buffer *k_sink,
-                            fc_buffer *v_sink, fc_buffer *k_win, fc_buffer *v_win, int n_head_kv,
-                            int head_dim, int max_seq, int pos0, int npos, int sink, int win,
-                            int kv_type)
+/* The append at host position pos0, or (dpos: one row) at device int dpos[0]; the caller then
+ * guarantees dpos[0] < max_seq. */
+static int qsa_kv_append(fc_cuda_ctx *ctx, fc_buffer *k_new, fc_buffer *v_new,
+                         fc_buffer *k_cache, fc_buffer *v_cache, fc_buffer *k_sink,
+                         fc_buffer *v_sink, fc_buffer *k_win, fc_buffer *v_win, int n_head_kv,
+                         int head_dim, int max_seq, int pos0, int npos, fc_buffer *dpos,
+                         int sink, int win, int kv_type)
 {
     const int sw = kv_type == FC_KV_Q8W;
     const size_t sink_bytes = (size_t)n_head_kv * FC_KVQ4_SINKMAX_HOST * (size_t)head_dim * 2;
@@ -8933,26 +8962,33 @@ int fc_qsa_kv_append_sw_ctx(fc_cuda_ctx *ctx, fc_buffer *k_new, fc_buffer *v_new
     const size_t in_bytes = (size_t)npos * (size_t)n_head_kv * (size_t)head_dim * 4;
     if (!fc_cuda_ctx_available(ctx) || !k_new || !v_new || !k_cache || !v_cache ||
         row_bytes == 0 || kv_type == FC_KV_Q4 || n_head_kv <= 0 || head_dim % 32 != 0 || head_dim > 1024 ||
-        npos <= 0 || pos0 < 0 || pos0 + npos > max_seq || k_new->size < in_bytes ||
+        npos <= 0 || (!dpos && (pos0 < 0 || pos0 + npos > max_seq)) ||
+        (dpos && (npos != 1 || dpos->size < sizeof(int))) || k_new->size < in_bytes ||
         v_new->size < in_bytes || k_cache->size < cache_bytes || v_cache->size < cache_bytes)
         return -1;
     if (kv_type == FC_KV_FP32) {
-        if (!ctx->kern_attn_kv_append)
+        if (!(dpos ? ctx->kern_attn_kv_append_dev : ctx->kern_attn_kv_append))
             return -1;
-        fc_attn_kv_append_ctx(ctx, k_new, v_new, k_cache, v_cache, n_head_kv, head_dim, max_seq,
-                              pos0, npos);
+        if (dpos)
+            fc_attn_kv_append_dev_ctx(ctx, k_new, v_new, k_cache, v_cache, n_head_kv, head_dim,
+                                      max_seq, dpos);
+        else
+            fc_attn_kv_append_ctx(ctx, k_new, v_new, k_cache, v_cache, n_head_kv, head_dim,
+                                  max_seq, pos0, npos);
         return 0;
     }
-    if (!ctx->kern_qsa_kv_append_kvt)
+    CUfunction fn = dpos ? ctx->kern_qsa_kv_append_kvt_dpos : ctx->kern_qsa_kv_append_kvt;
+    if (!fn)
         return -1;
     CUdeviceptr none = 0;
     void *args[] = { &k_new->dptr, &v_new->dptr, &k_cache->dptr, &v_cache->dptr,
                      sw ? &k_sink->dptr : &none, sw ? &v_sink->dptr : &none,
                      sw ? &k_win->dptr : &none, sw ? &v_win->dptr : &none, &n_head_kv,
-                     &head_dim, &max_seq, &pos0, &sink, &win, &kv_type };
+                     &head_dim, &max_seq, dpos ? (void *)&dpos->dptr : (void *)&pos0, &sink,
+                     &win, &kv_type };
     if (fc_ctx_enter(ctx) != 0)
         return -1;
-    CUresult err = fcw_cuLaunchKernel(ctx->kern_qsa_kv_append_kvt, (unsigned int)npos,
+    CUresult err = fcw_cuLaunchKernel(fn, (unsigned int)npos,
                                       (unsigned int)n_head_kv, 2, (unsigned int)head_dim, 1, 1,
                                       (unsigned int)(head_dim * sizeof(float)), ctx->stream,
                                       args, NULL);
@@ -8962,6 +8998,36 @@ int fc_qsa_kv_append_sw_ctx(fc_cuda_ctx *ctx, fc_buffer *k_new, fc_buffer *v_new
         return -1;
     }
     return 0;
+}
+
+int fc_qsa_kv_append_sw_ctx(fc_cuda_ctx *ctx, fc_buffer *k_new, fc_buffer *v_new,
+                            fc_buffer *k_cache, fc_buffer *v_cache, fc_buffer *k_sink,
+                            fc_buffer *v_sink, fc_buffer *k_win, fc_buffer *v_win, int n_head_kv,
+                            int head_dim, int max_seq, int pos0, int npos, int sink, int win,
+                            int kv_type)
+{
+    return qsa_kv_append(ctx, k_new, v_new, k_cache, v_cache, k_sink, v_sink, k_win, v_win,
+                         n_head_kv, head_dim, max_seq, pos0, npos, NULL, sink, win, kv_type);
+}
+
+int fc_qsa_kv_append_dpos_ctx(fc_cuda_ctx *ctx, fc_buffer *k_new, fc_buffer *v_new,
+                              fc_buffer *k_cache, fc_buffer *v_cache, fc_buffer *k_sink,
+                              fc_buffer *v_sink, fc_buffer *k_win, fc_buffer *v_win,
+                              int n_head_kv, int head_dim, int max_seq, fc_buffer *pos, int sink,
+                              int win, int kv_type)
+{
+    return pos ? qsa_kv_append(ctx, k_new, v_new, k_cache, v_cache, k_sink, v_sink, k_win, v_win,
+                               n_head_kv, head_dim, max_seq, 0, 1, pos, sink, win, kv_type)
+               : -1;
+}
+
+int fc_qsa_dpos_available_ctx(fc_cuda_ctx *ctx, int kv_type)
+{
+    if (!fc_qsa_kv_available_ctx(ctx, kv_type) || !ctx->kern_attn_qknorm_rope_dpos ||
+        kv_type == FC_KV_Q4)
+        return 0;
+    return kv_type == FC_KV_FP32 ? ctx->kern_attn_kv_append_dev != NULL
+                                 : ctx->kern_qsa_kv_append_kvt_dpos != NULL;
 }
 
 int fc_qsa_attn_decode_kvt_ctx(fc_cuda_ctx *ctx, fc_buffer *q, fc_buffer *z,

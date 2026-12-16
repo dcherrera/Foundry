@@ -90,6 +90,7 @@ cuda/tests/test_hc_q8l_pack
 cuda/tests/test_topk_logits
 cuda/tests/test_ple_engram
 cuda/tests/test_qsa_prefill
+cuda/tests/test_qsa_dpos
 cuda/tests/test_moe_router_rank
 cuda/tests/test_fused_q80
 cuda/tests/test_matvec_q80_g4

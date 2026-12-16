@@ -625,6 +625,14 @@ test-qsa-decode: cuda/tests/test_qsa_decode
 cuda/tests/test_qsa_decode: cuda/tests/test_qsa_decode.c cuda/tests/qsa_decode_ref.h cuda/fc_cuda.c cuda/fc_cuda.h cuda/fc_cuda_ptx.h
 	$(CC) $(CFLAGS) -fno-fast-math -ffp-contract=off -o $@ cuda/tests/test_qsa_decode.c cuda/fc_cuda.c -lm -ldl
 
+# Qwen4 QSA decode's device-position q/k RoPE + KV append vs the host-position launches,
+# direct and as a replayed graph (ONE K80 die; QSA_DPOS_RED=1 must FAIL).
+test-qsa-dpos: cuda/tests/test_qsa_dpos
+	./cuda/tests/test_qsa_dpos
+
+cuda/tests/test_qsa_dpos: cuda/tests/test_qsa_dpos.c cuda/fc_cuda.c cuda/fc_cuda.h cuda/fc_cuda_ptx.h
+	$(CC) $(CFLAGS) -o $@ cuda/tests/test_qsa_dpos.c cuda/fc_cuda.c -lm -ldl
+
 # Qwen4 QSA prefill + GDN sigmoid gate vs the fp32 CPU reference (ONE K80 die). No
 # -ffast-math / FMA contraction: the score and top-k checks are bitwise.
 test-qsa-prefill: cuda/tests/test_qsa_prefill
@@ -810,6 +818,8 @@ test-moe-expert-quants:
 test-kvq4-scale:
 	@echo "CUDA disabled. Build with USE_CUDA=1 to enable."
 test-hyper-conn:
+	@echo "CUDA disabled. Build with USE_CUDA=1 to enable."
+test-qsa-dpos:
 	@echo "CUDA disabled. Build with USE_CUDA=1 to enable."
 test-hc-q8l-pack:
 	@echo "CUDA disabled. Build with USE_CUDA=1 to enable."
