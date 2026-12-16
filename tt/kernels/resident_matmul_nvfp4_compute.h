@@ -33,12 +33,34 @@
 #include <stdint.h>
 
 #include "ft_tensix_compute_sfpu.h"
+#include "ft_tensix_sfpu_inkling_swiglu.h"
 #include "ft_tensix_sfpu_nvfp4_decode.h"
 
 #include "resident_matmul_moe_protocol.h"
 
 #define FTNV_CB_SCALES FT_TT_NVFP4_CB_SCALES
 #define FTNV_CB_W FT_TT_NVFP4_CB_W
+
+#ifdef FT_TRISC_PACK
+/**
+ * Point the packer at `cb`'s format. The triad configures it once for the output CB; the decode packs bf16
+ * pages into FTNV_CB_W, so an output CB of another format (the Float32 control of plan 1.2's gate,
+ * matmul_nvfp4_f32out.cbtable) switches around every decode pass. Waits for the packer to go idle first.
+ * When the two formats agree (every shipped table) the callers' condition is false at compile time.
+ */
+static void ftnv_pack_format(uint32_t cb)
+{
+    FT_BH_TTINSN_STALLWAIT(FT_BH_STALLWAIT_BLOCK_CFG, FT_BH_STALLWAIT_COND_PACK);
+    ft_tensix_pack_hw_configure(ft_cb_pack_src_format[cb], ft_cb_pack_dst_format[cb], ft_tensix_cb(cb)->fifo_page_size,
+                                ft_cb_pack_tile_num_faces[cb], ft_cb_pack_partial_face[cb], 0 /*relu_config*/,
+                                FT_CB_DST_ACCUM_FP32);
+    ft_tensix_pack_init(ft_cb_pack_src_format[cb], ft_cb_pack_tile_face_rows[cb], ft_cb_pack_tile_num_faces[cb],
+                        1 /*num_tiles*/);
+}
+#endif
+
+/** The output CB and FTNV_CB_W pack alike (the shipped case: no switch). PACK thread only. */
+#define FTNV_PACK_SAME(cb_out) (ft_cb_pack_dst_format[cb_out] == ft_cb_pack_dst_format[FTNV_CB_W])
 
 /** Decode tile `index` of the waited codes / scales chunk into the next page of FTNV_CB_W. */
 static void ftnv_decode_tile(ftq_context *ctx, uint32_t cb_codes, uint32_t index, uint32_t wait_mode)
@@ -111,6 +133,26 @@ static void ftnv_matmul_restore(uint32_t cb_in0, uint32_t depth, uint32_t column
         1u /*kt_dim*/));
 }
 
+#ifdef FT_TRISC_MATH
+/**
+ * The EPILOGUE over the pass's fp32 Dst section (row 0, `columns` tiles = columns / 2 pairs): T from the
+ * reader's ring slot of this descriptor, then act into each pair's gate tile. Runs after the K loop's last
+ * MVMUL (the SFPU start waits on the FPU) and before the section is handed to the packer.
+ */
+static void ftnv_epilogue(ftq_context *ctx, uint32_t columns)
+{
+    const volatile uint32_t *ring = (const volatile uint32_t *)(uintptr_t)((uint32_t)(uintptr_t)ctx->control +
+                                                                         (uint32_t)FT_TT_NVFP4_T_RING_OFFSET);
+    uint32_t t_bits;
+
+    ft_bh_l1_cache_invalidate();
+    t_bits = ring[ctx->cursor & FT_TT_NVFP4_T_RING_MASK];
+    ft_tensix_math_inkling_swiglu_init();
+    for (uint32_t pair = 0u; pair + 1u < columns; pair += 2u)
+        ft_tensix_math_inkling_swiglu_tile(DST_REGISTER + pair, t_bits);
+}
+#endif
+
 /**
  * One NVFP4 expert descriptor. Word 13 bit 30 (FT_TT_NVFP4_FLAG_NO_TRANSPOSE) is the ORIENTATION red: the
  * decoded IN tiles go to SrcA untransposed, so the product is act x W instead of act x W^T and must DIFFER.
@@ -129,6 +171,8 @@ static void compute_one_nvfp4(ftq_context *ctx, volatile FTQ_L1_PTR uint32_t *pa
     const uint32_t chunk = depth * column_block;
     const uint32_t a_chunk = depth * row_block;
     const uint32_t transpose = (parameters[kMatmulBNMajor] & FT_TT_NVFP4_FLAG_NO_TRANSPOSE) != 0u ? 0u : 1u;
+    /* EPILOGUE (plan 1.2): pairs (g_j, u_j) -> act_j, one bf16 tile a pair; the reader refuses other shapes. */
+    const bool pairs = (block_word & FT_TT_NVFP4_SWIGLU) != 0u;
 
     for (uint32_t mt = 0; mt < tile_rows; mt += row_block) {
         const uint32_t rows = (tile_rows - mt) < row_block ? (tile_rows - mt) : row_block;
@@ -136,7 +180,9 @@ static void compute_one_nvfp4(ftq_context *ctx, volatile FTQ_L1_PTR uint32_t *pa
         for (uint32_t nt = 0; nt < tile_cols; nt += column_block) {
             const uint32_t columns = (tile_cols - nt) < column_block ? (tile_cols - nt) : column_block;
 
+            FT_TENSIX_PACK(if (!FTNV_PACK_SAME(cb_out)) ftnv_pack_format(FTNV_CB_W));
             ftnv_decode_pass(ctx, cb_in1, tile_inner, depth, column_block, columns, wait_mode);
+            FT_TENSIX_PACK(if (!FTNV_PACK_SAME(cb_out)) ftnv_pack_format(cb_out));
             ftnv_matmul_restore(cb_in0, depth, column_block, transpose);
 
             FT_TENSIX_MATH(ft_tensix_math_wait_for_dest_available());
@@ -153,11 +199,14 @@ static void compute_one_nvfp4(ftq_context *ctx, volatile FTQ_L1_PTR uint32_t *pa
                 FT_TENSIX_UNPACK(ft_tensix_compute_cb_pop_front(cb_in0, a_chunk));
                 FT_TENSIX_UNPACK(ft_tensix_compute_cb_pop_front(FTNV_CB_W, chunk));
             }
+            if (pairs) {
+                FT_TENSIX_MATH(ftnv_epilogue(ctx, columns));
+            }
             FT_TENSIX_MATH(ftmm_math_dest_section_done());
 
             FT_TENSIX_PACK(ft_tensix_packer_wait_for_math_done());
             for (uint32_t row = 0; row < rows; row++) {
-                for (uint32_t column = 0; column < columns; column++) {
+                for (uint32_t column = 0; column < columns; column += pairs ? 2u : 1u) {
                     (void)ftq_cb_reserve_back_stoppable(ctx, (int32_t)cb_out, 1, wait_mode);
                     FT_TENSIX_PACK(ft_tensix_pack_tile(DST_REGISTER + row * columns + column, cb_out));
                     FT_TENSIX_PACK(ft_tensix_compute_cb_push_back(cb_out, 1));

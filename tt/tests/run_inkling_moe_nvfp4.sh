@@ -2,9 +2,9 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright (C) 2026 David (Corey) Herrera
 #
-# run_inkling_moe_nvfp4.sh — Inkling-2-Mini on p150, plan 1.1 (gate G2) on the card host: build the stock bf16
-#   rtriad (the reference arm), rtriad_nvfp4 and its two red builds, the card binary, probe the cores, run, probe
-#   again, and check every core is idle. The caller holds the card (a scheduler --tt job); this script takes none.
+# run_inkling_moe_nvfp4.sh — Inkling-2-Mini on p150, plan 1.1 (gate G2) + 1.2 (epilogue) on the card host: build
+#   the stock bf16 rtriad (the reference arm), rtriad_nvfp4, its two red builds and its Float32-output control,
+#   the card binary, probe the cores, run, probe again, and check every core is idle. The caller holds the card (a scheduler --tt job); this script takes none.
 #
 #   OUT=<dir> FD=<foundry checkout> PROG=<dir> [CORE_INDEX=75] [PROBE_CORES=all] bash run_inkling_moe_nvfp4.sh
 #
@@ -39,6 +39,8 @@ build rtriad 0,1,2048,2048,1 0,1,16,1 16,2048,1 matmul_float16b ""
 build rtriad_nvfp4 0,1,2048,576,1 0,1,16,1 16,2048,1 matmul_nvfp4 "$NV"
 build rtriad_nvfp4_lutred 0,1,2048,576,1 0,1,16,1 16,2048,1 matmul_nvfp4 "$NV -DFT_E2M1_LUT_RED"
 build rtriad_nvfp4_scalered 0,1,2048,576,1 0,1,16,1 16,2048,1 matmul_nvfp4 "$NV -DFT_NVFP4_DECODE_RED_SCALE"
+# plan 1.2's control: the same program packing Float32 (the card's own gate / up sums for the epilogue gate).
+build rtriad_nvfp4_f32out 0,1,2048,576,1 0,1,16,1 16,4096,1 matmul_nvfp4_f32out "$NV"
 for r in rtriad_nvfp4_lutred rtriad_nvfp4_scalered; do
   cmp -s "$PROG/rtriad_nvfp4/trisc1.elf" "$PROG/$r/trisc1.elf" && stop "RED BUILD $r IDENTICAL TO THE REAL ONE"
 done
@@ -61,9 +63,9 @@ FT_TT_DRIVER=udrv "$T" probe "$PROBE_CORES" --write --driver udrv $VA > "$OUT/co
 say "cores before: $(grep -a '^probe:' "$OUT/cores_before.txt" | tail -1)"
 FT_TT_DRIVER=udrv FT_TT_FIRMWARE_DIR=$PROG/rtriad FT_TT_TENSIX_INDEX=$CORE_INDEX \
   timeout 1500 ./build-inkmoe/test_inkling_moe_nvfp4 "$PROG/rtriad" "$PROG/rtriad_nvfp4" \
-  "$PROG/rtriad_nvfp4_lutred" "$PROG/rtriad_nvfp4_scalered" > "$OUT/moe.txt" 2>&1
+  "$PROG/rtriad_nvfp4_lutred" "$PROG/rtriad_nvfp4_scalered" "$PROG/rtriad_nvfp4_f32out" > "$OUT/moe.txt" 2>&1
 say "moe rc=$?"
-grep -a "ok \|FAIL\|PRICE\|^==\|^--" "$OUT/moe.txt" | cut -c1-260 | sed 's/^/   /' >> "$RES"
+grep -a "ok \|FAIL\|PRICE\|EPILOGUE\|PACKER\|DIAG\|^==\|^--\|checks," "$OUT/moe.txt" | cut -c1-260 | sed 's/^/   /' >> "$RES"
 # shellcheck disable=SC2086
 FT_TT_DRIVER=udrv "$T" probe "$PROBE_CORES" --write --driver udrv $VA > "$OUT/cores_after.txt" 2>&1
 say "cores after: $(grep -a '^probe:' "$OUT/cores_after.txt" | tail -1)"

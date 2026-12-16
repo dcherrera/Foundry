@@ -18,9 +18,17 @@
  *   - the shared-expert gate: sigmoid(l_shexp).
  *   - NaN logits are never selected.
  *
+ * SIGMOID MODE (Inkling-2-Mini, Pantheon inkling2_forward.c moe(), the oracle): s = sigmoid(l),
+ *   ranked by key = s + bias (fp32 add; the bias is the router's fp32 selection bias), the same tie
+ *   rule on the KEY; the weight is the SCORE, w_k = s_k * (1 / max(sum s, 1e-20)) * scale, the sum
+ *   in rank order (ftmr_sigmoid_offer / ftmr_sigmoid_weights). sigmoid is ft_det_gdn_beta and the
+ *   reciprocal Newton's in det arithmetic, so the card and the host agree bit for bit; against the
+ *   oracle's libm sigmoid and true division it is an fp32-rounding difference, measured at G5.
+ *
  * Red arms (bits of `red`): FTMR_RED_TIE_FLIP (an equal logit DOES displace: ties go to the
- * highest index), FTMR_RED_UNNORM (w_k = e_k), FTMR_RED_RANK_PERMUTE (ranks written in
- * reverse). Each must make the downstream answer DIFFER.
+ * highest index), FTMR_RED_UNNORM (w_k = e_k, or s_k * scale), FTMR_RED_RANK_PERMUTE (ranks
+ * written in reverse), FTMR_RED_BIAS_OFF (sigmoid mode ranks by s alone). Each must make the
+ * downstream answer DIFFER.
  */
 #ifndef FT_MOE_ROUTE_H
 #define FT_MOE_ROUTE_H
@@ -60,6 +68,9 @@ __attribute__((used, externally_visible, noinline)) long long __lshrdi3(long lon
 #define FTMR_RED_TIE_FLIP 1u
 #define FTMR_RED_UNNORM 2u
 #define FTMR_RED_RANK_PERMUTE 4u
+#define FTMR_RED_BIAS_OFF 8u
+/** 1e-20f: the sigmoid mode's floor under the score sum. */
+#define FTMR_SUM_FLOOR 0x1E3CE508u
 
 typedef struct {
     uint32_t k;
@@ -81,13 +92,14 @@ static inline void ftmr_init(ftmr_top *top, uint32_t k)
     top->count = 0u;
 }
 
-/** Offer logit `bits` at expert `index`. Indices must be offered in ascending order. */
-static inline void ftmr_offer(ftmr_top *top, uint32_t index, uint32_t bits, uint32_t red)
+/** Offer expert `index`, ranked by fp32 `rank_bits`, carrying fp32 `bits` to the weights.
+ *  Indices must be offered in ascending order. */
+static inline void ftmr_offer_keyed(ftmr_top *top, uint32_t index, uint32_t rank_bits, uint32_t bits, uint32_t red)
 {
-    const uint32_t key = ftmr_key(bits);
+    const uint32_t key = ftmr_key(rank_bits);
     uint32_t at, j;
 
-    if ((bits & 0x7FFFFFFFu) > FT_DET_INF)
+    if ((rank_bits & 0x7FFFFFFFu) > FT_DET_INF)
         return;
     /* First position this key beats; strict, so an equal key stays behind its elder. */
     for (at = 0u; at < top->count; at++)
@@ -106,6 +118,23 @@ static inline void ftmr_offer(ftmr_top *top, uint32_t index, uint32_t bits, uint
     top->bits[at] = bits;
     if (top->count < top->k)
         top->count++;
+}
+
+/** Offer logit `bits` at expert `index` (softmax mode: ranked by the logit itself). */
+static inline void ftmr_offer(ftmr_top *top, uint32_t index, uint32_t bits, uint32_t red)
+{
+    ftmr_offer_keyed(top, index, bits, bits, red);
+}
+
+/** SIGMOID MODE: offer logit `logit` at expert `index` with selection bias `bias` (fp32 bits):
+ *  ranked by sigmoid(logit) + bias, carrying sigmoid(logit). A NaN logit is never selected. */
+static inline void ftmr_sigmoid_offer(ftmr_top *top, uint32_t index, uint32_t logit, uint32_t bias, uint32_t red)
+{
+    /* The fast det sigmoid (GDN's beta, <= 2 ulp of the double sigmoid, tests/test_det_math.c): the
+     * reference ft_det_sigmoid measured 0.46 us a call on the writer core, 59 us a decode descriptor. */
+    const uint32_t score = ft_det_gdn_beta(logit);
+
+    ftmr_offer_keyed(top, index, (red & FTMR_RED_BIAS_OFF) ? score : ft_det_add(score, bias), score, red);
 }
 
 /** 1 / s for s in [1, 2^24]: a bit-trick seed and four Newton steps in det arithmetic. */
@@ -141,6 +170,38 @@ static inline void ftmr_weights(const ftmr_top *top, uint32_t red, uint32_t *out
 
         out_index[to] = top->index[r];
         out_weight[to] = (red & FTMR_RED_UNNORM) ? e[r] : ft_det_mul(e[r], inverse);
+    }
+}
+
+/** 1 / d for a positive normal finite d: ftmr_reciprocal of d's mantissa in [1, 2), the exponent
+ *  put back exactly (the result stays normal for d in [2^-126, 2^126]). */
+static inline uint32_t ftmr_reciprocal_any(uint32_t d)
+{
+    const uint32_t shift = ((d >> 23) - 127u) << 23;
+
+    return ftmr_reciprocal((d & 0x007FFFFFu) | FT_DET_ONE) - shift;
+}
+
+/**
+ * SIGMOID MODE weights for a top-k filled by ftmr_sigmoid_offer: w_r = s_r * (1 / max(sum s,
+ * 1e-20)) * `scale` (fp32 bits; Inkling's route scale 8.0), the sum in rank order. Output as
+ * ftmr_weights (reversed under FTMR_RED_RANK_PERMUTE; s_r * scale under FTMR_RED_UNNORM).
+ */
+static inline void ftmr_sigmoid_weights(const ftmr_top *top, uint32_t red, uint32_t scale, uint32_t *out_index,
+                                        uint32_t *out_weight)
+{
+    uint32_t sum = 0u, inverse;
+
+    for (uint32_t r = 0u; r < top->count; r++)
+        sum = r == 0u ? top->bits[r] : ft_det_add(sum, top->bits[r]);
+    /* Scores are in [+0, 1], so the sum is a non-negative pattern: an integer compare orders it. */
+    inverse = ftmr_reciprocal_any(sum > FTMR_SUM_FLOOR ? sum : FTMR_SUM_FLOOR);
+    for (uint32_t r = 0u; r < top->count; r++) {
+        const uint32_t to = (red & FTMR_RED_RANK_PERMUTE) ? top->count - 1u - r : r;
+        const uint32_t normed = (red & FTMR_RED_UNNORM) ? top->bits[r] : ft_det_mul(top->bits[r], inverse);
+
+        out_index[to] = top->index[r];
+        out_weight[to] = ft_det_mul(normed, scale);
     }
 }
 

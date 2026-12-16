@@ -143,9 +143,32 @@ enum { kArgRouteExpertTiles = 19 }; /* scale tiles per rank (512 / 32 = 16 on Qw
 enum { kArgRouteShexpTiles = 20 };  /* scale tiles of the shared expert, 0 for none */
 enum { kArgRouteScratch = 21 };     /* 128 B, 64 B-aligned L1 on this core */
 enum { kArgRouteRed = 22 };         /* FTMR_RED_* bits; 0 ships */
-enum { kArgRouteCount = 23 };
+enum { kArgRouteScale = 23 };       /* SIGMOID mode: the route scale (fp32 bits, Inkling 8.0); else unread */
+enum { kArgRouteCount = 24 };
 /** Slot entry of rank r's weight. */
 #define FT_TT_MOE_SLOT_WEIGHT0 8u
+
+/* ------------------------------------------------------------------------------------
+ * SIGMOID ROUTING (Inkling-2-Mini, spec inkling2_p150 §5.5 / §15 1.5), flag word bit 31
+ * (FT_TT_MOE_FLAG_ROUTE_SIGMOID, the router program only: the NVFP4 program reads bit 31 as its
+ * orientation red). The writer ranks sigmoid(l) + bias, weighs sigmoid(l) renormalised x the
+ * route scale (ft_moe_route.h SIGMOID MODE), and FOLDS the expert's down-projection scale T2 into
+ * the weight (w * T2, one det multiply), so the slot weights and the scale strip carry w * T2.
+ * The per-layer scalars are the router's SIDE BLOCK, stored right after the router's B tiles in
+ * the same bank (B base + Kt * Nt * 2048, the descriptor's own words; the router is solo):
+ *   fp32 bias[N], then T2[N], then T13[N] (N = kArgRouteLogits; T = 1.0 where a layer has none).
+ * Decode also writes slot entries FT_TT_MOE_SLOT_T13_0 + r = T13 of rank r's expert (the gate/up
+ * epilogue's scale), so the decode slot write is 96 B. Rows / concat mode fold T2 the same way and
+ * publish no T13 (LIST-mode T13 comes with the batched prefill, plan 3.13).
+ * ---------------------------------------------------------------------------------- */
+#define FT_TT_MOE_FLAG_ROUTE_SIGMOID (1u << 31)
+#define FT_TT_MOE_ROUTE_SIDE_EXPERTS 256u
+#define FT_TT_MOE_SLOT_T13_0 16u
+/** Byte offset of the side block from the router's B base. */
+static inline uint32_t ftmoe_route_side_offset(uint32_t tile_inner, uint32_t tile_cols)
+{
+    return tile_inner * tile_cols * 2048u;
+}
 
 /* ------------------------------------------------------------------------------------
  * BATCHED PREFILL (qwen36 plan S1): ROWS-mode routing and LIST-mode expert descriptors.
@@ -200,7 +223,10 @@ enum { kArgRouteCount = 23 };
 #define FT_TT_MOE_RROWS_POS_OFFSET (FT_TT_MOE_RROWS_TILE_OFFSET + 2048u)
 #define FT_TT_MOE_RROWS_FIRST_OFFSET (FT_TT_MOE_RROWS_POS_OFFSET + 512u)
 #define FT_TT_MOE_RROWS_NEXT_OFFSET (FT_TT_MOE_RROWS_FIRST_OFFSET + 512u)
-#define FT_TT_MOE_ROUTER_SCRATCH_BYTES (FT_TT_MOE_RROWS_NEXT_OFFSET + 512u)
+/** SIGMOID mode: the router's SIDE BLOCK (fp32 bias[N], T2[N], T13[N]) is copied here once a descriptor. */
+#define FT_TT_MOE_ROUTE_SIDE_OFFSET (FT_TT_MOE_RROWS_NEXT_OFFSET + 512u)
+#define FT_TT_MOE_ROUTE_SIDE_BYTES (3u * FT_TT_MOE_ROUTE_SIDE_EXPERTS * 4u)
+#define FT_TT_MOE_ROUTER_SCRATCH_BYTES (FT_TT_MOE_ROUTE_SIDE_OFFSET + FT_TT_MOE_ROUTE_SIDE_BYTES)
 /** CONCAT routing (verify rows): router descriptor word a4 = first band | rows << 16. */
 #define FT_TT_MOE_CONCAT_ROWS_SHIFT 16u
 #define FT_TT_MOE_CONCAT_ROWS_MAX 32u
@@ -233,6 +259,26 @@ static inline uint32_t ftmoe_list_a1(uint32_t s0, uint32_t col0, uint32_t column
 #define FT_TT_NVFP4_DATUM_ONE_WORD 0x44444444u /* two Bfp4_b datums, sign 0, magnitude 4 = 1.0 */
 /** Flag word bit 31, the ORIENTATION red: no SrcA transpose, so act x W instead of act x W^T. */
 #define FT_TT_NVFP4_FLAG_NO_TRANSPOSE (1u << 31)
+
+/* ------------------------------------------------------------------------------------
+ * The NVFP4 gate/up EPILOGUE (Inkling p150 plan 1.2, spec §15): column-block word (15) bit 27.
+ * The descriptor is a gate/up member slice read as PAIRS: logical column 2j is gate column j, 2j + 1 the
+ * up column j, the up column `a2` bytes after its gate column in the same expert (descriptor word a2,
+ * free because the descriptor is Mt = 1; Inkling: 36 x Kt x 576 B). After the K loop the fp32 Dst holds
+ * (g_j, u_j) side by side, and the SFPU writes, in fp32,
+ *     act_j = 4 tanh(g'/4) * sigmoid(g') * 25 tanh(u'/25),   g' = T13 g_j, u' = T13 u_j
+ * (Pantheon inkling2_forward.c moe()), packed bf16: ONE output tile per pair, at destination tile j.
+ * T13 is slot entry FT_TT_MOE_SLOT_T13_0 + rank (the sigmoid router writes it); the reader hands it to the
+ * math thread through ring word (cursor & 15) of the mailbox (unused by this build otherwise).
+ * Requires: indirect, Mt = 1, MB = 1, NB even, Nt even, not LIST, not K-experts; refused otherwise.
+ * Reds (same word): bit 28 T13 not applied (1.0); bit 29 gate and up swapped in the pairing.
+ * ---------------------------------------------------------------------------------- */
+#define FT_TT_NVFP4_SWIGLU (1u << 27)
+#define FT_TT_NVFP4_RED_T_OFF (1u << 28)
+#define FT_TT_NVFP4_RED_PAIR_SWAP (1u << 29)
+/** The T13 hand-off ring: 16 words at this offset from the queue control block. */
+#define FT_TT_NVFP4_T_RING_OFFSET FT_TT_MOE_MAILBOX_OFFSET
+#define FT_TT_NVFP4_T_RING_MASK 15u
 
 /* ------------------------------------------------------------------------------------
  * Error code, continuing resident_queue_protocol.h's kErr list (which ends at 12).

@@ -87,6 +87,51 @@ enum { kPullSweepOffset = 0xFB00 };  /* 16-byte landing per member (1..63), to 0
 
 static ftmr_top ftrt_top;
 static uint32_t ftrt_shexp_bits;
+static bool ftrt_sigmoid; /**< this descriptor routes in SIGMOID mode (flag word bit 31) */
+
+/* ---- SIGMOID mode (Inkling; resident_matmul_moe_protocol.h "SIGMOID ROUTING") ---- */
+
+/** Side-block word `i` of table `table` (0 bias, 1 T2, 2 T13), copied into the scratch. */
+static FT_BH_INLINE uint32_t ftrt_side(uint32_t table, uint32_t i)
+{
+    return *(volatile uint32_t *)(uintptr_t)(FTQ_RUNTIME_ARG(kArgRouteScratch) + FT_TT_MOE_ROUTE_SIDE_OFFSET +
+                                             (table * FTQ_RUNTIME_ARG(kArgRouteLogits) + i) * 4u);
+}
+
+/** Copy the side block (3 x N fp32) from right after the router's B tiles into the scratch. */
+static void ftrt_side_load(volatile FTQ_L1_PTR uint32_t *parameters)
+{
+    const uint32_t bytes = 3u * FTQ_RUNTIME_ARG(kArgRouteLogits) * 4u;
+
+    ft_tensix_noc_read(ft_tensix_noc_address(parameters[kMatmulBX], parameters[kMatmulBY],
+                                             parameters[kMatmulBBase] +
+                                                 ftmoe_route_side_offset(parameters[kMatmulTileInner],
+                                                                         parameters[kMatmulTileCols])),
+                       FTQ_RUNTIME_ARG(kArgRouteScratch) + FT_TT_MOE_ROUTE_SIDE_OFFSET, bytes);
+    ft_tensix_noc_read_barrier();
+    ft_bh_l1_cache_invalidate();
+}
+
+/** Offer one logit in the descriptor's mode. */
+static FT_BH_INLINE void ftrt_offer(ftmr_top *top, uint32_t column, uint32_t bits, uint32_t red)
+{
+    if (ftrt_sigmoid)
+        ftmr_sigmoid_offer(top, column, bits, ftrt_side(0u, column), red);
+    else
+        ftmr_offer(top, column, bits, red);
+}
+
+/** The descriptor's weights: softmax mode as before; sigmoid mode renormalised x scale x T2. */
+static void ftrt_weights(const ftmr_top *top, uint32_t red, uint32_t *index, uint32_t *weight)
+{
+    if (!ftrt_sigmoid) {
+        ftmr_weights(top, red, index, weight);
+        return;
+    }
+    ftmr_sigmoid_weights(top, red, FTQ_RUNTIME_ARG(kArgRouteScale), index, weight);
+    for (uint32_t r = 0u; r < top->count; r++)
+        weight[r] = ft_det_mul(weight[r], ftrt_side(1u, index[r]));
+}
 
 /** Row 0 of an fp32 output tile at L1 `page`, logical column base `column0`. */
 static void ftrt_scan_tile(uint32_t page, uint32_t column0)
@@ -102,7 +147,7 @@ static void ftrt_scan_tile(uint32_t page, uint32_t column0)
         const uint32_t column = column0 + j;
 
         if (column < logits)
-            ftmr_offer(&ftrt_top, column, bits, red);
+            ftrt_offer(&ftrt_top, column, bits, red);
         else if (column == shexp)
             ftrt_shexp_bits = bits;
     }
@@ -177,14 +222,14 @@ static void ftrt_rows_scan(uint32_t page, uint32_t column0, uint32_t band, uint3
             const uint32_t column = column0 + c;
 
             if (column < logits)
-                ftmr_offer(&tops[j], column, bits, red);
+                ftrt_offer(&tops[j], column, bits, red);
             else if (column == shexp_column)
                 shexp[band * 32u + j] = bits;
         }
     }
     if (column0 + 32u >= tile_cols * 32u)
         for (uint32_t j = 0u; j < live; j++)
-            ftmr_weights(&tops[j], red, table[band * 32u + j].index, table[band * 32u + j].weight);
+            ftrt_weights(&tops[j], red, table[band * 32u + j].index, table[band * 32u + j].weight);
 }
 
 /** Write the scratch tile to scale-strip tiles first .. first + E - 1 and wait until the
@@ -302,25 +347,29 @@ static void ftrt_concat_publish(uint32_t rows)
     ft_tensix_noc_write_barrier();
 }
 
-/** The end of a router descriptor: weights, slot, scale strip. */
+/** The end of a router descriptor: weights, slot, scale strip. The slot is built at scratch
+ *  0..95 (64 B, or 96 B with sigmoid mode's T13 entries), the strip pattern at 96..127. */
 static void ftrt_publish(void)
 {
     const uint32_t scratch = FTQ_RUNTIME_ARG(kArgRouteScratch);
     volatile uint32_t *slot = (volatile uint32_t *)(uintptr_t)scratch;
-    volatile uint32_t *pattern = (volatile uint32_t *)(uintptr_t)(scratch + 64u);
+    volatile uint32_t *pattern = (volatile uint32_t *)(uintptr_t)(scratch + 96u);
     const uint32_t expert_tiles = FTQ_RUNTIME_ARG(kArgRouteExpertTiles);
     const uint32_t shexp_tiles = FTQ_RUNTIME_ARG(kArgRouteShexpTiles);
+    const uint32_t entries = ftrt_sigmoid ? FT_TT_MOE_SLOT_T13_0 + FTMR_MAX_K : 16u;
     uint32_t index[FTMR_MAX_K], weight[FTMR_MAX_K];
 
-    ftmr_weights(&ftrt_top, FTQ_RUNTIME_ARG(kArgRouteRed), index, weight);
-    for (uint32_t r = 0u; r < 16u; r++)
+    ftrt_weights(&ftrt_top, FTQ_RUNTIME_ARG(kArgRouteRed), index, weight);
+    for (uint32_t r = 0u; r < entries; r++)
         slot[r] = 0u;
     for (uint32_t r = 0u; r < ftrt_top.count; r++) {
         slot[r] = index[r];
         slot[FT_TT_MOE_SLOT_WEIGHT0 + r] = weight[r];
+        if (ftrt_sigmoid)
+            slot[FT_TT_MOE_SLOT_T13_0 + r] = ftrt_side(2u, index[r]);
     }
     ftrt_write(scratch, FTQ_RUNTIME_ARG(kArgRouteSlotX), FTQ_RUNTIME_ARG(kArgRouteSlotY),
-               FTQ_RUNTIME_ARG(kArgRouteSlotAddress), 64u);
+               FTQ_RUNTIME_ARG(kArgRouteSlotAddress), entries * 4u);
     for (uint32_t r = 0u; r < ftrt_top.count && expert_tiles != 0u; r++)
         ftrt_scale_tiles(pattern, r * expert_tiles, expert_tiles, weight[r]);
     if (shexp_tiles != 0u)
@@ -362,6 +411,11 @@ static bool write_one_matmul(ftq_context *ctx, volatile FTQ_L1_PTR uint32_t *par
      * also the only value that can be right: they are all Mt = 1. */
     const uint32_t pitch = row_pitch > 0u ? row_pitch : tile_cols;
     const uint32_t probe = parameters[kMatmulBNMajor];
+#if defined(FT_RTRIAD_NVFP4) && FT_RTRIAD_NVFP4
+    const uint32_t pair_step = (block_word & FT_TT_NVFP4_SWIGLU) != 0u ? 2u : 1u;
+#else
+    const uint32_t pair_step = 1u;
+#endif
 #if defined(FT_RTRIAD_SWIGLU) && FT_RTRIAD_SWIGLU
     /* ONCE PER DESCRIPTOR, as in resident_vector_writer.c, and only for a FUSED one: a plain
      * matmul on this program writes its one destination exactly as every other program does,
@@ -390,6 +444,14 @@ static bool write_one_matmul(ftq_context *ctx, volatile FTQ_L1_PTR uint32_t *par
 
     ftmr_init(&ftrt_top, FTQ_RUNTIME_ARG(kArgRouteK));
     ftrt_shexp_bits = 0u;
+    ftrt_sigmoid = (probe & FT_TT_MOE_FLAG_ROUTE_SIGMOID) != 0u;
+    if (ftrt_sigmoid && FTQ_RUNTIME_ARG(kArgRouteLogits) > FT_TT_MOE_ROUTE_SIDE_EXPERTS) {
+        ftq_abort(ctx, kErrBadParameters);
+        return false;
+    }
+    /* Read while the router's matmul runs: the first logit tile cannot exist before it lands. */
+    if (ftrt_sigmoid)
+        ftrt_side_load(parameters);
     if (rows_mode && (tile_rows > FT_TT_MOE_ROWS_BANDS_MAX || row_block != 1u || column_block != 1u ||
                       FTQ_RUNTIME_ARG(kArgRouteExpertTiles) > FT_TT_MOE_EXPERT_TILES_MAX ||
                       ftrt_a4 + tile_rows > FT_TT_MOE_SHEXP_BANDS_MAX ||
@@ -415,8 +477,9 @@ static bool write_one_matmul(ftq_context *ctx, volatile FTQ_L1_PTR uint32_t *par
 #endif
 
             for (uint32_t row = 0; row < rows; row++) {
-                for (uint32_t column = 0; column < columns; column++) {
-                    const uint32_t tile = (mt + row) * pitch + nt + column;
+                for (uint32_t column = 0; column < columns; column += pair_step) {
+                    /* EPILOGUE pairs: one act tile per (gate, up) pair, at destination tile j. */
+                    const uint32_t tile = (mt + row) * pitch + (nt + column) / pair_step;
                     const bool have_tile =
                         ftq_cb_wait_front_stoppable(ctx, (int32_t)CB_OUT, 1, WAIT_MODE);
 

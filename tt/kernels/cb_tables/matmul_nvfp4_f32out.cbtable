@@ -1,0 +1,18 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 David (Corey) Herrera
+# matmul_nvfp4_f32out.cbtable
+#   The NVFP4 expert matmul (`rtriad_nvfp4`, Inkling p150 plan 1.1; kernels/resident_matmul_nvfp4_compute.h):
+#   cb 0 activations, cb 1 the codes pages and cb 2 the scale pages (both BFP4_B, filled half each by the
+#   reader from one NVFP4_IN tile), cb 3 the decoded weights (a whole pass), cb 16 the output.
+#   As matmul_nvfp4.cbtable with the output packed Float32: the plan 1.2 epilogue gate reads the card's own
+#   fp32 gate/up sums through it (tests/test_inkling_moe_nvfp4.c, stage epilogue). Not a shipped program.
+
+math_fidelity  4
+approx         0
+dst_accum_mode 1
+
+cb  0  Float16_b 32 32 16 4
+cb  1  Bfp4_b    32 32 16 4
+cb  2  Bfp4_b    32 32 16 4
+cb  3  Float16_b 32 32 16 4
+cb 16  Float32   32 32 16 4
