@@ -56,16 +56,21 @@ bash "$FD/tt/build_tensix_program.sh" "$K/vector_add_reader.c" "$K/vector_add_co
 cd "$FD/tt/tests" && rm -rf build-inkmoe && make -f Makefile.inkmoe PHASE1B=1 all > "$OUT/test_build.log" 2>&1 ||
   stop "TEST BUILD FAILED"
 make -C "$FD/tt/tools" PHASE1B=1 -j2 > "$OUT/tools.log" 2>&1 || stop "TOOLS DID NOT BUILD"
+cc -std=c99 -O2 -I.. test_inkling_swiglu_model.c -lm -o build-inkmoe/test_inkling_swiglu_model > "$OUT/model_build.log" 2>&1 ||
+  stop "EPILOGUE MODEL TEST DID NOT BUILD"
+./build-inkmoe/test_inkling_swiglu_model > "$OUT/model.txt" 2>&1
+say "epilogue model test rc=$? $(tail -1 "$OUT/model.txt")"
+grep -a "FAIL" "$OUT/model.txt" | sed "s/^/   /" >> "$RES"
 
 VA="--program $PROG/vector_add --i-know-this-must-be-a-vector-add-triad"
 # shellcheck disable=SC2086
 FT_TT_DRIVER=udrv "$T" probe "$PROBE_CORES" --write --driver udrv $VA > "$OUT/cores_before.txt" 2>&1
 say "cores before: $(grep -a '^probe:' "$OUT/cores_before.txt" | tail -1)"
-FT_TT_DRIVER=udrv FT_TT_FIRMWARE_DIR=$PROG/rtriad FT_TT_TENSIX_INDEX=$CORE_INDEX \
+FT_TT_EPILOGUE_DUMP=$OUT/probe FT_TT_DRIVER=udrv FT_TT_FIRMWARE_DIR=$PROG/rtriad FT_TT_TENSIX_INDEX=$CORE_INDEX \
   timeout 1500 ./build-inkmoe/test_inkling_moe_nvfp4 "$PROG/rtriad" "$PROG/rtriad_nvfp4" \
   "$PROG/rtriad_nvfp4_lutred" "$PROG/rtriad_nvfp4_scalered" "$PROG/rtriad_nvfp4_f32out" > "$OUT/moe.txt" 2>&1
 say "moe rc=$?"
-grep -a "ok \|FAIL\|PRICE\|EPILOGUE\|PACKER\|DIAG\|^==\|^--\|checks," "$OUT/moe.txt" | cut -c1-260 | sed 's/^/   /' >> "$RES"
+grep -a "ok \|FAIL\|PRICE\|EPILOGUE\|PACKER\|MODEL\|DIAG\|^==\|^--\|checks," "$OUT/moe.txt" | cut -c1-260 | sed 's/^/   /' >> "$RES"
 # shellcheck disable=SC2086
 FT_TT_DRIVER=udrv "$T" probe "$PROBE_CORES" --write --driver udrv $VA > "$OUT/cores_after.txt" 2>&1
 say "cores after: $(grep -a '^probe:' "$OUT/cores_after.txt" | tail -1)"

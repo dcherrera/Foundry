@@ -139,7 +139,7 @@ static void ftnv_matmul_restore(uint32_t cb_in0, uint32_t depth, uint32_t column
  * reader's ring slot of this descriptor, then act into each pair's gate tile. Runs after the K loop's last
  * MVMUL (the SFPU start waits on the FPU) and before the section is handed to the packer.
  */
-static void ftnv_epilogue(ftq_context *ctx, uint32_t columns)
+static void ftnv_epilogue(ftq_context *ctx, uint32_t columns, uint32_t probe)
 {
     const volatile uint32_t *ring = (const volatile uint32_t *)(uintptr_t)((uint32_t)(uintptr_t)ctx->control +
                                                                          (uint32_t)FT_TT_NVFP4_T_RING_OFFSET);
@@ -149,7 +149,7 @@ static void ftnv_epilogue(ftq_context *ctx, uint32_t columns)
     t_bits = ring[ctx->cursor & FT_TT_NVFP4_T_RING_MASK];
     ft_tensix_math_inkling_swiglu_init();
     for (uint32_t pair = 0u; pair + 1u < columns; pair += 2u)
-        ft_tensix_math_inkling_swiglu_tile(DST_REGISTER + pair, t_bits);
+        ft_tensix_math_inkling_swiglu_tile(DST_REGISTER + pair, t_bits, probe);
 }
 #endif
 
@@ -200,7 +200,7 @@ static void compute_one_nvfp4(ftq_context *ctx, volatile FTQ_L1_PTR uint32_t *pa
                 FT_TENSIX_UNPACK(ft_tensix_compute_cb_pop_front(FTNV_CB_W, chunk));
             }
             if (pairs) {
-                FT_TENSIX_MATH(ftnv_epilogue(ctx, columns));
+                FT_TENSIX_MATH(ftnv_epilogue(ctx, columns, (block_word & FT_TT_NVFP4_PROBE_MAD) != 0u ? 1u : 0u));
             }
             FT_TENSIX_MATH(ftmm_math_dest_section_done());
 

@@ -57,7 +57,7 @@ $(BUILD):
 	mkdir -p $(BUILD)
 
 # Whole-program link; `red` rebuilds from scratch (GNU make 3.81's one-second mtime trap).
-$(BUILD)/test_inkling_moe_nvfp4: test_inkling_moe_nvfp4.c ft_tt_nvfp4_decode.h ../kernels/resident_matmul_moe_protocol.h $(HOST_SRC) $(BACKEND) $(SUPPORT) | $(BUILD)
+$(BUILD)/test_inkling_moe_nvfp4: test_inkling_moe_nvfp4.c ft_tt_nvfp4_decode.h ft_tt_inkling_swiglu_model.h ../kernels/resident_matmul_moe_protocol.h $(HOST_SRC) $(BACKEND) $(SUPPORT) | $(BUILD)
 	$(CC) $(CFLAGS) -o $@ $< $(sort $(HOST_SRC) $(BACKEND) $(SUPPORT)) $(LDLIBS)
 
 $(BUILD)/test_inkling_router: test_inkling_router.c ../kernels/resident_matmul_moe_protocol.h ../kernels/ft_moe_route.h $(BACKEND) $(SUPPORT) | $(BUILD)

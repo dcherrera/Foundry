@@ -56,6 +56,7 @@
 #include "../kernels/resident_matmul_multicast_protocol.h"
 #include "ft_tt_group.h"
 #include "ft_tt_hardware_session.h"
+#include "ft_tt_inkling_swiglu_model.h"
 #include "ft_tt_nvfp4_decode.h"
 #include "ft_tt_op_dispatch.h"
 #include "ft_tt_op_l1_layout.h"
@@ -933,6 +934,8 @@ static void epilogue_arm(moe_test *t, moe_arm *arm, const ft_tt_program_director
             base_words(t, arm->words[r], KT, 2u * EP_PAIRS, DEPTH, DRAM_BASE, BANK_B,
                        DRAM_BASE + EP_C0 * KT * NV_TILE, r * EP_PAIRS, ftmoe_flags(r), 2u);
             arm->words[r][FT_TT_QUEUE_MATMUL_COLUMN_BLOCK] |= FT_TT_NVFP4_SWIGLU | red;
+            arm->words[r][FT_TT_QUEUE_MATMUL_C_BASE] =
+                DRAM_BASE + r * EP_PAIRS * (out_tile != 0u ? out_tile : BF16_TILE);
             arm->a2[r] = EP_UP_OFFSET;
         }
         return;
@@ -1112,6 +1115,110 @@ static void stage_epilogue(moe_test *t)
                              rc == FT_TT_OK && arm.completed && arm.error == 0u, "rc=%d completed=%d error=%u", rc,
                              arm.completed, arm.error);
         memcpy(green, t->observed, (size_t)RANKS * EP_PAIRS * BF16_TILE);
+        {
+            /* MODEL GATES (David 12-16, option (a)): the SFPMAD rounding probed, then the act bit for bit. */
+            size_t probe_match[FT_INKSW_MAD_MODES] = { 0u, 0u }, act_match = 0u, bf16_match = 0u;
+            size_t kind_match[4][FT_INKSW_MAD_MODES] = { { 0u } };
+            uint32_t probe_slot[FT_TT_MOE_SLOT_ENTRIES];
+            ft_inksw_mad_mode mode = FT_INKSW_MAD_FUSED;
+            unsigned char *act32 = malloc((size_t)RANKS * EP_PAIRS * FP32_TILE);
+            moe_arm probe_arm;
+            int prc;
+
+            /* Probe kinds by rank (the slot's T word, unused by a probe): ranks 2k, 2k + 1 run kind k. */
+            memcpy(probe_slot, slot, sizeof(probe_slot));
+            for (uint32_t r = 0; r < RANKS; r++)
+                probe_slot[FT_TT_MOE_SLOT_T13_0 + r] = r / 2u;
+            prc = act32 ? dram_io(t, BANK_SLOT, SLOT_ADDRESS, probe_slot, sizeof(probe_slot), true) : FT_TT_ENOMEM;
+            epilogue_arm(t, &probe_arm, &t->f32out, true, FT_TT_NVFP4_PROBE_MAD, FP32_TILE);
+            if (prc == FT_TT_OK)
+                prc = run_arm(t, &probe_arm);
+            if (prc == FT_TT_OK)
+                prc = dram_io(t, BANK_SLOT, SLOT_ADDRESS, slot, sizeof(slot), true);
+            for (uint32_t r = 0; prc == FT_TT_OK && r < RANKS; r++)
+                for (uint32_t j = 0; j < EP_PAIRS; j++)
+                    for (uint32_t row = 0; row < 32u; row++)
+                        for (uint32_t col = 0; col < 32u; col++) {
+                            const uint32_t g = bits_of_float(control_value(control, r * 2u * EP_PAIRS + j, row, col));
+                            const uint32_t u =
+                                bits_of_float(control_value(control, r * 2u * EP_PAIRS + EP_PAIRS + j, row, col));
+                            const uint32_t got = bits_of_float(control_value(t->observed, r * EP_PAIRS + j, row, col));
+
+                            for (int m = 0; m < FT_INKSW_MAD_MODES; m++) {
+                                const int hit = got == ft_inksw_model_probe(g, u, r / 2u, (ft_inksw_mad_mode)m);
+
+                                probe_match[m] += (size_t)hit;
+                                kind_match[r / 2u][m] += (size_t)hit;
+                            }
+                        }
+            printf("MODEL: SFPMAD probe, matches fused / two roundings of %zu each: g*u+g %zu / %zu, g*1+0 %zu / %zu, "
+                   "g*u+0 %zu / %zu, g*1+u %zu / %zu\n",
+                   values / 4u, kind_match[0][0], kind_match[0][1], kind_match[1][0], kind_match[1][1],
+                   kind_match[2][0], kind_match[2][1], kind_match[3][0], kind_match[3][1]);
+            /* Raw (g, u, card) words of the probe, for classifying a rule neither model matches: a file named by
+             * FT_TT_EPILOGUE_DUMP (round number appended), 12 B a value in tile order. */
+            if (prc == FT_TT_OK && getenv("FT_TT_EPILOGUE_DUMP") != NULL) {
+                char path[512];
+                FILE *dump;
+
+                snprintf(path, sizeof(path), "%s.%u", getenv("FT_TT_EPILOGUE_DUMP"), round);
+                dump = fopen(path, "wb");
+                for (uint32_t r = 0; dump && r < RANKS; r++)
+                    for (uint32_t j = 0; j < EP_PAIRS; j++)
+                        for (uint32_t row = 0; row < 32u; row++)
+                            for (uint32_t col = 0; col < 32u; col++) {
+                                const uint32_t w[3] = {
+                                    bits_of_float(control_value(control, r * 2u * EP_PAIRS + j, row, col)),
+                                    bits_of_float(control_value(control, r * 2u * EP_PAIRS + EP_PAIRS + j, row, col)),
+                                    bits_of_float(control_value(t->observed, r * EP_PAIRS + j, row, col)) };
+
+                                (void)fwrite(w, sizeof(w), 1u, dump);
+                            }
+                if (dump)
+                    fclose(dump);
+            }
+            /* The sequence uses only kinds 1-3's operations (load, pure multiply, pure add); kind 0, the combined
+             * SFPMAD it avoids, is reported (not IEEE-fused, j-20261216-6562). */
+            ft_tt_test_check_fmt("SFPU load, pure multiply and pure add are IEEE RNE on every probe value (the "
+                                 "model's only operations)",
+                                 prc == FT_TT_OK && kind_match[1][0] == values / 4u && kind_match[2][0] == values / 4u &&
+                                     kind_match[3][0] == values / 4u,
+                                 "%zu / %zu / %zu of %zu", kind_match[1][0], kind_match[2][0], kind_match[3][0],
+                                 values / 4u);
+            (void)probe_match;
+            (void)mode;
+            epilogue_arm(t, &probe_arm, &t->f32out, true, 0u, FP32_TILE);
+            prc = prc == FT_TT_OK ? run_arm(t, &probe_arm) : prc;
+            if (prc == FT_TT_OK)
+                memcpy(act32, t->observed, (size_t)RANKS * EP_PAIRS * FP32_TILE);
+            for (uint32_t r = 0; prc == FT_TT_OK && r < RANKS; r++)
+                for (uint32_t j = 0; j < EP_PAIRS; j++)
+                    for (uint32_t row = 0; row < 32u; row++)
+                        for (uint32_t col = 0; col < 32u; col++) {
+                            const uint32_t g = bits_of_float(control_value(control, r * 2u * EP_PAIRS + j, row, col));
+                            const uint32_t u =
+                                bits_of_float(control_value(control, r * 2u * EP_PAIRS + EP_PAIRS + j, row, col));
+                            const uint32_t want = ft_inksw_model_act(g, u, bits_of_float(t_rank[r]));
+                            const uint32_t got = bits_of_float(control_value(act32, r * EP_PAIRS + j, row, col));
+                            /* The packer: to nearest, ties away from zero (measured above and in j-20261216-6542). */
+                            const uint16_t want16 = (uint16_t)((want + 0x8000u) >> 16);
+                            uint16_t got16;
+
+                            memcpy(&got16, green + ((size_t)r * EP_PAIRS + j) * BF16_TILE +
+                                               ft_tt_nvfp4_decode_face_index(row, col) * 2u, 2);
+                            act_match += got == want;
+                            bf16_match += got16 == want16;
+                        }
+            printf("MODEL: act fp32 %zu, act bf16 %zu of %zu bit-identical to the host model\n", act_match, bf16_match,
+                   values);
+            ft_tt_test_check_fmt("GATE 1.2 (model): the card's fp32 act BIT-IDENTICAL to the host model on the card's "
+                                 "own fp32 sums, every value", prc == FT_TT_OK && act_match == values,
+                                 "%zu of %zu", act_match, values);
+            ft_tt_test_check_fmt("GATE 1.2 (model): the shipped bf16 act BIT-IDENTICAL to the model rounded to "
+                                 "nearest, ties away", prc == FT_TT_OK && bf16_match == values, "%zu of %zu",
+                                 bf16_match, values);
+            free(act32);
+        }
         for (uint32_t r = 0; r < RANKS; r++)
             for (uint32_t j = 0; j < EP_PAIRS; j++)
                 for (uint32_t row = 0; row < 32u; row++)
