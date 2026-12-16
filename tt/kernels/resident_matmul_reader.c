@@ -203,6 +203,14 @@ static FT_BH_INLINE volatile uint32_t *ftmm_offsets(void)
 {
     return (volatile uint32_t *)(uintptr_t)(FTQ_RUNTIME_ARG(kArgMoeScratch) + FT_TT_MOE_OFFSETS_OFFSET);
 }
+#if defined(FT_RTRIAD_NVFP4) && FT_RTRIAD_NVFP4
+/** The descriptor being read is MXFP8 (FT_TT_MXFP8_FLAG): its experts are kArgMoeMxfp8Stride apart. */
+static bool ftmm_mx;
+#define FTMM_EXPERT_STRIDE()                                                                                   \
+    (ftmm_mx ? FTQ_RUNTIME_ARG(kArgMoeMxfp8Stride) : FTQ_RUNTIME_ARG(kArgMoeExpertStride))
+#else
+#define FTMM_EXPERT_STRIDE() FTQ_RUNTIME_ARG(kArgMoeExpertStride)
+#endif
 /** Why this reader refused a descriptor, for the host's failure report: mailbox words 8..11 =
  *  reason, two values, the refused count (resident_matmul_moe_protocol.h mailbox). */
 #define FTMM_MOE_WHY(ctx, reason, a, b)                                                          \
@@ -647,7 +655,7 @@ static void ftmm_issue_block(uint32_t mt, uint32_t rows, uint32_t nt, uint32_t c
 static bool ftmm_slot_word(uint32_t entry, uint32_t *out_word)
 {
     const uint32_t count = FTQ_RUNTIME_ARG(kArgMoeExpertCount);
-    const uint32_t stride = FTQ_RUNTIME_ARG(kArgMoeExpertStride);
+    const uint32_t stride = FTMM_EXPERT_STRIDE();
     const uint32_t scratch = FTQ_RUNTIME_ARG(kArgMoeScratch);
     const uint32_t segment = (entry * 4u) & ~(FT_TT_MOE_SLOT_SEGMENT_BYTES - 1u);
 
@@ -671,7 +679,7 @@ static bool ftmm_slot_expert(uint32_t entry, uint32_t *out_index)
 static bool ftmm_indirect_base(uint32_t flags, uint32_t tile_inner, uint32_t depth, uint32_t *b_base)
 {
     const int32_t rank = ftmoe_rank(flags);
-    const uint32_t stride = FTQ_RUNTIME_ARG(kArgMoeExpertStride);
+    const uint32_t stride = FTMM_EXPERT_STRIDE();
     uint32_t index;
 
     ftmm_k_blocks = 0u;
@@ -709,7 +717,7 @@ static bool ftmm_list_resolve(uint32_t a1, uint32_t flags, uint32_t tile_inner, 
                               uint32_t tile_cols)
 {
     const uint32_t count = FTQ_RUNTIME_ARG(kArgMoeExpertCount);
-    const uint32_t stride = FTQ_RUNTIME_ARG(kArgMoeExpertStride);
+    const uint32_t stride = FTMM_EXPERT_STRIDE();
     const uint32_t copy = FTQ_RUNTIME_ARG(kArgMoeScratch) + FT_TT_MOE_SLOT_COPY_OFFSET;
     volatile uint32_t *slot = (volatile uint32_t *)(uintptr_t)copy;
     volatile uint32_t *offsets = ftmm_offsets();
@@ -989,12 +997,91 @@ static bool ftnv_epilogue_begin(ftq_context *ctx, volatile FTQ_L1_PTR uint32_t *
     return true;
 }
 
+/**
+ * MXFP8 (FT_TT_MXFP8_FLAG, resident_matmul_moe_protocol.h): the offset from B base of logical column `n`'s
+ * tiles, its K-tiles `*kc` (one expert's for K-experts) and the block's first K-tile `*k_in` within it;
+ * FTMM_ZERO_COLUMN past a list. The NVFP4 path's addressing (ftmm_b_offset, the pair offset) with a column
+ * of kc tiles taking kc x 1056 B: datums first, then the column's scales.
+ */
+static uint32_t ftmx_column(uint32_t n, uint32_t kt, uint32_t tile_inner, uint32_t depth, bool pairs, uint32_t swap,
+                            uint32_t *kc, uint32_t *k_in)
+{
+    const uint32_t tile = FT_TT_MXFP8_DRAM_TILE_BYTES;
+
+    *kc = tile_inner;
+    *k_in = kt;
+    if (pairs)
+        return (n >> 1) * tile_inner * tile + (((n & 1u) ^ swap) != 0u ? ftnv_reader_a2 : 0u);
+    if (ftmm_k_blocks != 0u) {
+        const uint32_t offset = ftmm_offsets()[kt / depth];
+
+        *kc = depth;
+        *k_in = kt % depth;
+        return offset == FTMM_ZERO_COLUMN ? offset : offset + n * depth * tile;
+    }
+    if (ftmm_list) {
+        const uint32_t cell = ftmm_list_cell0 + n;
+        const uint32_t offset = ftmm_offsets()[cell / ftmm_list_columns - ftmm_list_s_base];
+
+        return offset == FTMM_ZERO_COLUMN ? offset : offset + (cell % ftmm_list_columns) * tile_inner * tile;
+    }
+    return n * tile_inner * tile;
+}
+
+/** Tile row r's ue8m0 byte into its four exponent slots of a Bfp8_b page: the words of rows 0-15 to slots
+ *  0-15 and 16-31 (faces 0, 1), rows 16-31 to slots 32-47 and 48-63 (faces 2, 3). */
+static void ftmx_place_scales(volatile const uint32_t *scales, volatile uint32_t *exponents)
+{
+    for (uint32_t w = 0u; w < 4u; w++) {
+        const uint32_t top = scales[w], bottom = scales[4u + w];
+
+        exponents[w] = top;
+        exponents[4u + w] = top;
+        exponents[8u + w] = bottom;
+        exponents[12u + w] = bottom;
+    }
+}
+
+/**
+ * One MXFP8 K-block of `columns` columns x `depth` tiles: per column one NoC read of the block's scale bytes
+ * into the staging area and one a tile of datums into its codes page; then the scale bytes into the scale
+ * pages' exponent slots (the datums there are ftnv_preset()'s 1.0).
+ */
+static void ftmx_read_block(uint32_t b_x, uint32_t b_y, uint32_t b_base, uint32_t nt, uint32_t columns, uint32_t kt,
+                            uint32_t tile_inner, uint32_t depth, bool pairs, uint32_t swap, uint32_t codes,
+                            uint32_t scales)
+{
+    const uint32_t stage = FTQ_RUNTIME_ARG(kArgMoeScratch) + FT_TT_MOE_STAGE_OFFSET;
+
+    for (uint32_t column = 0u; column < columns; column++) {
+        uint32_t kc, k_in;
+        const uint32_t base = b_base + ftmx_column(nt + column, kt, tile_inner, depth, pairs, swap, &kc, &k_in);
+
+        ft_tensix_noc_read(ft_tensix_noc_address(b_x, b_y, base + kc * FT_TT_MXFP8_DATA_BYTES +
+                                                               k_in * FT_TT_MXFP8_SCALE_BYTES),
+                           stage + column * depth * FT_TT_MXFP8_SCALE_BYTES, depth * FT_TT_MXFP8_SCALE_BYTES);
+        for (uint32_t t = 0u; t < depth; t++)
+            ft_tensix_noc_read(ft_tensix_noc_address(b_x, b_y, base + (k_in + t) * FT_TT_MXFP8_DATA_BYTES),
+                               codes + (column * depth + t) * FT_TT_MXFP8_PAGE_BYTES + FT_TT_MXFP8_EXPONENT_BYTES,
+                               FT_TT_MXFP8_DATA_BYTES);
+    }
+    ft_tensix_noc_read_barrier();
+    ft_bh_l1_cache_invalidate(); /* the staged scale bytes are read fresh */
+    for (uint32_t i = 0u; i < columns * depth; i++)
+        ftmx_place_scales((volatile const uint32_t *)(uintptr_t)(stage + i * FT_TT_MXFP8_SCALE_BYTES),
+                          (volatile uint32_t *)(uintptr_t)(scales + i * FT_TT_MXFP8_PAGE_BYTES));
+    ft_bh_l1_cache_invalidate(); /* the stores land before the pages are pushed */
+}
+
 static bool read_matmul_nvfp4(ftq_context *ctx, volatile FTQ_L1_PTR uint32_t *parameters, uint32_t depth,
                               uint32_t row_block, uint32_t column_block, uint32_t a1)
 {
     const uint32_t block_word = parameters[kMatmulColumnBlock];
     const bool pairs = (block_word & FT_TT_NVFP4_SWIGLU) != 0u;
     const uint32_t swap = (block_word & FT_TT_NVFP4_RED_PAIR_SWAP) != 0u ? 1u : 0u;
+    const bool mx = (block_word & FT_TT_MXFP8_FLAG) != 0u;
+    const uint32_t cb_codes = mx ? FT_TT_MXFP8_CB_CODES : CB_IN1;
+    const uint32_t cb_scales = mx ? FT_TT_MXFP8_CB_SCALES : FT_TT_NVFP4_CB_SCALES;
     const uint32_t tile_rows = parameters[kMatmulTileRows];
     const uint32_t tile_inner = parameters[kMatmulTileInner];
     const uint32_t tile_cols = parameters[kMatmulTileCols];
@@ -1010,6 +1097,14 @@ static bool read_matmul_nvfp4(ftq_context *ctx, volatile FTQ_L1_PTR uint32_t *pa
     bool no_read = (parameters[kMatmulBNMajor] & kMatmulProbeNoRead) != 0u;
     bool refused = false, oversize = false;
 
+    /* MXFP8 needs the residency's rings and stride, a block's scales within the staging area, and an even
+     * depth (each column's scale read starts 64 B aligned). */
+    ftmm_mx = mx;
+    if (mx && (FTQ_RUNTIME_ARG(kArgMoeMxfp8Stride) == 0u || b_pages > FT_TT_MXFP8_STAGE_TILES || (depth & 1u) != 0u)) {
+        no_read = true;
+        refused = true;
+        oversize = true;
+    }
     if (!no_read && (list_mode ? !ftmm_list_resolve(a1, parameters[kMatmulBNMajor], tile_inner, depth, tile_cols)
                                : !ftmm_indirect_base(parameters[kMatmulBNMajor], tile_inner, depth, &b_base))) {
         no_read = true;
@@ -1020,7 +1115,7 @@ static bool read_matmul_nvfp4(ftq_context *ctx, volatile FTQ_L1_PTR uint32_t *pa
         refused = true;
         oversize = true;
     }
-    if (!ft_tensix_cb_push_grid_is_safe(FT_TT_NVFP4_CB_SCALES, b_pages) && !refused) {
+    if (!ft_tensix_cb_push_grid_is_safe(cb_scales, b_pages) && !refused) {
         no_read = true;
         refused = true;
         oversize = true;
@@ -1040,21 +1135,30 @@ static bool read_matmul_nvfp4(ftq_context *ctx, volatile FTQ_L1_PTR uint32_t *pa
             for (uint32_t kt = 0u; kt < tile_inner; kt += depth) {
                 uint32_t codes, scales, b_next;
 
-                if (!ftq_cb_reserve_back_stoppable(ctx, (int32_t)CB_IN1, (int32_t)b_pages, WAIT_MODE) ||
-                    !ftq_cb_reserve_back_stoppable(ctx, (int32_t)FT_TT_NVFP4_CB_SCALES, (int32_t)b_pages, WAIT_MODE))
+                if (!ftq_cb_reserve_back_stoppable(ctx, (int32_t)cb_codes, (int32_t)b_pages, WAIT_MODE) ||
+                    !ftq_cb_reserve_back_stoppable(ctx, (int32_t)cb_scales, (int32_t)b_pages, WAIT_MODE))
                     return false;
-                codes = ft_tensix_cb_write_pointer(CB_IN1);
-                scales = ft_tensix_cb_write_pointer(FT_TT_NVFP4_CB_SCALES);
+                codes = ft_tensix_cb_write_pointer(cb_codes);
+                scales = ft_tensix_cb_write_pointer(cb_scales);
                 b_next = ftmm_b_offset(nt, kt, tile_inner, depth);
                 if (!ctx->aborting && !no_read && b_next == FTMM_ZERO_COLUMN) {
-                    for (uint32_t t = 0u; t < columns * depth; t++) {
-                        volatile uint32_t *datums = (volatile uint32_t *)(uintptr_t)(
-                            codes + t * FT_TT_NVFP4_TILE_BYTES + FT_TT_NVFP4_SCALE_BYTES);
+                    const uint32_t page = mx ? FT_TT_MXFP8_PAGE_BYTES : FT_TT_NVFP4_TILE_BYTES;
+                    const uint32_t head = mx ? FT_TT_MXFP8_EXPONENT_BYTES : FT_TT_NVFP4_SCALE_BYTES;
+                    const uint32_t body = mx ? FT_TT_MXFP8_DATA_BYTES : FT_TT_NVFP4_CODE_BYTES;
 
-                        for (uint32_t w = 0u; w < FT_TT_NVFP4_CODE_BYTES / 4u; w++)
+                    for (uint32_t t = 0u; t < columns * depth; t++) {
+                        volatile uint32_t *datums = (volatile uint32_t *)(uintptr_t)(codes + t * page + head);
+                        volatile uint32_t *exponents = (volatile uint32_t *)(uintptr_t)(scales + t * page);
+
+                        for (uint32_t w = 0u; w < body / 4u; w++)
                             datums[w] = 0u;
+                        /* MXFP8: a finite scale, so 0 x scale is +0 (a stale 0xFF exponent would make NaN). */
+                        for (uint32_t w = 0u; mx && w < head / 4u; w++)
+                            exponents[w] = FT_TT_MXFP8_EXPONENT_127_WORD;
                     }
                     ft_bh_l1_cache_invalidate(); /* the stores land before the pages are pushed */
+                } else if (!ctx->aborting && !no_read && mx) {
+                    ftmx_read_block(b_x, b_y, b_base, nt, columns, kt, tile_inner, depth, pairs, swap, codes, scales);
                 } else if (!ctx->aborting && !no_read) {
                     /* One offset a block, a constant step a column (ftmm_issue_block's rule). */
                     const uint32_t b_step = (ftmm_k_blocks != 0u ? depth : tile_inner) * B_DRAM_TILE_BYTES;
@@ -1078,8 +1182,8 @@ static bool read_matmul_nvfp4(ftq_context *ctx, volatile FTQ_L1_PTR uint32_t *pa
                     }
                     ft_tensix_noc_read_barrier();
                 }
-                ft_tensix_cb_push_back(CB_IN1, (int32_t)b_pages);
-                ft_tensix_cb_push_back(FT_TT_NVFP4_CB_SCALES, (int32_t)b_pages);
+                ft_tensix_cb_push_back(cb_codes, (int32_t)b_pages);
+                ft_tensix_cb_push_back(cb_scales, (int32_t)b_pages);
             }
             for (uint32_t kt = 0u; kt < tile_inner; kt += depth) {
                 uint32_t a_write;
@@ -1119,12 +1223,18 @@ static void ftnv_preset_ring(uint32_t cb, uint32_t offset, uint32_t bytes, uint3
     }
 }
 
-/** The constant halves of every codes page (exponent 127) and scale page (datums 1.0), once a residency. */
+/** The constant halves of every codes page (exponent 127) and scale page (datums 1.0), once a residency;
+ *  the MXFP8 rings' too when the residency placed them (a nonzero kArgMoeMxfp8Stride). */
 static void ftnv_preset(void)
 {
     ftnv_preset_ring(CB_IN1, 0u, FT_TT_NVFP4_SCALE_BYTES, FT_TT_NVFP4_EXPONENT_127_WORD);
     ftnv_preset_ring(FT_TT_NVFP4_CB_SCALES, FT_TT_NVFP4_SCALE_BYTES, FT_TT_NVFP4_CODE_BYTES,
                      FT_TT_NVFP4_DATUM_ONE_WORD);
+    if (FTQ_RUNTIME_ARG(kArgMoeMxfp8Stride) != 0u) {
+        ftnv_preset_ring(FT_TT_MXFP8_CB_CODES, 0u, FT_TT_MXFP8_EXPONENT_BYTES, FT_TT_MXFP8_EXPONENT_127_WORD);
+        ftnv_preset_ring(FT_TT_MXFP8_CB_SCALES, FT_TT_MXFP8_EXPONENT_BYTES, FT_TT_MXFP8_DATA_BYTES,
+                         FT_TT_MXFP8_DATUM_ONE_WORD);
+    }
     ft_bh_l1_cache_invalidate(); /* the stores land before any page is pushed */
 }
 #endif
