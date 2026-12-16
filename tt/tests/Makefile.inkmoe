@@ -1,12 +1,13 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright (C) 2026 David (Corey) Herrera
 # Inkling-2-Mini on p150, plan 1.1 (gate G2): the resident matmul triad reading a routed NVFP4 expert
-# (rtriad_nvfp4) against the stock bf16 rtriad over host-expanded experts.
+# (rtriad_nvfp4) against the stock bf16 rtriad over host-expanded experts; plan 1.5: the router program
+# (rtriad_router) in sigmoid mode against ft_moe_route.h on the host.
 #
 #   make -f Makefile.inkmoe PHASE1B=1 all
 #
-# ON CARD ONLY. Run it through run_inkling_moe_nvfp4.sh, which builds the program directories it drives
-# and probes the cores before and after.
+# ON CARD ONLY. Run them through run_inkling_moe_nvfp4.sh / run_inkling_router.sh, which build the
+# program directories they drive and probe the cores before and after.
 
 CC      ?= cc
 SRC_DIR := ..
@@ -50,7 +51,7 @@ SUPPORT := ft_tt_test_report.c $(HARDWARE_SESSION_SOURCES) ft_tt_program_directo
 
 .PHONY: all red clean
 
-all: $(BUILD)/test_inkling_moe_nvfp4
+all: $(BUILD)/test_inkling_moe_nvfp4 $(BUILD)/test_inkling_router
 
 $(BUILD):
 	mkdir -p $(BUILD)
@@ -58,6 +59,9 @@ $(BUILD):
 # Whole-program link; `red` rebuilds from scratch (GNU make 3.81's one-second mtime trap).
 $(BUILD)/test_inkling_moe_nvfp4: test_inkling_moe_nvfp4.c ft_tt_nvfp4_decode.h ../kernels/resident_matmul_moe_protocol.h $(HOST_SRC) $(BACKEND) $(SUPPORT) | $(BUILD)
 	$(CC) $(CFLAGS) -o $@ $< $(sort $(HOST_SRC) $(BACKEND) $(SUPPORT)) $(LDLIBS)
+
+$(BUILD)/test_inkling_router: test_inkling_router.c ../kernels/resident_matmul_moe_protocol.h ../kernels/ft_moe_route.h $(BACKEND) $(SUPPORT) | $(BUILD)
+	$(CC) $(CFLAGS) -o $@ $< $(sort $(BACKEND) $(SUPPORT)) $(LDLIBS)
 
 red: clean all
 
