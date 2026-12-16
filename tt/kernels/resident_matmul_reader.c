@@ -643,8 +643,8 @@ static void ftmm_issue_block(uint32_t mt, uint32_t rows, uint32_t nt, uint32_t c
  * `rank`, bound-check the expert index, and add `idx * stride`. False refuses the
  * descriptor before any B byte is read (the caller drains it, then aborts).
  */
-/** Slot entry `entry`, bound-checked; false if the residency has no slot or idx >= count. */
-static bool ftmm_slot_expert(uint32_t entry, uint32_t *out_index)
+/** Slot entry `entry` as read (no bound on its value); false if the residency has no slot. */
+static bool ftmm_slot_word(uint32_t entry, uint32_t *out_word)
 {
     const uint32_t count = FTQ_RUNTIME_ARG(kArgMoeExpertCount);
     const uint32_t stride = FTQ_RUNTIME_ARG(kArgMoeExpertStride);
@@ -658,8 +658,14 @@ static bool ftmm_slot_expert(uint32_t entry, uint32_t *out_index)
                                              FTQ_RUNTIME_ARG(kArgMoeSlotAddress) + segment),
                        scratch, FT_TT_MOE_SLOT_SEGMENT_BYTES);
     ft_tensix_noc_read_barrier();
-    *out_index = ((volatile uint32_t *)(uintptr_t)scratch)[(entry * 4u - segment) / 4u];
-    return *out_index < count;
+    *out_word = ((volatile uint32_t *)(uintptr_t)scratch)[(entry * 4u - segment) / 4u];
+    return true;
+}
+
+/** Slot entry `entry`, bound-checked; false if the residency has no slot or idx >= count. */
+static bool ftmm_slot_expert(uint32_t entry, uint32_t *out_index)
+{
+    return ftmm_slot_word(entry, out_index) && *out_index < FTQ_RUNTIME_ARG(kArgMoeExpertCount);
 }
 
 static bool ftmm_indirect_base(uint32_t flags, uint32_t tile_inner, uint32_t depth, uint32_t *b_base)
@@ -954,9 +960,41 @@ static bool read_matmul_pipelined(ftq_context *ctx, volatile FTQ_L1_PTR uint32_t
  * codes datums: every value decodes to +0. Indirect, K-experts and LIST bases resolve as in the MoE build;
  * a refused index drains the descriptor (pages pushed, nothing read) and aborts it.
  */
+/** Descriptor word a2 and the cursor of the descriptor being read (the EPILOGUE's up offset and T ring
+ *  slot, resident_matmul_moe_protocol.h "NVFP4 gate/up EPILOGUE"). */
+static uint32_t ftnv_reader_a2;
+static uint32_t ftnv_reader_cursor;
+
+/**
+ * EPILOGUE set-up: refuse a shape the pairing cannot hold, else hand slot entry T13_0 + rank (the expert's
+ * T13, fp32 bits; 1.0 under the T red) to the math thread through the ring. False refuses the descriptor.
+ */
+static bool ftnv_epilogue_begin(ftq_context *ctx, volatile FTQ_L1_PTR uint32_t *parameters, uint32_t row_block,
+                                uint32_t column_block, bool list_mode)
+{
+    const uint32_t block_word = parameters[kMatmulColumnBlock];
+    const int32_t rank = ftmoe_rank(parameters[kMatmulBNMajor]);
+    volatile uint32_t *ring = (volatile uint32_t *)(uintptr_t)((uint32_t)(uintptr_t)ctx->control +
+                                                               (uint32_t)FT_TT_NVFP4_T_RING_OFFSET);
+    uint32_t t_bits = 0x3F800000u;
+
+    if (rank < 0 || list_mode || ftmm_k_blocks != 0u || parameters[kMatmulTileRows] != 1u || row_block != 1u ||
+        (column_block & 1u) != 0u || (parameters[kMatmulTileCols] & 1u) != 0u)
+        return false;
+    if ((block_word & FT_TT_NVFP4_RED_T_OFF) == 0u &&
+        !ftmm_slot_word(FT_TT_MOE_SLOT_T13_0 + (uint32_t)rank, &t_bits))
+        return false;
+    ring[ftnv_reader_cursor & FT_TT_NVFP4_T_RING_MASK] = t_bits;
+    ft_bh_l1_cache_invalidate(); /* the store lands before any page of the descriptor is pushed */
+    return true;
+}
+
 static bool read_matmul_nvfp4(ftq_context *ctx, volatile FTQ_L1_PTR uint32_t *parameters, uint32_t depth,
                               uint32_t row_block, uint32_t column_block, uint32_t a1)
 {
+    const uint32_t block_word = parameters[kMatmulColumnBlock];
+    const bool pairs = (block_word & FT_TT_NVFP4_SWIGLU) != 0u;
+    const uint32_t swap = (block_word & FT_TT_NVFP4_RED_PAIR_SWAP) != 0u ? 1u : 0u;
     const uint32_t tile_rows = parameters[kMatmulTileRows];
     const uint32_t tile_inner = parameters[kMatmulTileInner];
     const uint32_t tile_cols = parameters[kMatmulTileCols];
@@ -983,6 +1021,11 @@ static bool read_matmul_nvfp4(ftq_context *ctx, volatile FTQ_L1_PTR uint32_t *pa
         oversize = true;
     }
     if (!ft_tensix_cb_push_grid_is_safe(FT_TT_NVFP4_CB_SCALES, b_pages) && !refused) {
+        no_read = true;
+        refused = true;
+        oversize = true;
+    }
+    if (pairs && !refused && !ftnv_epilogue_begin(ctx, parameters, row_block, column_block, list_mode)) {
         no_read = true;
         refused = true;
         oversize = true;
@@ -1017,10 +1060,16 @@ static bool read_matmul_nvfp4(ftq_context *ctx, volatile FTQ_L1_PTR uint32_t *pa
                     const uint32_t b_step = (ftmm_k_blocks != 0u ? depth : tile_inner) * B_DRAM_TILE_BYTES;
 
                     for (uint32_t column = 0u; column < columns; column++, b_next += b_step) {
+                        /* EPILOGUE pairs: logical column 2j + h is gate (h 0) or up (h 1) column j. */
+                        const uint32_t pair_offset =
+                            ((nt + column) >> 1) * tile_inner * B_DRAM_TILE_BYTES + kt * B_DRAM_TILE_BYTES +
+                            ((((nt + column) & 1u) ^ swap) != 0u ? ftnv_reader_a2 : 0u);
+                        const uint32_t column_offset = pairs ? pair_offset : b_next;
+
                         for (uint32_t t = 0u; t < depth; t++) {
                             const uint32_t page = (column * depth + t) * FT_TT_NVFP4_TILE_BYTES;
                             const uint64_t tile =
-                                ft_tensix_noc_address(b_x, b_y, b_base + b_next + t * B_DRAM_TILE_BYTES);
+                                ft_tensix_noc_address(b_x, b_y, b_base + column_offset + t * B_DRAM_TILE_BYTES);
 
                             ft_tensix_noc_read(tile + FT_TT_NVFP4_SCALE_BYTES, codes + page + FT_TT_NVFP4_SCALE_BYTES,
                                                FT_TT_NVFP4_CODE_BYTES);
@@ -1845,6 +1894,10 @@ void kernel_main(void)
             ftq_status_set(&ctx, kStateCbReserveBack);
 #if defined(FT_RTRIAD_SWIGLU) && FT_RTRIAD_SWIGLU && !FTMM_GRID_AMC
             ftsw_reader_a2 = a2;
+#endif
+#if defined(FT_RTRIAD_NVFP4) && FT_RTRIAD_NVFP4
+            ftnv_reader_a2 = a2;
+            ftnv_reader_cursor = ctx.cursor;
 #endif
             done = read_one_matmul(&ctx, &coop,
                                    (volatile FTQ_L1_PTR uint32_t *)(uintptr_t)(a0), a1);

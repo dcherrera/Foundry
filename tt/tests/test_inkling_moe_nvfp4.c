@@ -26,11 +26,15 @@
  *            host-built K-concatenation; red idx_shift DIFFERS
  *   list     LIST gate/up over cells 96..207 of a 3-entry list (crosses an expert boundary and the list end),
  *            LIST K-concat down (5 blocks, 2 past the list end), each vs the dense equivalent; red entry shift
+ *   epilogue (plan 1.2, with the 5th program) gate/up PAIRS with the softcapped SwiGLU and T13 on the SFPU:
+ *            the act vs the exact function of the card's own fp32 sums (the Float32-output control program),
+ *            within 1 bf16 ulp everywhere and >= 99 % identical; the packer's rounding measured first; vs
+ *            Pantheon's float act (sanity); reds t13_off and pair_swap DIFFER. Two rounds (max |T g| 6, 40).
  * Price: host wall around each arm (the decode is the difference).
  *
  * Usage (run_inkling_moe_nvfp4.sh builds the programs and probes the cores):
  *   FT_TT_FIRMWARE_DIR=<prog>/rtriad FT_TT_TENSIX_INDEX=75 ./build-inkmoe/test_inkling_moe_nvfp4 \
- *     <prog>/rtriad <prog>/rtriad_nvfp4 <prog>/rtriad_nvfp4_lutred <prog>/rtriad_nvfp4_scalered
+ *     <prog>/rtriad <prog>/rtriad_nvfp4 <prog>/rtriad_nvfp4_lutred <prog>/rtriad_nvfp4_scalered [<prog>/rtriad_nvfp4_f32out]
  *
  * @status New 2026-12-16 (Inkling-2-Mini on p150, plan 1.1).
  * @issues None
@@ -126,7 +130,7 @@ typedef struct {
     ft_tt_launch_core_placement placement[1];
     ft_tt_queue queue[1];
     ft_tt_core_group group;
-    ft_tt_program_directory bf16, nvfp4, lutred, scalered;
+    ft_tt_program_directory bf16, nvfp4, lutred, scalered, f32out; /* f32out: rtriad_nvfp4, Float32 output */
     ft_tt_launch_config config;
     unsigned char cb_buffer[FT_TT_NUM_CIRCULAR_BUFFERS * FT_TT_WORDS_PER_LOCAL_CB_CONFIG * 4];
     uint32_t scratch;
@@ -144,6 +148,8 @@ typedef struct {
     uint32_t descriptors;
     uint32_t words[MAX_DESCRIPTORS][FT_TT_QUEUE_MATMUL_WORDS];
     uint32_t a1[MAX_DESCRIPTORS];
+    uint32_t a2[MAX_DESCRIPTORS];
+    uint32_t out_tile;         /* CB_OUT page and C tile bytes; 0 = bf16 (the Float32 control: 4096) */
     uint64_t microseconds;     /* out: host wall clock, enqueue to completion */
     uint32_t error;            /* out: the queue's error field */
     bool completed;            /* out */
@@ -283,7 +289,7 @@ static int write_slot(moe_test *t, const uint32_t *idx, uint32_t count, uint32_t
     return dram_io(t, BANK_SLOT, SLOT_ADDRESS, slot, sizeof(slot), true);
 }
 
-static int place_cbs(moe_test *t, bool nvfp4)
+static int place_cbs(moe_test *t, bool nvfp4, uint32_t out_tile)
 {
     ft_tt_op_cb_request bf16[4] = {
         { CB_IN0, BF16_TILE, RING_IN },
@@ -296,7 +302,7 @@ static int place_cbs(moe_test *t, bool nvfp4)
         { CB_IN1, NV_TILE, RING_IN },
         { FT_TT_NVFP4_CB_SCALES, NV_TILE, RING_IN },
         { FT_TT_NVFP4_CB_W, BF16_TILE, RING_W },
-        { CB_OUT, BF16_TILE, 2u },
+        { CB_OUT, out_tile, 2u },
         { CB_SCRATCH, FT_TT_MOE_SCRATCH_BYTES, 1u },
     };
     ft_tt_launch_cb_entry placed[6];
@@ -361,16 +367,18 @@ static int run_arm(moe_test *t, moe_arm *arm)
     uint32_t args[5][kArgMoeCount];
     ft_tt_op_args blocks[5];
     uint32_t completed = 0u;
+    const uint32_t out_tile = arm->out_tile != 0u ? arm->out_tile : BF16_TILE;
+    const size_t out_bytes = (size_t)OUT_TILES * out_tile;
     uint64_t started;
     int rc;
 
     memset(args, 0, sizeof(args));
-    memset(t->observed, POISON, C_BYTES);
-    rc = dram_io(t, BANK_C, DRAM_BASE, t->observed, C_BYTES, true);
+    memset(t->observed, POISON, out_bytes);
+    rc = dram_io(t, BANK_C, DRAM_BASE, t->observed, out_bytes, true);
     if (rc == FT_TT_OK)
         rc = ft_tt_op_program_load(&t->session.noc, core->x, core->y, &arm->program->program, NULL, &t->config);
     if (rc == FT_TT_OK)
-        rc = place_cbs(t, arm->nvfp4);
+        rc = place_cbs(t, arm->nvfp4, out_tile);
     if (rc == FT_TT_OK)
         rc = ft_tt_queue_init(&t->session.noc, core->x, core->y, FT_TT_OP_QUEUE_BASE, QUEUE_CAPACITY,
                               ft_tt_queue_make_nonce(), &t->queue[0]);
@@ -416,6 +424,7 @@ static int run_arm(moe_test *t, moe_arm *arm)
         descriptor.opcode = FT_TT_QUEUE_OP_MATMUL;
         descriptor.a0 = address;
         descriptor.a1 = arm->a1[k];
+        descriptor.a2 = arm->a2[k];
         if (rc == FT_TT_OK)
             rc = ft_tt_queue_enqueue(&t->session.noc, &t->queue[0], &descriptor, 1u);
     }
@@ -432,7 +441,7 @@ static int run_arm(moe_test *t, moe_arm *arm)
         ft_tt_test_check_fmt("the triad retires when asked", rc == FT_TT_OK && unstopped == 0u, "rc=%d unstopped=%u",
                              rc, unstopped);
     }
-    return dram_io(t, BANK_C, DRAM_BASE, t->observed, C_BYTES, false);
+    return dram_io(t, BANK_C, DRAM_BASE, t->observed, out_bytes, false);
 }
 
 static size_t differing_bytes(const unsigned char *a, const unsigned char *b, size_t count)
@@ -849,21 +858,282 @@ static void stage_list(moe_test *t)
     free(stack);
 }
 
+/* ---- plan 1.2: the gate/up EPILOGUE (resident_matmul_moe_protocol.h "NVFP4 gate/up EPILOGUE") ---- */
+#define EP_PAIRS 8u      /* a member's slice: gate columns EP_C0..EP_C0+7 and their up columns */
+#define EP_C0 10u
+#define EP_UP_COLUMN 36u /* up column j is gate column j + 36 (1152 / 32) */
+#define EP_UP_OFFSET (EP_UP_COLUMN * KT * NV_TILE)
+#define FP32_TILE 4096u
+
+static float float_of_bits(uint32_t u)
+{
+    float f;
+
+    memcpy(&f, &u, 4);
+    return f;
+}
+
+static uint32_t bits_of_float(float f)
+{
+    uint32_t u;
+
+    memcpy(&u, &f, 4);
+    return u;
+}
+
+/** fp32 value (row, col) of control tile `tile` (Float32 tiles: the bf16 face order, 4 B a datum). */
+static float control_value(const unsigned char *control, uint32_t tile, uint32_t row, uint32_t col)
+{
+    uint32_t u;
+
+    memcpy(&u, control + (size_t)tile * FP32_TILE + (size_t)ft_tt_nvfp4_decode_face_index(row, col) * 4u, 4);
+    return float_of_bits(u);
+}
+
+/** The exact act of the card's own fp32 sums (g' = T g, u' = T u in fp32, as the SFPU does), in double. */
+static double exact_act(float g, float u, float t)
+{
+    const double gp = (double)(g * t), up = (double)(u * t);
+
+    return 4.0 * tanh(gp / 4.0) * (1.0 / (1.0 + exp(-gp))) * 25.0 * tanh(up / 25.0);
+}
+
+/** Pantheon inkling2_forward.c moe()'s act, in its own float arithmetic. */
+static float cpu_act(float g, float u)
+{
+    return (4.0f * tanhf(g / 4.0f)) * (1.0f / (1.0f + expf(-g))) * (25.0f * tanhf(u / 25.0f));
+}
+
+static uint16_t bf16_truncate(float value)
+{
+    return (uint16_t)(bits_of_float(value) >> 16);
+}
+
+/** bf16 ulps between two bf16 values of the same sign (else a large number). */
+static uint32_t bf16_ulps(uint16_t a, uint16_t b)
+{
+    if ((a ^ b) & 0x8000u)
+        return ((a | b) & 0x7FFFu) == 0u ? 0u : 0xFFFFu;
+    return a > b ? (uint32_t)(a - b) : (uint32_t)(b - a);
+}
+
+/** Descriptors of one arm over the slice: pair mode (8, one a rank) or the plain gate / up pairs (16). */
+static void epilogue_arm(moe_test *t, moe_arm *arm, const ft_tt_program_directory *program, bool pairs,
+                         uint32_t red, uint32_t out_tile)
+{
+    memset(arm, 0, sizeof(*arm));
+    arm->program = program;
+    arm->nvfp4 = true;
+    arm->stride = STRIDE;
+    arm->count = EXPERTS;
+    arm->out_tile = out_tile;
+    if (pairs) {
+        arm->descriptors = RANKS;
+        for (uint32_t r = 0; r < RANKS; r++) {
+            base_words(t, arm->words[r], KT, 2u * EP_PAIRS, DEPTH, DRAM_BASE, BANK_B,
+                       DRAM_BASE + EP_C0 * KT * NV_TILE, r * EP_PAIRS, ftmoe_flags(r), 2u);
+            arm->words[r][FT_TT_QUEUE_MATMUL_COLUMN_BLOCK] |= FT_TT_NVFP4_SWIGLU | red;
+            arm->a2[r] = EP_UP_OFFSET;
+        }
+        return;
+    }
+    /* Plain: per rank the gate slice to C tiles 16r.., the up slice to 16r + 8.. (out_tile bytes each). */
+    arm->descriptors = MAX_DESCRIPTORS;
+    for (uint32_t d = 0; d < MAX_DESCRIPTORS; d++) {
+        const uint32_t r = d / 2u, up = d % 2u;
+
+        base_words(t, arm->words[d], KT, EP_PAIRS, DEPTH, DRAM_BASE, BANK_B,
+                   DRAM_BASE + (EP_C0 + up * EP_UP_COLUMN) * KT * NV_TILE, 0u, ftmoe_flags(r), 1u);
+        arm->words[d][FT_TT_QUEUE_MATMUL_C_BASE] = DRAM_BASE + (r * 2u * EP_PAIRS + up * EP_PAIRS) * out_tile;
+    }
+}
+
+/** Run a plain arm over ranks `r0`, `r0 + 1`, ... `r0 + 3` (8 descriptors = 4 ranks), into `out`. */
+static int epilogue_plain(moe_test *t, const ft_tt_program_directory *program, uint32_t out_tile, uint32_t r0,
+                          unsigned char *out, uint64_t *microseconds)
+{
+    moe_arm arm;
+    int rc;
+
+    epilogue_arm(t, &arm, program, false, 0u, out_tile);
+    for (uint32_t d = 0; d < arm.descriptors; d++) {
+        arm.words[d][FT_TT_QUEUE_MATMUL_B_N_MAJOR] =
+            (arm.words[d][FT_TT_QUEUE_MATMUL_B_N_MAJOR] & ~(FT_TT_MOE_FLAG_RANK_MASK << FT_TT_MOE_FLAG_RANK_SHIFT)) |
+            ftmoe_flags(r0 + d / 2u);
+        arm.words[d][FT_TT_QUEUE_MATMUL_C_BASE] =
+            DRAM_BASE + ((r0 + d / 2u) * 2u * EP_PAIRS + (d % 2u) * EP_PAIRS) * out_tile;
+    }
+    rc = run_arm(t, &arm);
+    *microseconds += arm.microseconds;
+    if (rc == FT_TT_OK && (!arm.completed || arm.error != 0u))
+        rc = FT_TT_ERROR;
+    if (rc == FT_TT_OK)
+        memcpy(out + (size_t)r0 * 2u * EP_PAIRS * out_tile, t->observed + (size_t)r0 * 2u * EP_PAIRS * out_tile,
+               (size_t)4u * 2u * EP_PAIRS * out_tile);
+    return rc;
+}
+
+static void stage_epilogue(moe_test *t)
+{
+    static const uint32_t route[RANKS] = { 3u, 6u, 0u, 5u, 1u, 7u, 2u, 4u };
+    static const float spans[2] = { 6.0f, 40.0f }; /* max |g'|: tanh(g/4) mid-range; then saturated */
+    const size_t values = (size_t)RANKS * EP_PAIRS * TILE_VALUES;
+    unsigned char *control = malloc((size_t)RANKS * 2u * EP_PAIRS * FP32_TILE);
+    unsigned char *plain = malloc((size_t)RANKS * 2u * EP_PAIRS * BF16_TILE);
+    unsigned char *green = malloc((size_t)RANKS * EP_PAIRS * BF16_TILE);
+    uint64_t plain_us = 0u, pair_us = 0u;
+
+    if (!control || !plain || !green) {
+        ft_tt_test_check_fmt("epilogue buffers", false, "%s", "out of memory");
+        free(control);
+        free(plain);
+        free(green);
+        return;
+    }
+    for (uint32_t round = 0; round < 2u; round++) {
+        uint32_t slot[FT_TT_MOE_SLOT_ENTRIES];
+        float t_rank[RANKS];
+        size_t rne = 0u, trunc = 0u, equal = 0u, within1 = 0u, differ = 0u;
+        uint32_t worst_ulps = 0u;
+        double cpu_worst = 0.0, cpu_scale = 0.0;
+        moe_arm arm;
+        int rc;
+
+        ft_tt_test_step("epilogue round %u: %u pairs (gate columns %u.., up +%u) x 8 ranks, max |T g| ~ %.0f",
+                        round, EP_PAIRS, EP_C0, EP_UP_COLUMN, (double)spans[round]);
+        memcpy(t->idx, route, sizeof(t->idx));
+        rc = upload_gate_up(t, 0x2E000000u + round);
+        if (rc == FT_TT_OK)
+            rc = write_slot(t, t->idx, RANKS, 0u);
+        /* The card's own fp32 sums (Float32 control) and the bf16-packed plain path over the same tiles. */
+        for (uint32_t r0 = 0; r0 < RANKS && rc == FT_TT_OK; r0 += 4u)
+            rc = epilogue_plain(t, &t->f32out, FP32_TILE, r0, control, &plain_us);
+        plain_us = 0u;
+        for (uint32_t r0 = 0; r0 < RANKS && rc == FT_TT_OK; r0 += 4u)
+            rc = epilogue_plain(t, &t->nvfp4, BF16_TILE, r0, plain, &plain_us);
+        ft_tt_test_check_fmt("control arms (Float32 and bf16 gate / up slices) complete", rc == FT_TT_OK, "rc=%d",
+                             rc);
+        if (rc != FT_TT_OK)
+            break;
+        /* The packer's fp32 -> bf16 rounding, measured on the plain path: the epilogue's model below. */
+        for (uint32_t tile = 0; tile < RANKS * 2u * EP_PAIRS; tile++)
+            for (uint32_t row = 0; row < 32u; row++)
+                for (uint32_t col = 0; col < 32u; col++) {
+                    const float v = control_value(control, tile, row, col);
+                    uint16_t b;
+
+                    memcpy(&b, plain + (size_t)tile * BF16_TILE + ft_tt_nvfp4_decode_face_index(row, col) * 2u, 2);
+                    rne += b == bf16_of(v);
+                    trunc += b == bf16_truncate(v);
+                }
+        ft_tt_test_check_fmt("the packer rounds fp32 -> bf16 to nearest even (plain bf16 == RNE of the Float32 "
+                             "control, every value)", rne == 2u * values,
+                             "RNE %zu, truncate %zu of %zu", rne, trunc, 2u * values);
+        /* T per rank: max |T g| = the round's span. */
+        memset(slot, 0, sizeof(slot));
+        memcpy(slot, t->idx, sizeof(t->idx));
+        for (uint32_t r = 0; r < RANKS; r++) {
+            float gmax = 0.0f;
+
+            for (uint32_t j = 0; j < EP_PAIRS; j++)
+                for (uint32_t row = 0; row < 32u; row++)
+                    for (uint32_t col = 0; col < 32u; col++) {
+                        const float g = fabsf(control_value(control, r * 2u * EP_PAIRS + j, row, col));
+
+                        gmax = g > gmax ? g : gmax;
+                    }
+            t_rank[r] = gmax > 0.0f ? spans[round] / gmax : 1.0f;
+            slot[FT_TT_MOE_SLOT_T13_0 + r] = bits_of_float(t_rank[r]);
+        }
+        rc = dram_io(t, BANK_SLOT, SLOT_ADDRESS, slot, sizeof(slot), true);
+        epilogue_arm(t, &arm, &t->nvfp4, true, 0u, 0u);
+        if (rc == FT_TT_OK)
+            rc = run_arm(t, &arm);
+        pair_us = arm.microseconds;
+        ft_tt_test_check_fmt("EPILOGUE arm (pairs, T13 from the slot, act packed bf16) completes",
+                             rc == FT_TT_OK && arm.completed && arm.error == 0u, "rc=%d completed=%d error=%u", rc,
+                             arm.completed, arm.error);
+        memcpy(green, t->observed, (size_t)RANKS * EP_PAIRS * BF16_TILE);
+        for (uint32_t r = 0; r < RANKS; r++)
+            for (uint32_t j = 0; j < EP_PAIRS; j++)
+                for (uint32_t row = 0; row < 32u; row++)
+                    for (uint32_t col = 0; col < 32u; col++) {
+                        const float g = control_value(control, r * 2u * EP_PAIRS + j, row, col);
+                        const float u = control_value(control, r * 2u * EP_PAIRS + EP_PAIRS + j, row, col);
+                        const uint16_t want = bf16_of((float)exact_act(g, u, t_rank[r]));
+                        const float cpu = cpu_act(g * t_rank[r], u * t_rank[r]);
+                        uint16_t got;
+                        uint32_t ulps;
+
+                        memcpy(&got, green + ((size_t)r * EP_PAIRS + j) * BF16_TILE +
+                                         ft_tt_nvfp4_decode_face_index(row, col) * 2u, 2);
+                        ulps = bf16_ulps(got, want);
+                        equal += ulps == 0u;
+                        within1 += ulps <= 1u;
+                        worst_ulps = ulps > worst_ulps ? ulps : worst_ulps;
+                        cpu_scale = fabs((double)cpu) > cpu_scale ? fabs((double)cpu) : cpu_scale;
+                        if (fabs((double)float_of_bf16(got) - (double)cpu) > cpu_worst)
+                            cpu_worst = fabs((double)float_of_bf16(got) - (double)cpu);
+                    }
+        printf("EPILOGUE round %u: %zu of %zu == bf16(exact act of the card's fp32 sums), %zu within 1 ulp, worst %u "
+               "ulp; vs the CPU's float act on the same sums max err / max |act| %.3g\n",
+               round, equal, values, within1, worst_ulps, cpu_scale > 0.0 ? cpu_worst / cpu_scale : 1.0);
+        ft_tt_test_check_fmt("GATE 1.2: act within 1 bf16 ulp of the exact function of the card's own fp32 g, u "
+                             "(every value), >= 99%% identical", within1 == values && equal * 100u >= values * 99u,
+                             "%zu equal, %zu within 1 ulp of %zu, worst %u", equal, within1, values, worst_ulps);
+        ft_tt_test_check_fmt("SANITY: vs Pantheon's float act (max err / max |act| < 2^-7)",
+                             cpu_scale > 0.0 && cpu_worst / cpu_scale < 1.0 / 128.0, "%.3g",
+                             cpu_scale > 0.0 ? cpu_worst / cpu_scale : 1.0);
+        printf("PRICE: epilogue arm (8 ranks x %u pairs) %" PRIu64 " us vs the plain bf16 gate + up arms %" PRIu64
+               " us host wall\n",
+               EP_PAIRS, pair_us, plain_us);
+        if (round != 0u)
+            continue;
+        {
+            static const struct {
+                uint32_t bit;
+                const char *name;
+            } reds[2] = { { FT_TT_NVFP4_RED_T_OFF, "t13_off" }, { FT_TT_NVFP4_RED_PAIR_SWAP, "pair_swap" } };
+
+            for (uint32_t i = 0; i < 2u; i++) {
+                epilogue_arm(t, &arm, &t->nvfp4, true, reds[i].bit, 0u);
+                rc = run_arm(t, &arm);
+                differ = 0u;
+                for (size_t v = 0; v < values; v++) {
+                    uint16_t a, b;
+
+                    memcpy(&a, green + v * 2u, 2);
+                    memcpy(&b, t->observed + v * 2u, 2);
+                    differ += a != b;
+                }
+                ft_tt_test_check_fmt("RED: act DIFFERS from the green act (most values)",
+                                     rc == FT_TT_OK && arm.completed && differ * 2u > values, "%s: %zu of %zu differ",
+                                     reds[i].name, differ, values);
+            }
+        }
+    }
+    free(control);
+    free(plain);
+    free(green);
+}
+
 int main(int argc, char **argv)
 {
     static moe_test t;
     int rc;
 
     if (argc < 5) {
-        fprintf(stderr, "usage: %s <rtriad> <rtriad_nvfp4> <rtriad_nvfp4_lutred> <rtriad_nvfp4_scalered>\n", argv[0]);
+        fprintf(stderr, "usage: %s <rtriad> <rtriad_nvfp4> <rtriad_nvfp4_lutred> <rtriad_nvfp4_scalered> "
+                        "[<rtriad_nvfp4_f32out>]\n",
+                argv[0]);
         return 2;
     }
     t.index = 75u;
     t.stack = malloc((size_t)EXPERTS * STRIDE);
     t.expanded = malloc((size_t)EXPERTS * EXPERT_TILES * BF16_TILE);
     t.a = malloc((size_t)KT * BF16_TILE);
-    t.reference = malloc(C_BYTES);
-    t.observed = malloc(C_BYTES);
+    t.reference = malloc(2u * C_BYTES);
+    t.observed = malloc(2u * C_BYTES); /* the Float32 control arm writes 4096 B tiles */
     if (!t.stack || !t.expanded || !t.a || !t.reference || !t.observed)
         return 1;
 
@@ -885,6 +1155,8 @@ int main(int argc, char **argv)
         rc = ft_tt_program_directory_load(argv[3], TRIAD_MASK, &t.lutred);
     if (rc == FT_TT_OK)
         rc = ft_tt_program_directory_load(argv[4], TRIAD_MASK, &t.scalered);
+    if (rc == FT_TT_OK && argc > 5)
+        rc = ft_tt_program_directory_load(argv[5], TRIAD_MASK, &t.f32out);
     if (rc == FT_TT_OK) {
         memset(&t.group, 0, sizeof(t.group));
         t.group.first_tensix_index = t.index;
@@ -904,6 +1176,8 @@ int main(int argc, char **argv)
         stage_nb2_and_reds(&t);
         stage_k_experts(&t);
         stage_list(&t);
+        if (argc > 5)
+            stage_epilogue(&t);
     }
     ft_tt_hardware_session_close(&t.session);
     return ft_tt_test_finish();

@@ -261,6 +261,26 @@ static inline uint32_t ftmoe_list_a1(uint32_t s0, uint32_t col0, uint32_t column
 #define FT_TT_NVFP4_FLAG_NO_TRANSPOSE (1u << 31)
 
 /* ------------------------------------------------------------------------------------
+ * The NVFP4 gate/up EPILOGUE (Inkling p150 plan 1.2, spec §15): column-block word (15) bit 27.
+ * The descriptor is a gate/up member slice read as PAIRS: logical column 2j is gate column j, 2j + 1 the
+ * up column j, the up column `a2` bytes after its gate column in the same expert (descriptor word a2,
+ * free because the descriptor is Mt = 1; Inkling: 36 x Kt x 576 B). After the K loop the fp32 Dst holds
+ * (g_j, u_j) side by side, and the SFPU writes, in fp32,
+ *     act_j = 4 tanh(g'/4) * sigmoid(g') * 25 tanh(u'/25),   g' = T13 g_j, u' = T13 u_j
+ * (Pantheon inkling2_forward.c moe()), packed bf16: ONE output tile per pair, at destination tile j.
+ * T13 is slot entry FT_TT_MOE_SLOT_T13_0 + rank (the sigmoid router writes it); the reader hands it to the
+ * math thread through ring word (cursor & 15) of the mailbox (unused by this build otherwise).
+ * Requires: indirect, Mt = 1, MB = 1, NB even, Nt even, not LIST, not K-experts; refused otherwise.
+ * Reds (same word): bit 28 T13 not applied (1.0); bit 29 gate and up swapped in the pairing.
+ * ---------------------------------------------------------------------------------- */
+#define FT_TT_NVFP4_SWIGLU (1u << 27)
+#define FT_TT_NVFP4_RED_T_OFF (1u << 28)
+#define FT_TT_NVFP4_RED_PAIR_SWAP (1u << 29)
+/** The T13 hand-off ring: 16 words at this offset from the queue control block. */
+#define FT_TT_NVFP4_T_RING_OFFSET FT_TT_MOE_MAILBOX_OFFSET
+#define FT_TT_NVFP4_T_RING_MASK 15u
+
+/* ------------------------------------------------------------------------------------
  * Error code, continuing resident_queue_protocol.h's kErr list (which ends at 12).
  * ---------------------------------------------------------------------------------- */
 

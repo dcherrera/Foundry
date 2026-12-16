@@ -411,6 +411,11 @@ static bool write_one_matmul(ftq_context *ctx, volatile FTQ_L1_PTR uint32_t *par
      * also the only value that can be right: they are all Mt = 1. */
     const uint32_t pitch = row_pitch > 0u ? row_pitch : tile_cols;
     const uint32_t probe = parameters[kMatmulBNMajor];
+#if defined(FT_RTRIAD_NVFP4) && FT_RTRIAD_NVFP4
+    const uint32_t pair_step = (block_word & FT_TT_NVFP4_SWIGLU) != 0u ? 2u : 1u;
+#else
+    const uint32_t pair_step = 1u;
+#endif
 #if defined(FT_RTRIAD_SWIGLU) && FT_RTRIAD_SWIGLU
     /* ONCE PER DESCRIPTOR, as in resident_vector_writer.c, and only for a FUSED one: a plain
      * matmul on this program writes its one destination exactly as every other program does,
@@ -472,8 +477,9 @@ static bool write_one_matmul(ftq_context *ctx, volatile FTQ_L1_PTR uint32_t *par
 #endif
 
             for (uint32_t row = 0; row < rows; row++) {
-                for (uint32_t column = 0; column < columns; column++) {
-                    const uint32_t tile = (mt + row) * pitch + nt + column;
+                for (uint32_t column = 0; column < columns; column += pair_step) {
+                    /* EPILOGUE pairs: one act tile per (gate, up) pair, at destination tile j. */
+                    const uint32_t tile = (mt + row) * pitch + (nt + column) / pair_step;
                     const bool have_tile =
                         ftq_cb_wait_front_stoppable(ctx, (int32_t)CB_OUT, 1, WAIT_MODE);
 
