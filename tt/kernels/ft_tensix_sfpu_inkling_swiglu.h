@@ -8,9 +8,12 @@
  *       act = 4 tanh(g'/4) * sigmoid(g') * 25 tanh(u'/25),   g' = T g, u' = T u
  *   (Pantheon inkling2_forward.c moe(): situ_beta 4, situ_linear 25, sigmoid on the raw gate).
  *
- * HOST-MODELABLE (David 12-16, spec §12): every arithmetic step is ONE explicit SFPMAD (a * b + c; a multiply
- * is c = 0, an add is b = 1), never a separate multiply feeding an add, so the compiler's mul + add fusion has
- * nothing to change; the rest is exact bit work (sign, exponent field, integer subtract, compare, select).
+ * HOST-MODELABLE (David 12-16, spec §12): every arithmetic step is a PURE multiply (SFPMAD with c = +0) or a PURE
+ * add (SFPMAD with b = 1), each written as its own explicit SFPMAD, so no compiler fusion applies. Measured on the
+ * card (j-20261216-6562, probe kinds): the load, a pure multiply and a pure add are IEEE fp32 round-to-nearest-even
+ * bit for bit, but an SFPMAD with both a product and an addend is NOT IEEE-fused (14,893 of 16,384 match fmaf, 12,392
+ * two roundings), so "a * b + c" below is always the two instructions. The rest is exact bit work (sign, exponent
+ * field, integer subtract, compare, select).
  * No SFPARECIP: the reciprocal seed is the integer trick 0x7EF311C7 - x, then four Newton steps. The host
  * mirror, op for op, is tests/ft_tt_inkling_swiglu_model.h; the card gate is bit-for-bit against it on the
  * card's own fp32 sums, with SFPMAD's rounding measured on the card first (FT_TT_NVFP4_PROBE_MAD).
@@ -40,15 +43,29 @@
 #include "ft_tensix_sfpu.h"
 #include "ft_tt_inkling_swiglu_constants.h"
 
-/** a * b + c, one SFPMAD. */
-static FT_BH_INLINE ft_sfpu_vector ft_inksw_mad(ft_sfpu_vector a, ft_sfpu_vector b, ft_sfpu_vector c)
-{
-    return __builtin_rvtt_sfpmad(a, b, c, 0);
-}
-
 static FT_BH_INLINE ft_sfpu_vector ft_inksw_k(uint32_t bits)
 {
     return ft_sfpu_uint_constant(bits);
+}
+
+/** a * b + c as a pure multiply, then a pure add (two SFPMADs, each IEEE RNE on the card). */
+static FT_BH_INLINE ft_sfpu_vector ft_inksw_mad(ft_sfpu_vector a, ft_sfpu_vector b, ft_sfpu_vector c)
+{
+    const ft_sfpu_vector product = __builtin_rvtt_sfpmad(a, b, ft_inksw_k(0u), 0);
+
+    return __builtin_rvtt_sfpmad(product, ft_inksw_k(FT_INKSW_K_ONE), c, 0);
+}
+
+/** a + c, one SFPMAD with b = 1. */
+static FT_BH_INLINE ft_sfpu_vector ft_inksw_add(ft_sfpu_vector a, ft_sfpu_vector c)
+{
+    return __builtin_rvtt_sfpmad(a, ft_inksw_k(FT_INKSW_K_ONE), c, 0);
+}
+
+/** a * b, one SFPMAD with c = +0. */
+static FT_BH_INLINE ft_sfpu_vector ft_inksw_mul(ft_sfpu_vector a, ft_sfpu_vector b)
+{
+    return __builtin_rvtt_sfpmad(a, b, ft_inksw_k(0u), 0);
 }
 
 /** x clamped to [-80, 80]: exp stays normal both ways. */
@@ -74,7 +91,7 @@ static FT_BH_INLINE ft_sfpu_vector ft_inksw_exp(ft_sfpu_vector a)
     ft_sfpu_vector x = ft_inksw_clamp(a);
     ft_sfpu_vector t = ft_inksw_mad(x, ft_inksw_k(FT_INKSW_K_LOG2E), ft_inksw_k(FT_INKSW_K_MAGIC));
     ft_sfpu_vector i = ft_sfpu_int_sub(t, ft_inksw_k(FT_INKSW_K_MAGIC));
-    ft_sfpu_vector j = ft_inksw_mad(t, ft_inksw_k(FT_INKSW_K_ONE), ft_inksw_k(FT_INKSW_K_MAGIC | 0x80000000u));
+    ft_sfpu_vector j = ft_inksw_add(t, ft_inksw_k(FT_INKSW_K_MAGIC | 0x80000000u));
     ft_sfpu_vector f = ft_inksw_mad(j, ft_inksw_k(FT_INKSW_K_LN2_HI | 0x80000000u), x);
     ft_sfpu_vector p;
 
@@ -91,7 +108,7 @@ static FT_BH_INLINE ft_sfpu_vector ft_inksw_exp(ft_sfpu_vector a)
 /** 1 / x for x >= 1 (every caller passes exp() + 1). */
 static FT_BH_INLINE ft_sfpu_vector ft_inksw_reciprocal(ft_sfpu_vector x)
 {
-    const ft_sfpu_vector zero = ft_inksw_k(0u), two = ft_inksw_k(FT_INKSW_K_TWO);
+    const ft_sfpu_vector two = ft_inksw_k(FT_INKSW_K_TWO);
     const ft_sfpu_vector negated = ft_sfpu_float_neg(x);
     ft_sfpu_vector r = ft_sfpu_int_sub(ft_inksw_k(FT_INKSW_K_RECIP_SEED), x);
     int step;
@@ -100,7 +117,7 @@ static FT_BH_INLINE ft_sfpu_vector ft_inksw_reciprocal(ft_sfpu_vector x)
     for (step = 0; step < 4; step++) {
         ft_sfpu_vector e = ft_inksw_mad(negated, r, two);
 
-        FT_SFPU_ASSIGN(r, ft_inksw_mad(r, e, zero));
+        FT_SFPU_ASSIGN(r, ft_inksw_mul(r, e));
     }
     return r;
 }
@@ -109,22 +126,22 @@ static FT_BH_INLINE ft_sfpu_vector ft_inksw_reciprocal(ft_sfpu_vector x)
 static FT_BH_INLINE ft_sfpu_vector ft_inksw_capped_tanh(ft_sfpu_vector x, uint32_t inverse_cap, uint32_t cap,
                                                         uint32_t minus_two_cap)
 {
-    const ft_sfpu_vector zero = ft_inksw_k(0u), one = ft_inksw_k(FT_INKSW_K_ONE);
-    ft_sfpu_vector y = ft_inksw_mad(x, ft_inksw_k(inverse_cap), zero);
-    ft_sfpu_vector e = ft_inksw_exp(ft_inksw_mad(y, ft_inksw_k(FT_INKSW_K_TWO), zero));
-    ft_sfpu_vector r = ft_inksw_reciprocal(ft_inksw_mad(e, one, one));
+    const ft_sfpu_vector one = ft_inksw_k(FT_INKSW_K_ONE);
+    ft_sfpu_vector y = ft_inksw_mul(x, ft_inksw_k(inverse_cap));
+    ft_sfpu_vector e = ft_inksw_exp(ft_inksw_mul(y, ft_inksw_k(FT_INKSW_K_TWO)));
+    ft_sfpu_vector r = ft_inksw_reciprocal(ft_inksw_add(e, one));
     ft_sfpu_vector result = ft_inksw_mad(r, ft_inksw_k(minus_two_cap), ft_inksw_k(cap));
     ft_sfpu_vector magnitude = FT_SFPU_SET_SIGN_IMMEDIATE(y, 0);
 
     FT_SFPU_IF(FT_SFPU_COMPARE_FLOAT_IMMEDIATE(magnitude, FT_SFPU_COMPARE_LT, FT_INKSW_TAYLOR_BELOW))
     {
-        ft_sfpu_vector y2 = ft_inksw_mad(y, y, zero);
+        ft_sfpu_vector y2 = ft_inksw_mul(y, y);
         ft_sfpu_vector p = ft_inksw_mad(y2, ft_inksw_k(FT_INKSW_K_TANH_C9), ft_inksw_k(FT_INKSW_K_TANH_C7));
 
         FT_SFPU_ASSIGN(p, ft_inksw_mad(p, y2, ft_inksw_k(FT_INKSW_K_TANH_C5)));
         FT_SFPU_ASSIGN(p, ft_inksw_mad(p, y2, ft_inksw_k(FT_INKSW_K_TANH_C3)));
         FT_SFPU_ASSIGN(p, ft_inksw_mad(p, y2, one));
-        FT_SFPU_ASSIGN(result, ft_inksw_mad(ft_inksw_mad(y, p, zero), ft_inksw_k(cap), zero));
+        FT_SFPU_ASSIGN(result, ft_inksw_mul(ft_inksw_mul(y, p), ft_inksw_k(cap)));
     }
     FT_SFPU_ENDIF
 
@@ -147,17 +164,18 @@ static FT_BH_INLINE void ft_sfpu_inksw_face(uint32_t t_bits, uint32_t probe)
         if (probe) {
             const uint32_t kind = t_bits & 3u;
 
-            FT_SFPU_DST_STORE_FLOAT(0, ft_inksw_mad(graw, (kind & 1u) ? one : uraw,
-                                                    kind == 0u ? graw : (kind == 3u ? uraw : zero)));
+            /* The raw hardware SFPMAD, one instruction (kind 0 is the combined case the sequence avoids). */
+            FT_SFPU_DST_STORE_FLOAT(0, __builtin_rvtt_sfpmad(graw, (kind & 1u) ? one : uraw,
+                                                             kind == 0u ? graw : (kind == 3u ? uraw : zero), 0));
         } else {
-            ft_sfpu_vector g = ft_inksw_mad(graw, ft_inksw_k(t_bits), zero);
-            ft_sfpu_vector u = ft_inksw_mad(uraw, ft_inksw_k(t_bits), zero);
+            ft_sfpu_vector g = ft_inksw_mul(graw, ft_inksw_k(t_bits));
+            ft_sfpu_vector u = ft_inksw_mul(uraw, ft_inksw_k(t_bits));
             ft_sfpu_vector a = ft_inksw_capped_tanh(g, FT_INKSW_K_QUARTER, FT_INKSW_K_FOUR, FT_INKSW_K_MINUS_EIGHT);
-            ft_sfpu_vector s = ft_inksw_reciprocal(ft_inksw_mad(ft_inksw_exp(ft_sfpu_float_neg(g)), one, one));
+            ft_sfpu_vector s = ft_inksw_reciprocal(ft_inksw_add(ft_inksw_exp(ft_sfpu_float_neg(g)), one));
             ft_sfpu_vector b =
                 ft_inksw_capped_tanh(u, FT_INKSW_K_ONE_25TH, FT_INKSW_K_TWENTY_FIVE, FT_INKSW_K_MINUS_FIFTY);
 
-            FT_SFPU_DST_STORE_FLOAT(0, ft_inksw_mad(ft_inksw_mad(a, s, zero), b, zero));
+            FT_SFPU_DST_STORE_FLOAT(0, ft_inksw_mul(ft_inksw_mul(a, s), b));
         }
         ft_sfpu_dst_advance(1);
     }

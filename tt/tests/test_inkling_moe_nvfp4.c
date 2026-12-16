@@ -1177,12 +1177,16 @@ static void stage_epilogue(moe_test *t)
                 if (dump)
                     fclose(dump);
             }
-            mode = probe_match[1] > probe_match[0] ? FT_INKSW_MAD_TWO_ROUNDINGS : FT_INKSW_MAD_FUSED;
-            ft_tt_test_check_fmt("SFPMAD rounding measured: one model rule matches every probe value",
-                                 prc == FT_TT_OK && probe_match[mode] == values &&
-                                     probe_match[mode == FT_INKSW_MAD_FUSED ? 1 : 0] < values,
-                                 "%s (%zu / %zu)", mode == FT_INKSW_MAD_FUSED ? "fused" : "two roundings",
-                                 probe_match[mode], values);
+            /* The sequence uses only kinds 1-3's operations (load, pure multiply, pure add); kind 0, the combined
+             * SFPMAD it avoids, is reported (not IEEE-fused, j-20261216-6562). */
+            ft_tt_test_check_fmt("SFPU load, pure multiply and pure add are IEEE RNE on every probe value (the "
+                                 "model's only operations)",
+                                 prc == FT_TT_OK && kind_match[1][0] == values / 4u && kind_match[2][0] == values / 4u &&
+                                     kind_match[3][0] == values / 4u,
+                                 "%zu / %zu / %zu of %zu", kind_match[1][0], kind_match[2][0], kind_match[3][0],
+                                 values / 4u);
+            (void)probe_match;
+            (void)mode;
             epilogue_arm(t, &probe_arm, &t->f32out, true, 0u, FP32_TILE);
             prc = prc == FT_TT_OK ? run_arm(t, &probe_arm) : prc;
             if (prc == FT_TT_OK)
@@ -1194,7 +1198,7 @@ static void stage_epilogue(moe_test *t)
                             const uint32_t g = bits_of_float(control_value(control, r * 2u * EP_PAIRS + j, row, col));
                             const uint32_t u =
                                 bits_of_float(control_value(control, r * 2u * EP_PAIRS + EP_PAIRS + j, row, col));
-                            const uint32_t want = ft_inksw_model_act(g, u, bits_of_float(t_rank[r]), mode);
+                            const uint32_t want = ft_inksw_model_act(g, u, bits_of_float(t_rank[r]));
                             const uint32_t got = bits_of_float(control_value(act32, r * EP_PAIRS + j, row, col));
                             /* The packer: to nearest, ties away from zero (measured above and in j-20261216-6542). */
                             const uint16_t want16 = (uint16_t)((want + 0x8000u) >> 16);
