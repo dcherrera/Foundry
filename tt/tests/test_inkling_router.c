@@ -463,11 +463,9 @@ static size_t strip_mismatches(const router_test *t, const uint32_t slot[SLOT_WO
     return bad;
 }
 
-/** The double reference's top-8 of sigmoid(l) + bias over the true logits. */
-static void reference_top(const router_test *t, int top[TOPK], double *dmax)
+/** The double reference's top-8 of sigmoid(l) + bias over the true logits, with every key. */
+static void reference_top(const router_test *t, int top[TOPK], double key[EXPERTS], double *dmax)
 {
-    double key[EXPERTS];
-
     *dmax = 0.0;
     for (uint32_t c = 0; c < EXPERTS; c++) {
         double l = 0.0, d;
@@ -499,26 +497,43 @@ static void stage_rounds(router_test *t)
 
     for (uint32_t round = 0; round < 3u; round++) {
         uint32_t want[SLOT_WORDS];
-        int ref[TOPK], set_equal = 1;
-        double dmax;
+        int ref[TOPK], missing = 0, near_tie = 1;
+        double dmax, key[EXPERTS], worst_gap = 0.0;
 
         ft_tt_test_step("round %u (sigmoid mode)", round);
         if (upload_activation(t, 0x5E000000u + round) != FT_TT_OK || run_router(t, true, 0u, 1u, false, &us) != FT_TT_OK)
             return;
         total += us;
-        reference_top(t, ref, &dmax);
+        reference_top(t, ref, key, &dmax);
+        /* A SANITY check, not the gate (the gate is bit-identity to the host above): the card's fp32
+         * logits are off the double ones by up to dmax, and sigmoid' <= 1/4, so a swap is allowed only
+         * between experts whose double keys are within dmax / 2. */
         for (uint32_t r = 0; r < TOPK; r++) {
             int found = 0;
 
             for (uint32_t q = 0; q < TOPK; q++)
                 found |= t->slot[q] == (uint32_t)ref[r];
-            set_equal &= found;
+            if (found)
+                continue;
+            missing++;
+            for (uint32_t q = 0; q < TOPK; q++) {
+                int in_ref = 0;
+
+                for (uint32_t s = 0; s < TOPK; s++)
+                    in_ref |= ref[s] == (int)t->slot[q];
+                if (!in_ref) {
+                    const double gap = fabs(key[ref[r]] - key[t->slot[q]]);
+
+                    worst_gap = gap > worst_gap ? gap : worst_gap;
+                    near_tie &= gap <= 0.5 * dmax;
+                }
+            }
         }
         ft_tt_test_check_fmt("logits: card fp32 vs the double reference (sanity < 1e-2)", dmax < 1e-2, "max |d| %.3g",
                              dmax);
-        ft_tt_test_check_fmt("the card's top-8 SET == the double reference's (sigmoid + bias)", set_equal,
-                             "experts %u %u %u %u %u %u %u %u", t->slot[0], t->slot[1], t->slot[2], t->slot[3],
-                             t->slot[4], t->slot[5], t->slot[6], t->slot[7]);
+        ft_tt_test_check_fmt("the card's top-8 SET == the double reference's, up to swaps inside the logit error",
+                             missing == 0 || near_tie, "%d swapped, worst key gap %.3g (bound %.3g)", missing,
+                             worst_gap, 0.5 * dmax);
         host_slot(t, true, 0u, want);
         ft_tt_test_check_fmt("GATE: slot (8 indices, 8 weights x T2, 8 T13) BIT-IDENTICAL to ft_moe_route.h on the "
                              "card's logits", memcmp(want, t->slot, sizeof(want)) == 0, "w0 card %08x host %08x",

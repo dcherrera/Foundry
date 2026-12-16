@@ -21,7 +21,7 @@
  * SIGMOID MODE (Inkling-2-Mini, Pantheon inkling2_forward.c moe(), the oracle): s = sigmoid(l),
  *   ranked by key = s + bias (fp32 add; the bias is the router's fp32 selection bias), the same tie
  *   rule on the KEY; the weight is the SCORE, w_k = s_k * (1 / max(sum s, 1e-20)) * scale, the sum
- *   in rank order (ftmr_sigmoid_offer / ftmr_sigmoid_weights). sigmoid is ft_det_sigmoid and the
+ *   in rank order (ftmr_sigmoid_offer / ftmr_sigmoid_weights). sigmoid is ft_det_gdn_beta and the
  *   reciprocal Newton's in det arithmetic, so the card and the host agree bit for bit; against the
  *   oracle's libm sigmoid and true division it is an fp32-rounding difference, measured at G5.
  *
@@ -130,7 +130,9 @@ static inline void ftmr_offer(ftmr_top *top, uint32_t index, uint32_t bits, uint
  *  ranked by sigmoid(logit) + bias, carrying sigmoid(logit). A NaN logit is never selected. */
 static inline void ftmr_sigmoid_offer(ftmr_top *top, uint32_t index, uint32_t logit, uint32_t bias, uint32_t red)
 {
-    const uint32_t score = ft_det_sigmoid(logit);
+    /* The fast det sigmoid (GDN's beta, <= 2 ulp of the double sigmoid, tests/test_det_math.c): the
+     * reference ft_det_sigmoid measured 0.46 us a call on the writer core, 59 us a decode descriptor. */
+    const uint32_t score = ft_det_gdn_beta(logit);
 
     ftmr_offer_keyed(top, index, (red & FTMR_RED_BIAS_OFF) ? score : ft_det_add(score, bias), score, red);
 }
