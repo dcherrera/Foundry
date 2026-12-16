@@ -1018,6 +1018,7 @@ static void stage_epilogue(moe_test *t)
         /* Both control arms vs the host fp64 product (rank 0, gate and up tile 0): which of them is right. */
         for (uint32_t half = 0; half < 2u; half++) {
             double worst_f32 = 0.0, worst_bf16 = 0.0, scale = 0.0;
+            static double host_tile[TILE_VALUES]; /* face order */
             const uint32_t column = EP_C0 + half * EP_UP_COLUMN, tile = half * EP_PAIRS;
 
             for (uint32_t row = 0; row < 32u; row++)
@@ -1035,6 +1036,7 @@ static void stage_epilogue(moe_test *t)
                                        t->expanded[w * TILE_VALUES + ft_tt_nvfp4_decode_face_index(col, kc)]);
                     }
                     memcpy(&b, plain + (size_t)tile * BF16_TILE + ft_tt_nvfp4_decode_face_index(row, col) * 2u, 2);
+                    host_tile[ft_tt_nvfp4_decode_face_index(row, col)] = sum;
                     scale = fabs(sum) > scale ? fabs(sum) : scale;
                     worst_f32 = fmax(worst_f32, fabs((double)control_value(control, tile, row, col) - sum));
                     worst_bf16 = fmax(worst_bf16, fabs((double)float_of_bf16(b) - sum));
@@ -1044,6 +1046,25 @@ static void stage_epilogue(moe_test *t)
                 }
             printf("  DIAG %s tile 0 rank 0: max |f32 control - host| / max |host| %.3g, bf16 plain %.3g\n",
                    half ? "up" : "gate", scale > 0.0 ? worst_f32 / scale : 1.0, scale > 0.0 ? worst_bf16 / scale : 1.0);
+            /* Where the Float32 words land: raw word i of the control tile -> the face-order index of the
+             * host value it equals (to 1e-4 of the scale), or -1. */
+            {
+                static const uint32_t probes[] = { 0u, 1u, 2u, 15u, 16u, 17u, 31u, 32u, 255u, 256u, 257u, 511u, 512u,
+                                                   768u, 1023u };
+
+                printf("  DIAG %s control layout:", half ? "up" : "gate");
+                for (size_t p = 0; p < sizeof(probes) / sizeof(probes[0]); p++) {
+                    uint32_t u;
+                    int found = -1;
+
+                    memcpy(&u, control + (size_t)tile * FP32_TILE + probes[p] * 4u, 4);
+                    for (uint32_t j = 0; j < TILE_VALUES && found < 0; j++)
+                        if (fabs((double)float_of_bits(u) - host_tile[j]) <= 1e-4 * scale)
+                            found = (int)j;
+                    printf(" %u->%d", probes[p], found);
+                }
+                printf("\n");
+            }
         }
         /* The packer's fp32 -> bf16 rounding, measured on the plain path: the epilogue's model below. */
         for (uint32_t tile = 0; tile < RANKS * 2u * EP_PAIRS; tile++)
@@ -1105,6 +1126,43 @@ static void stage_epilogue(moe_test *t)
                         if (fabs((double)float_of_bf16(got) - (double)cpu) > cpu_worst)
                             cpu_worst = fabs((double)float_of_bf16(got) - (double)cpu);
                     }
+        {
+            /* Independent of the control: pair 0 of rank 0 vs the exact act of the host's fp64 sums. The bound is
+             * the card matmul's own error (bf16-level, the plain arm's DIAG above) carried through the act. */
+            double worst = 0.0, scale = 0.0;
+
+            for (uint32_t row = 0; row < 32u; row++)
+                for (uint32_t col = 0; col < 32u; col++) {
+                    double g = 0.0, u = 0.0, exact;
+                    uint16_t got;
+
+                    for (uint32_t kt = 0; kt < KT; kt++) {
+                        const size_t wg = (size_t)t->idx[0] * EXPERT_TILES + (size_t)EP_C0 * KT + kt;
+                        const size_t wu = wg + (size_t)EP_UP_COLUMN * KT;
+
+                        for (uint32_t kc = 0; kc < 32u; kc++) {
+                            const double x = (double)float_of_bf16(
+                                t->a[(size_t)kt * TILE_VALUES + ft_tt_nvfp4_decode_face_index(row, kc)]);
+
+                            g += x * (double)float_of_bf16(
+                                         t->expanded[wg * TILE_VALUES + ft_tt_nvfp4_decode_face_index(col, kc)]);
+                            u += x * (double)float_of_bf16(
+                                         t->expanded[wu * TILE_VALUES + ft_tt_nvfp4_decode_face_index(col, kc)]);
+                        }
+                    }
+                    exact = exact_act((float)g, (float)u, t_rank[0]);
+                    memcpy(&got, green + ft_tt_nvfp4_decode_face_index(row, col) * 2u, 2);
+                    scale = fabs(exact) > scale ? fabs(exact) : scale;
+                    worst = fmax(worst, fabs((double)float_of_bf16(got) - exact));
+                    if (row == 0u && col < 3u)
+                        printf("  DIAG act (0,%u): exact-of-host-sums %.6g  card %.6g\n", col, exact,
+                               (double)float_of_bf16(got));
+                }
+            printf("EPILOGUE round %u: rank 0 pair 0 vs the exact act of host fp64 sums: max err / max |act| %.3g\n",
+                   round, scale > 0.0 ? worst / scale : 1.0);
+            ft_tt_test_check_fmt("SANITY: rank 0 pair 0 vs the exact act of host fp64 sums (< 2^-6 of max |act|)",
+                                 scale > 0.0 && worst / scale < 1.0 / 64.0, "%.3g", scale > 0.0 ? worst / scale : 1.0);
+        }
         printf("EPILOGUE round %u: %zu of %zu == bf16(exact act of the card's fp32 sums), %zu within 1 ulp, worst %u "
                "ulp; vs the CPU's float act on the same sums max err / max |act| %.3g\n",
                round, equal, values, within1, worst_ulps, cpu_scale > 0.0 ? cpu_worst / cpu_scale : 1.0);
