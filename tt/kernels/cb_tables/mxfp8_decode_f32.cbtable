@@ -1,0 +1,14 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 David (Corey) Herrera
+# mxfp8_decode_f32.cbtable
+#   MXFP8 software decode (Inkling p150 plan 0.4; kernels/mxfp8_decode_compute.c): the codes tile (cb 1) and the
+#   scale tile (cb 2) the reader builds from one MXFP8 tile, both BFP8_B; the decoded tile packed Float32 (cb 16)
+#   from an fp32 Dst.
+
+math_fidelity  4
+approx         0
+dst_accum_mode 1
+
+cb  1  Bfp8_b    32 32 16 4
+cb  2  Bfp8_b    32 32 16 4
+cb 16  Float32   32 32 16 4
