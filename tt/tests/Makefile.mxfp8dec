@@ -1,0 +1,67 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 David (Corey) Herrera
+# Inkling-2-Mini on p150, plan 0.4: the MXFP8 software decode bench (ft_tt_mxfp8_decode.h).
+#
+#   make -f Makefile.mxfp8dec model && ./build-mxfp8dec/test_mxfp8_decode_model   (no card; reds in)
+#   make -f Makefile.mxfp8dec PHASE1B=1 card                                      (on the card host)
+#
+# The card binary is run by run_mxfp8_decode_bench.sh, which builds its program directories and
+# probes the cores before and after.
+
+CC      ?= cc
+SRC_DIR := ..
+
+include hardware_session_sources.mk
+CONVERT := ../convert
+BUILD   := build-mxfp8dec
+
+CFLAGS  := -std=c99 -O1 -g \
+           -Wall -Wextra -Werror -pedantic \
+           -Wshadow -Wconversion -Wstrict-prototypes -Wformat=2 \
+           -fstack-protector-strong -ffp-contract=off \
+           -I$(SRC_DIR)
+LDLIBS  := -lm
+
+ifdef PHASE1B
+CFLAGS += -DFT_TT_PHASE1B_NOC_ENABLED
+endif
+
+BACKEND := $(SRC_DIR)/ft_tt_kmd.c \
+           $(SRC_DIR)/ft_tt_arch.c \
+           $(SRC_DIR)/ft_tt_arch_blackhole.c \
+           $(SRC_DIR)/ft_tt_device.c \
+           $(SRC_DIR)/ft_tt_tlb.c \
+           $(SRC_DIR)/ft_tt_arc_telemetry.c \
+           $(SRC_DIR)/ft_tt_coord.c \
+           $(SRC_DIR)/ft_tt_noc.c \
+           $(SRC_DIR)/ft_tt_buffer.c \
+           $(SRC_DIR)/ft_tt_elf.c \
+           $(SRC_DIR)/ft_tt_kernel_blob.c \
+           $(SRC_DIR)/ft_tt_tensix_claim.c \
+           $(SRC_DIR)/ft_tt_launch.c \
+           $(SRC_DIR)/ft_tt_tilize.c \
+           $(SRC_DIR)/ft_tt_op_dispatch.c
+
+BENCH_SRC := ft_tt_mxfp8_decode.c $(CONVERT)/ft_mxfp8.c $(CONVERT)/ft_nvfp4.c
+SUPPORT := ft_tt_test_report.c $(HARDWARE_SESSION_SOURCES) ft_tt_program_directory.c
+
+.PHONY: model card red clean
+
+model: $(BUILD)/test_mxfp8_decode_model
+card: $(BUILD)/test_mxfp8_decode_card
+
+$(BUILD):
+	mkdir -p $(BUILD)
+
+$(BUILD)/test_mxfp8_decode_model: test_mxfp8_decode_model.c ft_tt_mxfp8_decode.h $(BENCH_SRC) | $(BUILD)
+	$(CC) $(CFLAGS) -o $@ $< $(BENCH_SRC) ft_tt_test_report.c $(SRC_DIR)/ft_tt_tilize.c $(LDLIBS)
+
+# Whole-program link; `red` rebuilds from scratch (GNU make 3.81's one-second mtime trap).
+$(BUILD)/test_mxfp8_decode_card: test_mxfp8_decode_card.c ft_tt_mxfp8_decode.h $(BENCH_SRC) $(BACKEND) $(SUPPORT) | $(BUILD)
+	$(CC) $(CFLAGS) -o $@ $< $(sort $(BENCH_SRC) $(BACKEND) $(SUPPORT)) $(LDLIBS)
+
+red: clean model
+	./$(BUILD)/test_mxfp8_decode_model
+
+clean:
+	rm -rf $(BUILD)
