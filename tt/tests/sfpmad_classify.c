@@ -133,6 +133,19 @@ static uint32_t family_both(uint32_t a, uint32_t b, uint32_t c, int pbits, int p
     return flush(u_of((float)(p + fc)));
 }
 
+/** Family Q: the product quantised at 2^(ea + eb - frac) (an unnormalised [1, 4) significand kept to `frac`
+ *  fraction bits; rounded or chopped), then added exactly and rounded RNE. */
+static uint32_t family_quantum(uint32_t a, uint32_t b, uint32_t c, int frac, int chop)
+{
+    const uint32_t fa = flush(a), fb = flush(b);
+    const int ea = (int)((fa >> 23) & 0xFFu) - 127, eb = (int)((fb >> 23) & 0xFFu) - 127;
+    const double q = ldexp(1.0, ea + eb - frac);
+    double p = (double)f_of(fa) * (double)f_of(fb) / q;
+
+    p = (chop ? trunc(p) : nearbyint(p)) * q;
+    return flush(u_of((float)(p + (double)f_of(flush(c)))));
+}
+
 int main(int argc, char **argv)
 {
     FILE *in;
@@ -183,6 +196,15 @@ int main(int argc, char **argv)
             if (m * 100u > n * 95u)
                 printf("inputs %s%s%s chopped to %d bits: %zu of %zu\n", (which & 1) ? "a" : "", (which & 2) ? "b" : "",
                        (which & 4) ? "c" : "", bits, m, n);
+        }
+    for (int chop = 0; chop < 2; chop++)
+        for (int frac = 22; frac <= 32; frac++) {
+            size_t m = 0;
+
+            for (size_t i = 0; i < n; i++)
+                m += family_quantum(w[i][0], w[i][1], w[i][0], frac, chop) == w[i][2];
+            printf("product quantised at 2^(ea+eb-%d) (%s), add, RNE: %zu of %zu\n", frac, chop ? "chopped" : "rounded",
+                   m, n);
         }
     {
         size_t top = 0;
