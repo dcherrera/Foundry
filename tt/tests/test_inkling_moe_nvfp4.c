@@ -1015,6 +1015,36 @@ static void stage_epilogue(moe_test *t)
                              rc);
         if (rc != FT_TT_OK)
             break;
+        /* Both control arms vs the host fp64 product (rank 0, gate and up tile 0): which of them is right. */
+        for (uint32_t half = 0; half < 2u; half++) {
+            double worst_f32 = 0.0, worst_bf16 = 0.0, scale = 0.0;
+            const uint32_t column = EP_C0 + half * EP_UP_COLUMN, tile = half * EP_PAIRS;
+
+            for (uint32_t row = 0; row < 32u; row++)
+                for (uint32_t col = 0; col < 32u; col++) {
+                    double sum = 0.0;
+                    uint16_t b;
+
+                    for (uint32_t kt = 0; kt < KT; kt++) {
+                        const size_t w = (size_t)t->idx[0] * EXPERT_TILES + (size_t)column * KT + kt;
+
+                        for (uint32_t kc = 0; kc < 32u; kc++)
+                            sum += (double)float_of_bf16(t->a[(size_t)kt * TILE_VALUES +
+                                                              ft_tt_nvfp4_decode_face_index(row, kc)]) *
+                                   (double)float_of_bf16(
+                                       t->expanded[w * TILE_VALUES + ft_tt_nvfp4_decode_face_index(col, kc)]);
+                    }
+                    memcpy(&b, plain + (size_t)tile * BF16_TILE + ft_tt_nvfp4_decode_face_index(row, col) * 2u, 2);
+                    scale = fabs(sum) > scale ? fabs(sum) : scale;
+                    worst_f32 = fmax(worst_f32, fabs((double)control_value(control, tile, row, col) - sum));
+                    worst_bf16 = fmax(worst_bf16, fabs((double)float_of_bf16(b) - sum));
+                    if (row == 0u && col < 3u)
+                        printf("  DIAG %s (0,%u): host %.6g  f32 control %.6g  bf16 plain %.6g\n", half ? "up" : "gate",
+                               col, sum, (double)control_value(control, tile, row, col), (double)float_of_bf16(b));
+                }
+            printf("  DIAG %s tile 0 rank 0: max |f32 control - host| / max |host| %.3g, bf16 plain %.3g\n",
+                   half ? "up" : "gate", scale > 0.0 ? worst_f32 / scale : 1.0, scale > 0.0 ? worst_bf16 / scale : 1.0);
+        }
         /* The packer's fp32 -> bf16 rounding, measured on the plain path: the epilogue's model below. */
         for (uint32_t tile = 0; tile < RANKS * 2u * EP_PAIRS; tile++)
             for (uint32_t row = 0; row < 32u; row++)
