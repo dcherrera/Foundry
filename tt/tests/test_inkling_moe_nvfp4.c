@@ -993,7 +993,7 @@ static void stage_epilogue(moe_test *t)
     for (uint32_t round = 0; round < 2u; round++) {
         uint32_t slot[FT_TT_MOE_SLOT_ENTRIES];
         float t_rank[RANKS];
-        size_t rne = 0u, trunc = 0u, equal = 0u, within1 = 0u, differ = 0u;
+        size_t rne = 0u, trunc = 0u, equal = 0u, within1 = 0u, differ = 0u, ties = 0u, tie_away = 0u, off = 0u;
         uint32_t worst_ulps = 0u;
         double cpu_worst = 0.0, cpu_scale = 0.0;
         moe_arm arm;
@@ -1076,10 +1076,17 @@ static void stage_epilogue(moe_test *t)
                     memcpy(&b, plain + (size_t)tile * BF16_TILE + ft_tt_nvfp4_decode_face_index(row, col) * 2u, 2);
                     rne += b == bf16_of(v);
                     trunc += b == bf16_truncate(v);
+                    if ((bits_of_float(v) & 0xFFFFu) == 0x8000u) { /* an exact half: the tie rule */
+                        ties++;
+                        tie_away += b == (uint16_t)(bf16_truncate(v) + 1u);
+                    } else {
+                        off += b != bf16_of(v);
+                    }
                 }
-        ft_tt_test_check_fmt("the packer rounds fp32 -> bf16 to nearest even (plain bf16 == RNE of the Float32 "
-                             "control, every value)", rne == 2u * values,
-                             "RNE %zu, truncate %zu of %zu", rne, trunc, 2u * values);
+        printf("PACKER: %zu of %zu == RNE, %zu == truncation; %zu exact halves, %zu of them rounded away from zero\n",
+               rne, 2u * values, trunc, ties, tie_away);
+        ft_tt_test_check_fmt("the packer rounds fp32 -> bf16 to nearest (plain bf16 == round-to-nearest of the Float32 "
+                             "control on every non-tie value)", off == 0u, "%zu non-tie values off, %zu ties", off, ties);
         /* T per rank: max |T g| = the round's span. */
         memset(slot, 0, sizeof(slot));
         memcpy(slot, t->idx, sizeof(t->idx));

@@ -65,7 +65,7 @@ FT_TT_DRIVER=udrv FT_TT_FIRMWARE_DIR=$PROG/rtriad FT_TT_TENSIX_INDEX=$CORE_INDEX
   timeout 1500 ./build-inkmoe/test_inkling_moe_nvfp4 "$PROG/rtriad" "$PROG/rtriad_nvfp4" \
   "$PROG/rtriad_nvfp4_lutred" "$PROG/rtriad_nvfp4_scalered" "$PROG/rtriad_nvfp4_f32out" > "$OUT/moe.txt" 2>&1
 say "moe rc=$?"
-grep -a "ok \|FAIL\|PRICE\|EPILOGUE\|DIAG\|^==\|^--\|checks," "$OUT/moe.txt" | cut -c1-260 | sed 's/^/   /' >> "$RES"
+grep -a "ok \|FAIL\|PRICE\|EPILOGUE\|PACKER\|DIAG\|^==\|^--\|checks," "$OUT/moe.txt" | cut -c1-260 | sed 's/^/   /' >> "$RES"
 # shellcheck disable=SC2086
 FT_TT_DRIVER=udrv "$T" probe "$PROBE_CORES" --write --driver udrv $VA > "$OUT/cores_after.txt" 2>&1
 say "cores after: $(grep -a '^probe:' "$OUT/cores_after.txt" | tail -1)"
