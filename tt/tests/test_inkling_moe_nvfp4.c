@@ -1139,6 +1139,28 @@ static void stage_epilogue(moe_test *t)
                         }
             printf("MODEL: SFPMAD probe g*u+g: %zu fused, %zu two-roundings of %zu\n", probe_match[0], probe_match[1],
                    values);
+            /* Raw (g, u, card) words of the probe, for classifying a rule neither model matches: a file named by
+             * FT_TT_EPILOGUE_DUMP (round number appended), 12 B a value in tile order. */
+            if (prc == FT_TT_OK && getenv("FT_TT_EPILOGUE_DUMP") != NULL) {
+                char path[512];
+                FILE *dump;
+
+                snprintf(path, sizeof(path), "%s.%u", getenv("FT_TT_EPILOGUE_DUMP"), round);
+                dump = fopen(path, "wb");
+                for (uint32_t r = 0; dump && r < RANKS; r++)
+                    for (uint32_t j = 0; j < EP_PAIRS; j++)
+                        for (uint32_t row = 0; row < 32u; row++)
+                            for (uint32_t col = 0; col < 32u; col++) {
+                                const uint32_t w[3] = {
+                                    bits_of_float(control_value(control, r * 2u * EP_PAIRS + j, row, col)),
+                                    bits_of_float(control_value(control, r * 2u * EP_PAIRS + EP_PAIRS + j, row, col)),
+                                    bits_of_float(control_value(t->observed, r * EP_PAIRS + j, row, col)) };
+
+                                (void)fwrite(w, sizeof(w), 1u, dump);
+                            }
+                if (dump)
+                    fclose(dump);
+            }
             mode = probe_match[1] > probe_match[0] ? FT_INKSW_MAD_TWO_ROUNDINGS : FT_INKSW_MAD_FUSED;
             ft_tt_test_check_fmt("SFPMAD rounding measured: one model rule matches every probe value",
                                  prc == FT_TT_OK && probe_match[mode] == values &&

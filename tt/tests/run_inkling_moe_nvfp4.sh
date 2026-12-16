@@ -66,7 +66,7 @@ VA="--program $PROG/vector_add --i-know-this-must-be-a-vector-add-triad"
 # shellcheck disable=SC2086
 FT_TT_DRIVER=udrv "$T" probe "$PROBE_CORES" --write --driver udrv $VA > "$OUT/cores_before.txt" 2>&1
 say "cores before: $(grep -a '^probe:' "$OUT/cores_before.txt" | tail -1)"
-FT_TT_DRIVER=udrv FT_TT_FIRMWARE_DIR=$PROG/rtriad FT_TT_TENSIX_INDEX=$CORE_INDEX \
+FT_TT_EPILOGUE_DUMP=$OUT/probe FT_TT_DRIVER=udrv FT_TT_FIRMWARE_DIR=$PROG/rtriad FT_TT_TENSIX_INDEX=$CORE_INDEX \
   timeout 1500 ./build-inkmoe/test_inkling_moe_nvfp4 "$PROG/rtriad" "$PROG/rtriad_nvfp4" \
   "$PROG/rtriad_nvfp4_lutred" "$PROG/rtriad_nvfp4_scalered" "$PROG/rtriad_nvfp4_f32out" > "$OUT/moe.txt" 2>&1
 say "moe rc=$?"
