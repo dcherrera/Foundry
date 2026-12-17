@@ -576,7 +576,7 @@ endif
 ifdef USE_CUDA
 cuda: cuda/fc_cuda.o
 
-cuda/fc_cuda.o: cuda/fc_cuda.c cuda/fc_cuda.h cuda/fc_cuda_ptx.h
+cuda/fc_cuda.o: cuda/fc_cuda.c cuda/fc_cuda.h cuda/fc_cuda_ptx.h cuda/fc_megak.c cuda/fc_megak.h cuda_kernels/megak_abi.h
 	$(CC) $(CFLAGS) -c $< -o $@
 
 test-cuda: cuda/tests/test_cuda
@@ -664,6 +664,12 @@ cuda/tests/test_same_board: cuda/tests/test_same_board.c cuda/fc_cuda.c cuda/fc_
 	$(CC) $(CFLAGS) -o $@ cuda/tests/test_same_board.c cuda/fc_cuda.c -lm -ldl
 
 # Q8_0 G4 repack layout + dense Q8_0 matvec bandwidth (ONE K80 die).
+test-megak: cuda/tests/test_megak
+	./cuda/tests/test_megak
+
+cuda/tests/test_megak: cuda/tests/test_megak.c cuda/fc_cuda.c cuda/fc_cuda.h cuda/fc_cuda_ptx.h cuda/fc_megak.c cuda/fc_megak.h cuda_kernels/megak_abi.h
+	$(CC) $(CFLAGS) -o $@ cuda/tests/test_megak.c cuda/fc_cuda.c -lm -ldl
+
 test-matvec-q80-g4: cuda/tests/test_matvec_q80_g4
 	./cuda/tests/test_matvec_q80_g4
 

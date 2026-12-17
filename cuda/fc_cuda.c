@@ -62,6 +62,7 @@ typedef unsigned long long CUdeviceptr;
 #define CUDA_ERROR_NOT_READY 600
 #define CUDA_ERROR_LAUNCH_FAILED 719
 #define CUDA_ERROR_NOT_SUPPORTED 801
+#define CUDA_ERROR_STREAM_CAPTURE_UNSUPPORTED 900
 #define CU_EVENT_DISABLE_TIMING 0x2
 #define FC_CU_MEMHOSTALLOC_PORTABLE 0x01u   /* CU_MEMHOSTALLOC_PORTABLE */
 
@@ -286,39 +287,60 @@ static fc_call_census fc_census;
 #define FC_CENSUS_ADD(field, v) \
     do { if (fc_census_on) __atomic_fetch_add(&fc_census.field, (unsigned long long)(v), \
                                               __ATOMIC_RELAXED); } while (0)
+/* Megakernel record mode (fc_megak.c, included at the end of this file): while this thread
+ * records a context, its launches become ops of a table instead of running, and host copies,
+ * syncs and graph launches fail the recording (the wrappers below return an error and do
+ * nothing; the caller then issues the chain directly, as after a failed graph capture). */
+struct fc_mk_rec;
+static _Thread_local struct fc_mk_rec *fc_mk_rec_cur;
+static CUresult fc_mk_rec_launch(CUfunction f, unsigned gx, unsigned gy, unsigned gz,
+                                 unsigned bx, unsigned by, unsigned bz, unsigned shm,
+                                 CUstream st, void **args, void **extra);
+static CUresult fc_mk_rec_refuse(const char *why);
+static void fc_mk_state_free(fc_cuda_ctx *ctx);
+#define FC_MK_REFUSE_IF_RECORDING(what) \
+    do { if (fc_mk_rec_cur) return fc_mk_rec_refuse(what); } while (0)
+
 static CUresult fcw_cuLaunchKernel(CUfunction f, unsigned int gx, unsigned int gy, unsigned int gz,
                                    unsigned int bx, unsigned int by, unsigned int bz,
                                    unsigned int shm, CUstream st, void **args, void **extra)
 {
+    if (fc_mk_rec_cur)
+        return fc_mk_rec_launch(f, gx, gy, gz, bx, by, bz, shm, st, args, extra);
     FC_CENSUS_ADD(launches, 1);
     return p_cuLaunchKernel(f, gx, gy, gz, bx, by, bz, shm, st, args, extra);
 }
 static CUresult fcw_cuMemcpyHtoD(CUdeviceptr d, const void *h, size_t n)
 {
+    FC_MK_REFUSE_IF_RECORDING("host copy");
     FC_CENSUS_ADD(h2d_sync, 1);
     FC_CENSUS_ADD(h2d_bytes, n);
     return p_cuMemcpyHtoD(d, h, n);
 }
 static CUresult fcw_cuMemcpyDtoH(void *h, CUdeviceptr d, size_t n)
 {
+    FC_MK_REFUSE_IF_RECORDING("host copy");
     FC_CENSUS_ADD(d2h_sync, 1);
     FC_CENSUS_ADD(d2h_bytes, n);
     return p_cuMemcpyDtoH(h, d, n);
 }
 static CUresult fcw_cuMemcpyHtoDAsync(CUdeviceptr d, const void *h, size_t n, CUstream st)
 {
+    FC_MK_REFUSE_IF_RECORDING("host copy");
     FC_CENSUS_ADD(h2d_async, 1);
     FC_CENSUS_ADD(h2d_bytes, n);
     return p_cuMemcpyHtoDAsync(d, h, n, st);
 }
 static CUresult fcw_cuMemcpyDtoHAsync(void *h, CUdeviceptr d, size_t n, CUstream st)
 {
+    FC_MK_REFUSE_IF_RECORDING("host copy");
     FC_CENSUS_ADD(d2h_async, 1);
     FC_CENSUS_ADD(d2h_bytes, n);
     return p_cuMemcpyDtoHAsync(h, d, n, st);
 }
 static CUresult fcw_cuMemcpyDtoDAsync(CUdeviceptr d, CUdeviceptr s, size_t n, CUstream st)
 {
+    FC_MK_REFUSE_IF_RECORDING("device copy");
     FC_CENSUS_ADD(d2d, 1);
     FC_CENSUS_ADD(d2d_bytes, n);
     return p_cuMemcpyDtoDAsync(d, s, n, st);
@@ -326,6 +348,7 @@ static CUresult fcw_cuMemcpyDtoDAsync(CUdeviceptr d, CUdeviceptr s, size_t n, CU
 static CUresult fcw_cuMemcpyPeer(CUdeviceptr d, CUcontext dc, CUdeviceptr s, CUcontext sc,
                                  size_t n)
 {
+    FC_MK_REFUSE_IF_RECORDING("peer copy");
     FC_CENSUS_ADD(peer, 1);
     FC_CENSUS_ADD(peer_bytes, n);
     return p_cuMemcpyPeer(d, dc, s, sc, n);
@@ -333,27 +356,32 @@ static CUresult fcw_cuMemcpyPeer(CUdeviceptr d, CUcontext dc, CUdeviceptr s, CUc
 static CUresult fcw_cuMemcpyPeerAsync(CUdeviceptr d, CUcontext dc, CUdeviceptr s, CUcontext sc,
                                       size_t n, CUstream st)
 {
+    FC_MK_REFUSE_IF_RECORDING("peer copy");
     FC_CENSUS_ADD(peer, 1);
     FC_CENSUS_ADD(peer_bytes, n);
     return p_cuMemcpyPeerAsync(d, dc, s, sc, n, st);
 }
 static CUresult fcw_cuStreamSynchronize(CUstream st)
 {
+    FC_MK_REFUSE_IF_RECORDING("sync");
     FC_CENSUS_ADD(syncs, 1);
     return p_cuStreamSynchronize(st);
 }
 static CUresult fcw_cuCtxSynchronize(void)
 {
+    FC_MK_REFUSE_IF_RECORDING("sync");
     FC_CENSUS_ADD(syncs, 1);
     return p_cuCtxSynchronize();
 }
 static CUresult fcw_cuEventSynchronize(CUevent e)
 {
+    FC_MK_REFUSE_IF_RECORDING("sync");
     FC_CENSUS_ADD(syncs, 1);
     return p_cuEventSynchronize(e);
 }
 static CUresult fcw_cuGraphLaunch(CUgraphExec x, CUstream st)
 {
+    FC_MK_REFUSE_IF_RECORDING("graph launch");
     FC_CENSUS_ADD(graph_launches, 1);
     return p_cuGraphLaunch(x, st);
 }
@@ -402,6 +430,8 @@ typedef struct {
     int         nslots, n, k, nan;
     unsigned int rblk;
 } fc_topk_graph_slot;
+
+typedef struct fc_mk_state fc_mk_state;   /* fc_megak.c */
 
 struct fc_cuda_ctx {
     int        device_id;   /* CUDA device ordinal this ctx is bound to */
@@ -698,6 +728,8 @@ struct fc_cuda_ctx {
     CUfunction kern_qsa_pf_attn;
     CUfunction kern_qsa_pf_attn_kvt[5];      /* [FC_KV_*]: [0] unused, f16, Q8_0, Q4, Q8W (or NULL) */
     CUfunction kern_ssm_gated_norm_gate;   /* optional: silu or sigmoid gate */
+
+    fc_mk_state *mk;   /* decode megakernel (fc_megak.c); NULL until first used */
 };
 
 /* Per-device allocation: tagged with its owning context so frees and
@@ -1609,6 +1641,7 @@ void fc_cuda_ctx_free(fc_cuda_ctx *ctx)
         fcw_cuStreamSynchronize(ctx->stream);
 
     fc_topk_graphs_drop(ctx);   /* graphs before the modules their kernels live in */
+    fc_mk_state_free(ctx);
     if (ctx->topk_host && p_cuMemFreeHost)
         p_cuMemFreeHost(ctx->topk_host);
 
@@ -2043,6 +2076,7 @@ int fc_module_has(fc_module *m, const char *name)
 int fc_module_launch(fc_module *m, const char *name, unsigned gx, unsigned gy, unsigned block,
                      unsigned shared, void **args)
 {
+    FC_MK_REFUSE_IF_RECORDING("external module launch");
     CUfunction f = m && name ? fc_module_fn(m, name) : NULL;
     if (!f || !gx || !gy || !block || fc_ctx_enter(m->ctx) != 0)
         return -1;
@@ -8199,6 +8233,10 @@ void fc_sync_ctx(fc_cuda_ctx *ctx)
 {
     if (!fc_cuda_ctx_available(ctx))
         return;
+    if (fc_mk_rec_cur) {   /* a sync inside a megakernel recording: not replayable */
+        fc_mk_rec_refuse("sync");
+        return;
+    }
 
     const fc_wait_mode m = fc_wait_mode_get();
     if (fc_ctx_enter(ctx) != 0)
@@ -9065,3 +9103,6 @@ int fc_qsa_attn_decode_kvt_ctx(fc_cuda_ctx *ctx, fc_buffer *q, fc_buffer *z,
     fc_ctx_leave();
     return rc;
 }
+
+/* The decode megakernel's host side: part of this translation unit (see its header). */
+#include "cuda/fc_megak.c"

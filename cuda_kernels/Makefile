@@ -20,7 +20,8 @@ ARCH = sm_37
 # fc_attn_qz_split, fc_attn_kv_append, fc_attn_flash_prefill).
 # Hyper-connection residual mixer + combine (Qwen4) lives in hyper_conn.cu.
 # Ingot's decode kernels (ingot/cuda/) are embedded as ingot_decode for loaders on fc_cuda.
-KERNELS = elementwise normalization matvec_q8 matvec_q3k matvec_kquants rope moe_routing moe_expert_group ssm_gated_delta fused_layer topk_logits attention ple_engram qsa_decode qsa_prefill hyper_conn moe_q80h ingot_decode
+# The decode megakernel (megak_interp.cu) includes the kernel files whose bodies it runs.
+KERNELS = elementwise normalization matvec_q8 matvec_q3k matvec_kquants rope moe_routing moe_expert_group ssm_gated_delta fused_layer topk_logits attention ple_engram qsa_decode qsa_prefill hyper_conn moe_q80h ingot_decode megak_interp
 PTX_FILES = $(KERNELS:=.ptx)
 PTX_HEADER = ../cuda/fc_cuda_ptx.h
 
@@ -69,8 +70,17 @@ $(PTX_HEADER): $(PTX_FILES)
 	@echo "Generated $(PTX_HEADER) from $(PTX_FILES)"
 
 clean:
-	rm -f $(PTX_FILES)
+	rm -f $(PTX_FILES) megak_interp_actldg.ptx
+
+# The megakernel's stale-read red (cuda/tests/test_megak.c argv[1]): activations read
+# through __ldg inside the persistent kernel. Not embedded.
+megak-red: megak_interp_actldg.ptx
+megak_interp_actldg.ptx: megak_interp.cu
+	$(NVCC) -ptx -arch=$(ARCH) -ccbin $(HOST_CC) -Wno-deprecated-gpu-targets -isystem nvcc_shim -DFC_MK_ACT_LDG $(NVCCFLAGS_EXTRA) -o $@ $<
 
 # moe_q80h.cu includes moe_expert_group.cu
 moe_q80h.ptx: moe_expert_group.cu
 ple_engram.ptx: ple_q80r.h
+elementwise.ptx: megak_body.cuh
+matvec_kquants.ptx matvec_q3k.ptx: matvec_nx_staging.cuh megak_body.cuh
+megak_interp.ptx megak_interp_actldg.ptx: megak_body.cuh megak_abi.h elementwise.cu matvec_kquants.cu matvec_nx_staging.cuh
