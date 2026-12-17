@@ -9,19 +9,25 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 
-IMG=k80-strap-kernel:6.8.0-106
+# Target kernel: defaults to the reference box (Ubuntu 24.04, 6.8.0-106). For another
+# target set KSRC_VERSION (Ubuntu source version, from /proc/version_signature) and BASE
+# (matching Ubuntu image), e.g. KSRC_VERSION=7.0.0-48.48 BASE=ubuntu:26.04.
+KSRC_VERSION=${KSRC_VERSION:-6.8.0-106.106}
+BASE=${BASE:-ubuntu:24.04}
+KABI=${KSRC_VERSION%.*}                      # 7.0.0-48.48 -> 7.0.0-48
+IMG=k80-strap-kernel:$KABI
 
 # The kernel config is the target's own installed one, fetched at build time
 # (it is Ubuntu's file, so it is not committed). Pass a local copy as $1, or set
 # K80_HOST to the ssh destination (user@host) whose /boot holds it.
-KCONFIG_NAME=config-6.8.0-106-generic
+KCONFIG_NAME=config-$KABI-generic
 if [ -n "${1:-}" ]; then cp "$1" target.config
 else ssh "${K80_HOST:?set K80_HOST=user@host (the K80 machine), or pass a kernel config as \$1}" \
         cat "/boot/$KCONFIG_NAME" > target.config; fi
 grep -q '^CONFIG_X86_64=y' target.config || { echo "target.config is missing or not an x86-64 kernel config" >&2; exit 1; }
 
 echo ">> building (cross-compile x86-64 kernel; first run pulls source, ~minutes)..."
-docker build -t "$IMG" -f Dockerfile .
+docker build --build-arg BASE="$BASE" --build-arg KSRC_VERSION="$KSRC_VERSION" -t "$IMG" -f Dockerfile .
 
 echo ">> extracting .deb..."
 mkdir -p out

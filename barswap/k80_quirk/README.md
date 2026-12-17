@@ -7,7 +7,8 @@ board whose firmware + 36-bit CPU otherwise let only one 16 GB GPU BAR map at a 
 **How:** a single built-in Linux kernel quirk (`k80-strap-quirk.c`). No barswap, no
 runtime tool, no VBIOS flash, no userspace. Drop the kernel in, reboot, done.
 
-**Status:** ✅ **WORKING — 16/16 verified on the reference 8× K80 machine, card 8 included.**
+**Status:** ✅ **WORKING — 16/16 verified on the reference 8× K80 machine (24.04, 6.8), card 8
+included; 12/12 on a 6× K80 BTC-S37 (26.04, 7.0, see [Ubuntu 26.04 / kernel 7.0](#ubuntu-2604--kernel-70)).**
 
 ---
 
@@ -73,8 +74,16 @@ K80_HOST=user@k80-host ./build.sh               # or fetch it from the target ov
 # output: out/linux-image-*.deb
 ```
 
-To build natively on an x86-64 Ubuntu box instead, run the steps in `Dockerfile`
-(steps 1-5) directly; the result is the *same* quirk from the *same* pinned source.
+**Natively on any x86-64 Ubuntu box** (no Docker; same steps as the Dockerfile):
+
+```sh
+KSRC_VERSION=7.0.0-48.48 ./build-native.sh config-7.0.0-48-generic [lsmod.txt]
+# lsmod.txt = the target's `lsmod` output; trims the build to its modules (~25 min on 4 cores)
+# output: out/linux-image-*.deb + out/linux-headers-*.deb
+```
+
+The build box doesn't have to be the target: copy the target's `/boot/config-*` (and
+`lsmod` output) over, build, then install the `.deb`s on the target.
 
 ## Install (the appliance path)
 
@@ -143,6 +152,39 @@ above handles that.
 > Tell if you skip it: brief CUDA works, sustained decode dies with `dmesg | grep
 > -i "fallen off\|D3cold"`. Recovery needs a reboot (the die is off the bus).
 
+## Ubuntu 26.04 / kernel 7.0
+
+Proven on a 6× K80 BTC-S37 (12 dies), Ubuntu 26.04, Ubuntu source `7.0.0-48.48`
+(builds as `7.0.14-k80strap`). Differences from the 24.04 / 6.8 path:
+
+- **Bridge-window sizing (patched automatically).** 7.0's `pbus_size_mem()` rounds a
+  bridge window to 1 MB instead of its head alignment, so each card's window is too
+  small for its second die: `bridge window [mem size 0x12000000 64bit pref]: can't
+  assign; no space`, then `RmInitAdapter failed! (0x22:0xffff:667)` on every second die
+  (half the dies in `nvidia-smi`). `pci=realloc=on` does not help. `fix-bridge-sizing.sh`
+  restores 6.8's rounding; both builds run it, and it's a no-op on 6.8.
+- **NVIDIA 470 isn't packaged for 26.04.** Install it with DKMS from
+  [joanbm/nvidia-470xx-linux-mainline](https://github.com/joanbm/nvidia-470xx-linux-mainline)
+  (`./install --dkms --silent`; patches 470.256.02 for kernels 6.8 to 7.4). Install the
+  `linux-headers` `.deb` with the image so DKMS builds the module for `-k80strap`
+  (`dkms status` lists both kernels).
+- **The `.deb`s are `amd64`** (Debian's name for all x86-64, Intel included).
+- **Persistence mode at boot:** `nvidia-persistenced` isn't installed, so run
+  `nvidia-smi -pm 1` from a oneshot systemd unit (`After=systemd-modules-load.service`).
+
+Install with a one-shot test boot (a power-cycle falls back to stock):
+
+```sh
+sudo apt install ./linux-image-7.0.14-k80strap_*.deb ./linux-headers-7.0.14-k80strap_*.deb
+sudo sed -i 's/^GRUB_DEFAULT=.*/GRUB_DEFAULT=saved/; s/^GRUB_CMDLINE_LINUX_DEFAULT=.*/GRUB_CMDLINE_LINUX_DEFAULT="pci=nommconf"/' /etc/default/grub
+sudo update-grub
+U=$(sudo awk -F"'" '/submenu /{print $4; exit}' /boot/grub/grub.cfg | sed 's/^gnulinux-advanced-//')
+sudo grub-set-default "gnulinux-advanced-$U>gnulinux-$(uname -r)-advanced-$U"     # stock stays default
+sudo grub-reboot "gnulinux-advanced-$U>gnulinux-7.0.14-k80strap-advanced-$U" && sudo reboot
+# verified (nvidia-smi -L lists every die)? make it the default:
+sudo grub-set-default "gnulinux-advanced-$U>gnulinux-7.0.14-k80strap-advanced-$U"
+```
+
 ## Verify
 
 ```sh
@@ -159,6 +201,8 @@ Expected: `16/16 dies with a 256 MB BAR1 assigned`, card-8 bridge `pref=[0x3.._-
 k80-strap-quirk.c          the kernel quirk (HEADER fixup + late_initcall strap)  <- the whole solution
 Dockerfile + build.sh      reproducible cross-compile (any Docker host); fetches the
                            target's /boot kernel config at build time (never committed)
+build-native.sh            same build natively on an x86-64 Ubuntu box (no Docker)
+fix-bridge-sizing.sh       restores 6.8 bridge-window rounding on 7.0 (2nd die per card)
 prebuilt/*.deb             build output drop location (gitignored; build it, see Build)
 tools/check_fixup.py       verify 16/16 + card-8 bridge
 tools/bridge_diag.py       dump bridge windows (working card vs holdout)
