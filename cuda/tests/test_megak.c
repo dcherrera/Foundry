@@ -15,7 +15,8 @@
  *   red_ldg      with a megakernel PTX built -DFC_MK_KEEP_LDG (argv[1], optional), the rewrite
  *                chain must differ (activation reads through the read-only cache go stale)
  *   timeout      a barrier expecting one block more than the grid aborts within the budget,
- *                fc_megak_check names its op, and the next launch on the context is exact
+ *                fc_megak_check names its op, and the next launch on the context is exact;
+ *                fc_megak_poll after a plain sync reports the same abort once
  *   refusals     a grid above residency is refused; a sync or a host copy inside a recording
  *                makes it unreplayable
  *   body_*       every Qwen4 decode kernel with a body, through the engine's ctx calls at
@@ -392,6 +393,23 @@ static void test_timeout(void)
         set_cfg(0, bar, 0, 0, 0);    /* the next launch on the context is exact */
         d = chain_megak(&k, ref, &ab);
         printf("    after timeout barrier=%d: differing outputs %d, abort %d\n", bar, d, ab);
+        ASSERT_TRUE(d == 0 && ab == 0);
+        /* the same abort seen by fc_megak_poll after a plain sync, once, and cleared */
+        set_cfg(0, bar, 0, 1, 43750000LL);
+        ASSERT_TRUE(fc_megak_record_begin(g_ctx) == 0);
+        chain_issue(&k);
+        fc_megak_tab *t = fc_megak_record_end(g_ctx);
+        ASSERT_NOT_NULL(t);
+        ASSERT_TRUE(fc_megak_poll(g_ctx) == 0);
+        ASSERT_TRUE(fc_megak_launch(t) == 0);
+        fc_sync_ctx(g_ctx);
+        const int p1 = fc_megak_poll(g_ctx), p2 = fc_megak_poll(g_ctx);
+        fc_megak_tab_free(t);
+        set_cfg(0, bar, 0, 0, 0);
+        d = chain_megak(&k, ref, &ab);
+        printf("    poll barrier=%d: %d then %d; next launch differing %d, abort %d\n", bar, p1,
+               p2, d, ab);
+        ASSERT_TRUE(p1 == 1 && p2 == 0);
         ASSERT_TRUE(d == 0 && ab == 0);
     }
     set_cfg(0, 0, 0, 0, 0);

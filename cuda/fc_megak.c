@@ -180,9 +180,13 @@ typedef struct fc_mk_item {
     void *argp[FC_MK_MAX_PAR];
     /* EVENT_RECORD / EVENT_WAIT */
     CUevent ev;
+    /* COPY (bodies off): a device-to-device copy */
+    CUdeviceptr dst, src;
+    size_t n;
 } fc_mk_item;
 
-enum { FC_MK_ITEM_MK = 1, FC_MK_ITEM_LAUNCH, FC_MK_ITEM_EVENT_RECORD, FC_MK_ITEM_EVENT_WAIT };
+enum { FC_MK_ITEM_MK = 1, FC_MK_ITEM_LAUNCH, FC_MK_ITEM_EVENT_RECORD, FC_MK_ITEM_EVENT_WAIT,
+       FC_MK_ITEM_COPY };
 
 /* One context's side of a recording. */
 typedef struct fc_mk_part {
@@ -210,6 +214,7 @@ struct fc_mk_state {
     CUdeviceptr sync;      /* fc_mk_sync */
     unsigned epoch;        /* the last barrier epoch any launch was given */
     int need_reset;        /* an abort left arrive / abort set */
+    volatile int *abort_host;   /* pinned: the abort word, copied after each replay (poll) */
     int sms;
     int refused_logged;
     fc_megak_cfg cfg;
@@ -530,8 +535,17 @@ static CUresult fc_mk_rec_copy(CUdeviceptr d, CUdeviceptr s, size_t n, CUstream 
         return fc_mk_rec_refuse("device copy on a stream outside the recording");
     if (!n)
         return CUDA_SUCCESS;
-    if (r->part[part].ctx->mk->cfg.no_bodies)
-        return fc_mk_rec_refuse("device copy with bodies off");
+    if (r->part[part].ctx->mk->cfg.no_bodies) {   /* replayed as the copy itself */
+        if (fc_mk_close(r, part) != 0)
+            return fc_mk_rec_refuse("out of host memory");
+        fc_mk_item *it = fc_mk_item_new(r, FC_MK_ITEM_COPY, part);
+        if (!it)
+            return fc_mk_rec_refuse("out of host memory");
+        it->dst = d;
+        it->src = s;
+        it->n = n;
+        return CUDA_SUCCESS;
+    }
     unsigned char packed[24];
     const unsigned long long nn = (unsigned long long)n;
     memcpy(packed, &s, 8);
@@ -636,6 +650,12 @@ static fc_mk_state *fc_mk_state_get(fc_cuda_ctx *ctx)
              p_cuMemcpyHtoD(st->sync, &zero, sizeof(zero)) == CUDA_SUCCESS;
     if (ok)
         fc_mk_map_build(ctx, st);
+    void *ah = NULL;   /* optional: without it fc_megak_poll reports nothing */
+    if (ok && p_cuMemHostAlloc && p_cuMemFreeHost && p_cuMemcpyDtoHAsync &&
+        p_cuMemHostAlloc(&ah, sizeof(int), FC_CU_MEMHOSTALLOC_PORTABLE) == CUDA_SUCCESS) {
+        st->abort_host = (volatile int *)ah;
+        *st->abort_host = 0;
+    }
     fc_ctx_leave();
     if (!ok)
         fprintf(stderr, "[fc_megak] megakernel unavailable on device %d\n", ctx->device_id);
@@ -656,6 +676,8 @@ static void fc_mk_state_free(fc_cuda_ctx *ctx)
         return;
     if (st->sync && p_cuMemFree)
         p_cuMemFree(st->sync);
+    if (st->abort_host && p_cuMemFreeHost)
+        p_cuMemFreeHost((void *)st->abort_host);
     if (st->mod && p_cuModuleUnload)
         p_cuModuleUnload(st->mod);
     free(st->map);
@@ -957,6 +979,9 @@ int fc_megak_launch(fc_megak_tab *t)
         case FC_MK_ITEM_EVENT_WAIT:
             err = p_cuStreamWaitEvent(ctx->stream, it->ev, 0);
             break;
+        case FC_MK_ITEM_COPY:
+            err = p_cuMemcpyDtoDAsync(it->dst, it->src, it->n, ctx->stream);
+            break;
         default: {
             CUdeviceptr tab = t->tab[it->part] + it->off;
             unsigned base = st->epoch;
@@ -975,6 +1000,17 @@ int fc_megak_launch(fc_megak_tab *t)
         }
         fc_ctx_leave();
     }
+    /* each part's abort word to the host after its items (sticky until a check or poll
+     * sees it, so one copy per launch covers every run before it) */
+    for (int i = 0; i < t->n_parts && err == CUDA_SUCCESS; i++) {
+        fc_mk_state *st = t->ctx[i]->mk;
+        if (!t->part_ops[i] || !st->abort_host)
+            continue;
+        if (fc_ctx_enter(t->ctx[i]) != 0)
+            return -1;
+        err = p_cuMemcpyDtoHAsync((void *)st->abort_host, st->sync + 12, 4, t->ctx[i]->stream);
+        fc_ctx_leave();
+    }
     return err == CUDA_SUCCESS ? 0 : -1;
 }
 
@@ -990,5 +1026,20 @@ int fc_megak_check(fc_cuda_ctx *ctx)
     fc_ctx_leave();
     if (abort_word)
         st->need_reset = 1;
+    if (st->abort_host)
+        *st->abort_host = 0;
     return abort_word < 0 ? 1 : abort_word;
+}
+
+int fc_megak_poll(fc_cuda_ctx *ctx)
+{
+    fc_mk_state *st = fc_cuda_ctx_available(ctx) ? ctx->mk : NULL;
+    if (!st || !st->ok || !st->abort_host)
+        return 0;
+    const int abort_word = *st->abort_host;
+    if (abort_word) {
+        st->need_reset = 1;
+        *st->abort_host = 0;
+    }
+    return abort_word;
 }

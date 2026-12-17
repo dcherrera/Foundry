@@ -15,6 +15,7 @@
  *                                                   issue the chain directly)
  *   fc_megak_launch(t);                  async on ctx's stream, like a graph launch
  *   fc_sync_ctx(ctx); fc_megak_check(ctx)   0, or the op whose barrier timed out
+ *   (or fc_megak_poll(ctx) after a sync the caller does anyway: no extra sync)
  *
  * While recording, launches and device copies on ctx's stream are recorded: a kernel with a
  * registered body (cuda_kernels/megak_reg.h) becomes an op of a megakernel run, any other
@@ -43,7 +44,7 @@ typedef struct fc_megak_cfg {
     long long spin_clocks;   /* bound on any wait; 0 = ~2 s (1.75e9 clocks) */
     int extra_arrivals;   /* red only: arrivals expected beyond the grid (the barrier times out) */
     int drop_barriers;    /* red only: record no barriers */
-    int no_bodies;        /* test only: record every launch as a launch (no megakernel ops) */
+    int no_bodies;        /* test only: replay every launch and copy as itself (no megakernel ops) */
 } fc_megak_cfg;
 
 /* 1 if ctx can run the megakernel (module loaded, occupancy known). Loads the module on
@@ -85,6 +86,13 @@ int fc_megak_launch(fc_megak_tab *t);
  * barrier timed out (the launch stopped there; its results are partial). Clears the abort
  * so the next launch starts clean. */
 int fc_megak_check(fc_cuda_ctx *ctx);
+
+/* Without a sync: 0, or 1 + the op whose barrier timed out in a replay on ctx that finished
+ * before the caller's last sync of ctx's stream (each replay copies the abort word to host
+ * memory after its items; an abort stays set until a check or poll reports it). A replay
+ * still running is not seen yet: poll again after the next sync. Clears it as
+ * fc_megak_check does. */
+int fc_megak_poll(fc_cuda_ctx *ctx);
 
 void fc_megak_tab_free(fc_megak_tab *t);
 int fc_megak_tab_ops(const fc_megak_tab *t);
