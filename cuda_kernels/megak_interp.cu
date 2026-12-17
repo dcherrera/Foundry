@@ -24,11 +24,32 @@
  * context and every session on it). The host reads the word after the launch.
  */
 
-#define FC_MK_BODIES_ONLY 1
-#include "megak_body.cuh"
-#include "megak_abi.h"
+/* ---------------------------------------------------------------------------------------
+ * The kernel files, as device functions (megak_prelude.cuh). The expert kernels are the
+ * half-scale Q8_0 layout's (the moe_q80h module's); the other moe_expert_group kernels do
+ * not depend on the layout.
+ * ------------------------------------------------------------------------------------- */
+
+#include "megak_prelude.cuh"
 #include "elementwise.cu"
 #include "matvec_kquants.cu"
+#include "ssm_gated_delta.cu"
+#include "hyper_conn.cu"
+#include "moe_routing.cu"
+#define FC_Q80_SB_HALF 1
+#include "moe_expert_group.cu"
+#include "qsa_decode.cu"
+#include "attention.cu"
+#include "fused_layer.cu"
+#include "ple_engram.cu"
+#undef blockIdx
+#undef gridDim
+#undef blockDim
+#undef __syncthreads
+#undef __ldg
+#undef __restrict__
+#pragma pop_macro("__launch_bounds__")
+#pragma pop_macro("__global__")
 
 /* ---------------------------------------------------------------------------------------
  * Op records. The table is read-only for the whole launch. Record i + 1 is fetched into
@@ -44,25 +65,36 @@ __device__ __forceinline__ void fc_mk_fetch(uint4 *dst, const unsigned char *rec
         dst[threadIdx.x] = __ldg((const uint4 *)rec + threadIdx.x);
 }
 
-__device__ __forceinline__ unsigned long long fc_mk_u64(const unsigned char *a, unsigned off) {
-    return *(const unsigned long long *)(a + off);
+/* Argument at byte offset off of a record's packed arguments (in shared memory). */
+template <typename T>
+__device__ __forceinline__ T fc_mk_arg(const unsigned char *a, unsigned off) {
+    return *(const T *)(a + off);
 }
-__device__ __forceinline__ int fc_mk_i32(const unsigned char *a, unsigned off) {
-    return *(const int *)(a + off);
+/* Offset of the parameter after one of type A at offset o, when it has type B
+ * (cuLaunchKernel's layout: each parameter at its natural alignment). */
+template <typename A, typename B>
+__host__ __device__ constexpr unsigned fc_mk_next(unsigned o) {
+    return (o + (unsigned)sizeof(A) + (unsigned)alignof(B) - 1u) & ~((unsigned)alignof(B) - 1u);
 }
-#define FC_MK_PTR(T, a, off) ((T)fc_mk_u64((a), (off)))
 
-/* Virtual block vb of the op as launched block coordinates (x fastest, as the hardware). */
-__device__ __forceinline__ fc_vb fc_mk_vb(const fc_mk_op &op, unsigned vb) {
-    fc_vb v;
-    v.x = vb % op.gx;
-    v.y = (vb / op.gx) % op.gy;
-    v.z = vb / (op.gx * op.gy);
-    v.gx = op.gx;
-    v.gy = op.gy;
-    v.gz = op.gz;
-    v.bd = op.bd;
-    return v;
+/* A recorded device-to-device copy (cuMemcpyDtoDAsync on the recording stream): n bytes,
+ * 16 at a time when both ends and n allow it, grid-strided over the op's virtual blocks.
+ * FC_MK_REG(megak_interp:fc_mk_copy, NOSYNC, const unsigned char *src, unsigned char *dst,
+ *           unsigned long long n) */
+__device__ __forceinline__ void fc_mk_copy(const unsigned char *src, unsigned char *dst,
+                                           unsigned long long n) {
+    const unsigned long long t = (unsigned long long)fc_mk_bi[threadIdx.x].x * fc_mk_bdm.x +
+                                 threadIdx.x;
+    const unsigned long long step = (unsigned long long)fc_mk_gd.x * fc_mk_bdm.x;
+    if ((((unsigned long long)src | (unsigned long long)dst | n) & 15) == 0) {
+        const uint4 *s = (const uint4 *)src;
+        uint4 *d = (uint4 *)dst;
+        for (unsigned long long i = t; i < n / 16; i += step)
+            d[i] = s[i];
+    } else {
+        for (unsigned long long i = t; i < n; i += step)
+            dst[i] = src[i];
+    }
 }
 
 /* ---------------------------------------------------------------------------------------
@@ -131,19 +163,19 @@ __device__ __forceinline__ int fc_mk_barrier(fc_mk_sync *s, unsigned target, uns
  * The interpreter
  * ------------------------------------------------------------------------------------- */
 
-/* Run op's virtual blocks of this physical block through BODY (a statement using v). SYNC:
- * the body has __syncthreads, so every thread runs it (block size checked at record), and a
- * block barrier separates consecutive virtual blocks' use of shared memory. Otherwise only
- * the op's bd threads run it. */
-#define FC_MK_VB_LOOP(SYNC, BODY)                                                          \
-    for (unsigned vb = blockIdx.x; vb < nvb; vb += gridDim.x) {                            \
-        const fc_vb v = fc_mk_vb(op, vb);                                                  \
-        if (SYNC) {                                                                        \
+/* Run the op's virtual blocks of this physical block through CALL (a kernel compiled by
+ * megak_prelude.cuh, which reads its block coordinates from fc_mk_bi). Only the op's first
+ * bd threads run it. SYNC: the kernel has __syncthreads, so a block barrier separates
+ * consecutive virtual blocks' use of shared memory. */
+#define FC_MK_VB_LOOP(SYNC, CALL)                                                          \
+    for (unsigned fc_mk_v = blockIdx.x; fc_mk_v < fc_mk_nvb; fc_mk_v += gridDim.x) {       \
+        const unsigned fc_mk_gx = fc_mk_o.gx, fc_mk_gy = fc_mk_o.gy;                       \
+        fc_mk_bi[threadIdx.x] = make_uint3(fc_mk_v % fc_mk_gx, (fc_mk_v / fc_mk_gx) % fc_mk_gy, \
+                                           fc_mk_v / (fc_mk_gx * fc_mk_gy));              \
+        if (SYNC)                                                                          \
             __syncthreads();                                                               \
-            BODY;                                                                          \
-        } else if (threadIdx.x < v.bd) {                                                   \
-            BODY;                                                                          \
-        }                                                                                  \
+        if (threadIdx.x < fc_mk_o.bd)                                                      \
+            CALL;                                                                          \
     }
 
 /* tab: n_ops records (the first rec0 bytes long); base: the epoch before this launch's first
@@ -155,41 +187,32 @@ __device__ __forceinline__ void fc_mk_run(const unsigned char *tab, int n_ops, u
                                           long long budget) {
     __shared__ uint4 rec[2][FC_MK_REC_VECS];
     unsigned epoch = base;
+    if (threadIdx.x == 0)
+        fc_mk_abort_ptr = &s->abort;
     fc_mk_fetch(rec[0], tab, rec0);
     __syncthreads();
     for (int i = 0; i < n_ops; i++) {
-        const fc_mk_op op = *(const fc_mk_op *)rec[i & 1];
-        const unsigned char *a = (const unsigned char *)rec[i & 1] + sizeof(fc_mk_op);
-        const unsigned nvb = op.gx * op.gy * op.gz;
+        const fc_mk_op fc_mk_o = *(const fc_mk_op *)rec[i & 1];
+        const unsigned char *fc_mk_a = (const unsigned char *)rec[i & 1] + sizeof(fc_mk_op);
+        const unsigned fc_mk_nvb = fc_mk_o.gx * fc_mk_o.gy * fc_mk_o.gz;
+        if (threadIdx.x == 0) {
+            fc_mk_gd = make_uint3(fc_mk_o.gx, fc_mk_o.gy, fc_mk_o.gz);
+            fc_mk_bdm = make_uint3(fc_mk_o.bd, 1u, 1u);
+            fc_mk_opi = i;
+        }
         /* fetch the largest record size: the host pads the table so this stays inside it */
-        tab += op.size;
+        tab += fc_mk_o.size;
         if (i + 1 < n_ops)
             fc_mk_fetch(rec[(i + 1) & 1], tab, FC_MK_REC_MAX);
-        switch (op.body) {
-        case FC_MK_BODY_ADD: {
-            const float *x = FC_MK_PTR(const float *, a, 0);
-            const float *y = FC_MK_PTR(const float *, a, 8);
-            float *o = FC_MK_PTR(float *, a, 16);
-            const int n = fc_mk_i32(a, 24);
-            FC_MK_VB_LOOP(0, fc_add_body(x, y, o, n, v));
-            break;
-        }
-        case FC_MK_BODY_MATVEC_Q80: {
-            const unsigned char *w = FC_MK_PTR(const unsigned char *, a, 0);
-            const float *x = FC_MK_PTR(const float *, a, 8);
-            float *o = FC_MK_PTR(float *, a, 16);
-            const int rows = fc_mk_i32(a, 24), cols = fc_mk_i32(a, 28);
-            const int row_stride = fc_mk_i32(a, 32);
-            FC_MK_VB_LOOP(1, (fc_q80_body_vb<1, FC_KQ_SINGLE_CHUNK>(w, x, o, rows, cols,
-                                                                   row_stride, 0, 1, v.x)));
-            break;
-        }
+        __syncthreads();
+        switch (fc_mk_o.body) {
+#include "megak_cases.cuh"
         default:
             if (threadIdx.x == 0)
                 atomicCAS(&s->abort, 0, i + 1);
             return;
         }
-        if (op.flags & FC_MK_OP_BARRIER) {
+        if (fc_mk_o.flags & FC_MK_OP_BARRIER) {
             epoch++;
             if (fc_mk_barrier<BAR>(s, epoch, gridDim.x + extra, budget, i))
                 return;
@@ -198,6 +221,7 @@ __device__ __forceinline__ void fc_mk_run(const unsigned char *tab, int n_ops, u
         }
     }
 }
+
 
 #define FC_MK_ENTRY(NAME, BAR)                                                             \
     extern "C" __global__ void __launch_bounds__(FC_MK_THREADS)                            \

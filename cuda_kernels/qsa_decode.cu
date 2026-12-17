@@ -500,6 +500,9 @@ extern "C" {
  * rope_freq: fp32 [rope_dim/2]
  * Grid 1, block idx_dim threads (multiple of 32, <= FC_QSA_MAX_IDX_DIM).
  */
+/* FC_MK_REG(fc_qsa_idx_key_append, SYNC, const float *ki, void *raw_ring, void *pool,
+ *           int idx_f16, const float *k_gamma, const float *rope_freq, const int *pos,
+ *           int idx_dim, int rope_dim, int cr, float eps) */
 __global__ void fc_qsa_idx_key_append(const float *ki, void *raw_ring, void *pool,
                                       int idx_f16, const float *k_gamma,
                                       const float *rope_freq, const int *pos, int idx_dim,
@@ -557,6 +560,10 @@ __global__ void fc_qsa_idx_key_append(const float *ki, void *raw_ring, void *poo
  * Any grid (blocks stride over the keys, one warp per key), block 32 * n_warps threads with
  * n_warps >= n_idx_head; idx_dim a multiple of 32, <= FC_QSA_MAX_IDX_DIM.
  */
+/* FC_MK_REG(fc_qsa_idx_score, SYNC, const float *qi, const float *q_gamma,
+ *           const float *rope_freq, const void *pool, int idx_f16, float *scores,
+ *           const int *pos, int n_idx_head, int idx_dim, int rope_dim, int cr,
+ *           int budget_blocks, float eps) */
 __global__ void fc_qsa_idx_score(const float *qi, const float *q_gamma,
                                  const float *rope_freq, const void *pool, int idx_f16,
                                  float *scores, const int *pos, int n_idx_head, int idx_dim,
@@ -730,6 +737,10 @@ __global__ void fc_qsa_attn_decode(const float *q, const float *k_cache, const f
 }
 
 /* As fc_qsa_attn_decode over an f16 cache (kv_format.cuh, FC_KV_F16). */
+/* FC_MK_REG(fc_qsa_attn_decode_f16, SYNC, const float *q, const void *k_cache,
+ *           const void *v_cache, const int *sel, const int *pos, float *m_out, float *l_out,
+ *           float *acc_out, int kv_groups, int head_dim, int max_seq, int cr,
+ *           int budget_blocks, int split_len, float scale) */
 __global__ void fc_qsa_attn_decode_f16(const float *q, const void *k_cache, const void *v_cache,
                                        const int *sel, const int *pos, float *m_out,
                                        float *l_out, float *acc_out, int kv_groups, int head_dim,
@@ -813,6 +824,10 @@ __global__ void fc_qsa_kv_append_kvt(const float *k_new, const float *v_new, voi
 
 /* fc_qsa_kv_append_kvt with the first row's position in device int pos[0] (CUDA-graph capture).
  * Same body and launch shape, so the same bytes as the host-position kernel at pos0 = pos[0]. */
+/* FC_MK_REG(fc_qsa_kv_append_kvt_dpos, SYNC, const float *k_new, const float *v_new,
+ *           void *k_cache, void *v_cache, __half *k_sink, __half *v_sink, __half *k_win,
+ *           __half *v_win, int n_head_kv, int head_dim, int max_seq, const int *pos, int sink,
+ *           int win, int kv_type) */
 __global__ void fc_qsa_kv_append_kvt_dpos(const float *k_new, const float *v_new, void *k_cache,
                                           void *v_cache, __half *k_sink, __half *v_sink,
                                           __half *k_win, __half *v_win, int n_head_kv,

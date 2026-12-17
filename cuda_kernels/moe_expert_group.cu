@@ -117,11 +117,14 @@ extern "C" {
 
 /* An AND the compiler cannot re-associate, so the hoisted exponent OR stays
  * hoisted (in C the compiler folds (w | E) & (m | E) back to (w & m) | E). */
+#ifndef FC_AND_OPAQUE_DEFINED   /* also in the other kernel files: one copy in the megakernel */
+#define FC_AND_OPAQUE_DEFINED
 __device__ __forceinline__ unsigned int fc_and_opaque(unsigned int a, unsigned int b) {
     unsigned int r;
     asm("and.b32 %0, %1, %2;" : "=r"(r) : "r"(a), "r"(b));
     return r;
 }
+#endif
 /* Magic decodes of a word whose exponent was OR'd in once (we = w | 0x4B000000): same bits
  * as the plain macros by (w | E) & (m | E) = (w & m) | E, one OR fewer per element. */
 #define FC_MAGIC_NIB_E(we, p, bias)                                         \
@@ -947,6 +950,9 @@ FC_MOE_OTHER void fc_moe_gateup_bf16_vec(const unsigned char *gate_all,
  * Same launch shape and staged x as its siblings; x is read back as float4,
  * so the staging array is float4-declared like the vec kernels'.
  */
+/* FC_MK_REG(moe_q80h:fc_moe_gateup_q80, SYNC, const unsigned char *gate_all,
+ *           const unsigned char *up_all, const float *x, const int *top_idx, float *hid,
+ *           int ff, int cols, int row_stride) */
 __global__ void fc_moe_gateup_q80(const unsigned char *gate_all,
                                   const unsigned char *up_all,
                                   const float *x, const int *top_idx,
@@ -1199,6 +1205,9 @@ _Pragma("unroll")                                                             \
 
 /* Q8_0 down over the 288-B expert super-blocks; hid read as float4 via __ldg
  * (every offset into it is a multiple of 16 B, as for the vec pair). */
+/* FC_MK_REG(moe_q80h:fc_moe_down_q80, SYNC, const unsigned char *down_all, const float *hid,
+ *           const int *top_idx, const float *top_wt, float *out, int k, int rows, int ff,
+ *           int row_stride, int wpp) */
 __global__ void fc_moe_down_q80(const unsigned char *down_all,
                                 const float *hid, const int *top_idx,
                                 const float *top_wt, float *out, int k,
@@ -1303,6 +1312,9 @@ FC_MOE_OTHER void fc_moe_gateup_bf16_vec_nx(const unsigned char *gate_all,
 
 /* Batched Q8_0 gate+up — fc_moe_gateup_q80 with grid.z = token. Per token
  * bit-exact with the single-token kernel (same warp body). */
+/* FC_MK_REG(moe_q80h:fc_moe_gateup_q80_nx, SYNC, const unsigned char *gate_all,
+ *           const unsigned char *up_all, const float *x, const int *top_idx, float *hid, int k,
+ *           int ff, int cols, int row_stride) */
 __global__ void fc_moe_gateup_q80_nx(const unsigned char *gate_all,
                                      const unsigned char *up_all,
                                      const float *x, const int *top_idx,
@@ -1399,6 +1411,9 @@ FC_MOE_OTHER void fc_moe_down_bf16_vec_nx(const unsigned char *down_all,
     FC_MOE_DOWN_BODY(FC_BF16_RBLOCK_BYTES, fc_bf16_sb_lane_grp2v)
 }
 
+/* FC_MK_REG(moe_q80h:fc_moe_down_q80_nx, SYNC, const unsigned char *down_all, const float *hid,
+ *           const int *top_idx, const float *top_wt, float *out, int k, int rows, int ff,
+ *           int row_stride, int wpp) */
 __global__ void fc_moe_down_q80_nx(const unsigned char *down_all,
                                    const float *hid, const int *top_idx,
                                    const float *top_wt, float *out, int k,
@@ -1424,6 +1439,7 @@ __global__ void fc_moe_down_q80_nxp(const unsigned char *down_all,
  *
  * Launch: grid ceil(n / blockDim.x), block 256 threads, no shared memory.
  */
+/* FC_MK_REG(fc_moe_silu_mul, NOSYNC, const float *a, const float *b, float *out, int n) */
 FC_MOE_OTHER void fc_moe_silu_mul(const float *a, const float *b, float *out,
                                 int n) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -1445,6 +1461,8 @@ FC_MOE_OTHER void fc_moe_silu_mul(const float *a, const float *b, float *out,
 /* Batched (prefill) shared-expert scalar gate: one token per BLOCK
  * (blockIdx.x = t) on x/shexp [n_tok][n]. Same blockDim as the single
  * launch -> same reduction tree -> bit-exact per token. */
+/* FC_MK_REG(fc_moe_shexp_dot_gate_nx, SYNC, const float *gate_w, const float *x, float *shexp,
+ *           int n) */
 FC_MOE_OTHER void fc_moe_shexp_dot_gate_nx(const float *gate_w, const float *x,
                                          float *shexp, int n) {
     extern __shared__ float sdata[];
@@ -1513,6 +1531,8 @@ FC_MOE_OTHER void fc_moe_shexp_gate_combine_nx(const float *gate_w,
     }
 }
 
+/* FC_MK_REG(fc_moe_shexp_dot_gate, SYNC, const float *gate_w, const float *x, float *shexp,
+ *           int n) */
 FC_MOE_OTHER void fc_moe_shexp_dot_gate(const float *gate_w, const float *x,
                                       float *shexp, int n) {
     extern __shared__ float sdata[];
@@ -2089,6 +2109,9 @@ FC_MOE_OTHER void fc_moe_gateup_q3k_dedup_shxc(const unsigned char *gate_all,
  * scales and x float4s, super-blocks in order, the same fc_warp_sum_grp tree
  * and the same silu(g) * u expression. Requests never mix.
  */
+/* FC_MK_REG(moe_q80h:fc_moe_gateup_q80_dedup, SYNC, const unsigned char *gate_all,
+ *           const unsigned char *up_all, const float *x, const int *ereq, const int2 *wlist,
+ *           float *hid, int k, int ff, int cols, int row_stride, int maxr) */
 __global__ void fc_moe_gateup_q80_dedup(const unsigned char *gate_all,
                                         const unsigned char *up_all,
                                         const float *x, const int *ereq,

@@ -114,6 +114,8 @@ extern "C" {
  * Replaces the host-side split loop (a_qg D2H + memcpy + a_q H2D).
  * 1D launch, one thread per output element.
  */
+/* FC_MK_REG(fc_attn_qz_split, NOSYNC, const float *qg, float *q, float *z, int head_dim,
+ *           int total) */
 __global__ void fc_attn_qz_split(const float *qg, float *q, float *z,
                                  int head_dim, int total) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -1512,6 +1514,8 @@ __global__ void fc_attn_flash_decode_combine(const float *m_in,
  * the gate is fc_sigmoid's expression and the product is pinned with
  * __fmul_rn, so every intermediate is rounded exactly where the three kernels
  * stored it. z is read, not written. BIT-EXACT. Grid (n_head), block head_dim. */
+/* FC_MK_REG(fc_attn_flash_decode_combine_gated, SYNC, const float *m_in, const float *l_in,
+ *           const float *acc_in, const float *z, float *out, int head_dim, int n_splits) */
 __global__ void fc_attn_flash_decode_combine_gated(const float *m_in,
                                                    const float *l_in,
                                                    const float *acc_in,

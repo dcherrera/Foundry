@@ -317,6 +317,8 @@ __device__ __forceinline__ int fc_moe_router_beats(float av, int ai,
     return av > bv || (av == bv && ai >= 0 && (bi < 0 || ai < bi));
 }
 
+/* FC_MK_REG(fc_moe_router_topk_rank, SYNC, float *logits, int *top_idx, float *top_wt,
+ *           int n_expert, int k, float expert_weights_scale) */
 __global__ void fc_moe_router_topk_rank(float *logits, int *top_idx,
                                         float *top_wt, int n_expert, int k,
                                         float expert_weights_scale) {

@@ -2,12 +2,25 @@
 /* Copyright (C) 2026 David (Corey) Herrera */
 /**
  * @file   fc_megak.c
- * @brief  Decode megakernel host side (API in fc_megak.h): record mode, op tables, launch,
- *         abort check.
+ * @brief  Decode megakernel host side (API in fc_megak.h): kernel map, record mode, op
+ *         tables, replay, abort check.
  * @status None
  * @issues Compiled as part of fc_cuda.c (included at its end): it uses fc_cuda.c's driver
- *         table, context struct and launch wrappers, and needs no build change in users.
+ *         table, context struct, embedded PTX and launch wrappers, and needs no build change
+ *         in users.
  * @todo   None
+ *
+ * A recording is a list of items replayed in order on the context's stream:
+ *   - a megakernel run: consecutive launches of kernels with a body (megak_reg.h) and
+ *     device copies, as one op table;
+ *   - a launch: a kernel without a body, or one at a block shape the megakernel cannot run,
+ *     launched as recorded (same function, grid, block, shared bytes and argument values).
+ * So any chain of launches and device copies on the stream records exactly; registered
+ * bodies only decide how much of it runs inside megakernels.
+ *
+ * Argument layouts come from the kernels' PTX .param lists (CUDA 11.4 has no
+ * cuFuncGetParamInfo): at first use every .entry of every loaded module is mapped to its
+ * CUfunction and parameter sizes, and every registered body is checked against its entry.
  */
 
 #include "cuda/fc_megak.h"
@@ -25,27 +38,157 @@ static pfn_cuFuncGetAttribute p_cuFuncGetAttribute;
 #define FC_MK_CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT 16
 /* ~2 s at the K80's 875 MHz: a wait this long is a deadlock, not a slow die. */
 #define FC_MK_DEFAULT_SPIN_CLOCKS 1750000000LL
+/* Virtual blocks of a recorded device copy (16-byte units, 256 threads each, grid-strided). */
+#define FC_MK_COPY_MAX_VB 64
 
 static const char *const fc_mk_entry_names[FC_MK_BAR_VARIANTS] = { "fc_megak_run_counter",
                                                                   "fc_megak_run_flags" };
 
-/* Per body: argument sizes in kernel-signature order (0 ends), and whether the body has
- * __syncthreads (then it must be launched with FC_MK_THREADS threads, one-dimensional). */
-static const struct {
-    signed char size[16];
-    int sync;
-} fc_mk_bodies[FC_MK_BODY_COUNT] = {
-    [FC_MK_BODY_ADD] = { { 8, 8, 8, 4 }, 0 },
-    [FC_MK_BODY_MATVEC_Q80] = { { 8, 8, 8, 4, 4, 4 }, 1 },
-};
+/* ---------------------------------------------------------------------------------------
+ * Kernel map: every .entry of the loaded modules, with its parameter layout
+ * ------------------------------------------------------------------------------------- */
+
+#define FC_MK_MAX_PAR 32
+
+typedef struct fc_mk_fn {
+    CUfunction fn;
+    const char *stem;
+    char name[80];
+    int n_par;
+    unsigned short size[FC_MK_MAX_PAR], align[FC_MK_MAX_PAR];
+    int body;   /* FC_MK_BODY_*, or 0: replayed as a launch */
+} fc_mk_fn;
+
+/* The modules of a context, by source stem (the FC_MK_REG stems). */
+static int fc_mk_modules(fc_cuda_ctx *ctx, const char **stem, CUmodule *mod, const char **ptx,
+                         int max)
+{
+    int n = 0;
+#define FC_MK_MOD(S, M, P)                                                                 \
+    do {                                                                                   \
+        if (n < max && (M)) {                                                              \
+            stem[n] = (S);                                                                 \
+            mod[n] = (M);                                                                  \
+            ptx[n] = (P);                                                                  \
+            n++;                                                                           \
+        }                                                                                  \
+    } while (0)
+#ifdef FC_PTX_HAVE_ELEMENTWISE
+    FC_MK_MOD("elementwise", ctx->mod_elem, FC_PTX_ELEMENTWISE);
+#endif
+#ifdef FC_PTX_HAVE_NORMALIZATION
+    FC_MK_MOD("normalization", ctx->mod_norm, FC_PTX_NORMALIZATION);
+#endif
+#ifdef FC_PTX_HAVE_MATVEC_Q8
+    FC_MK_MOD("matvec_q8", ctx->mod_q8, FC_PTX_MATVEC_Q8);
+#endif
+#ifdef FC_PTX_HAVE_MATVEC_Q3K
+    FC_MK_MOD("matvec_q3k", ctx->mod_q3k, FC_PTX_MATVEC_Q3K);
+#endif
+#ifdef FC_PTX_HAVE_MATVEC_KQUANTS
+    FC_MK_MOD("matvec_kquants", ctx->mod_kq, FC_PTX_MATVEC_KQUANTS);
+#endif
+#ifdef FC_PTX_HAVE_ROPE
+    FC_MK_MOD("rope", ctx->mod_rope, FC_PTX_ROPE);
+#endif
+#ifdef FC_PTX_HAVE_MOE_ROUTING
+    FC_MK_MOD("moe_routing", ctx->mod_moe, FC_PTX_MOE_ROUTING);
+#endif
+#ifdef FC_PTX_HAVE_MOE_EXPERT_GROUP
+    FC_MK_MOD("moe_expert_group", ctx->mod_moegrp, FC_PTX_MOE_EXPERT_GROUP);
+#endif
+#ifdef FC_PTX_HAVE_MOE_Q80H
+    FC_MK_MOD("moe_q80h", ctx->mod_moe_q80h, FC_PTX_MOE_Q80H);
+#endif
+#ifdef FC_PTX_HAVE_SSM_GATED_DELTA
+    FC_MK_MOD("ssm_gated_delta", ctx->mod_ssm, FC_PTX_SSM_GATED_DELTA);
+#endif
+#ifdef FC_PTX_HAVE_FUSED_LAYER
+    FC_MK_MOD("fused_layer", ctx->mod_fused, FC_PTX_FUSED_LAYER);
+#endif
+#ifdef FC_PTX_HAVE_TOPK_LOGITS
+    FC_MK_MOD("topk_logits", ctx->mod_topk, FC_PTX_TOPK_LOGITS);
+#endif
+#ifdef FC_PTX_HAVE_ATTENTION
+    FC_MK_MOD("attention", ctx->mod_attn, FC_PTX_ATTENTION);
+#endif
+#ifdef FC_PTX_HAVE_PLE_ENGRAM
+    FC_MK_MOD("ple_engram", ctx->mod_ple, FC_PTX_PLE_ENGRAM);
+#endif
+#ifdef FC_PTX_HAVE_QSA_DECODE
+    FC_MK_MOD("qsa_decode", ctx->mod_qsa, FC_PTX_QSA_DECODE);
+#endif
+#ifdef FC_PTX_HAVE_QSA_PREFILL
+    FC_MK_MOD("qsa_prefill", ctx->mod_qsa_pf, FC_PTX_QSA_PREFILL);
+#endif
+#ifdef FC_PTX_HAVE_HYPER_CONN
+    FC_MK_MOD("hyper_conn", ctx->mod_hc, FC_PTX_HYPER_CONN);
+#endif
+#undef FC_MK_MOD
+    return n;
+}
+
+/* One PTX parameter declaration (".param .u64 name" / ".param .align 8 .b8 name[24]"): its
+ * size and alignment in bytes. 0 if not understood. */
+static int fc_mk_ptx_param(const char *p, const char *end, unsigned *size, unsigned *align)
+{
+    unsigned al = 0;   /* .align counts for a byte array (a struct by value) only */
+    const char *a = strstr(p, ".align ");
+    if (a && a < end && memchr(p, '[', (size_t)(end - p)))
+        al = (unsigned)strtoul(a + 7, NULL, 10);
+    static const struct {
+        const char *t;
+        unsigned sz;
+    } ty[] = { { ".u64", 8 }, { ".s64", 8 }, { ".b64", 8 }, { ".f64", 8 },
+               { ".u32", 4 }, { ".s32", 4 }, { ".b32", 4 }, { ".f32", 4 },
+               { ".u16", 2 }, { ".s16", 2 }, { ".b16", 2 }, { ".f16", 2 },
+               { ".u8", 1 },  { ".s8", 1 },  { ".b8", 1 } };
+    for (size_t i = 0; i < sizeof(ty) / sizeof(ty[0]); i++) {
+        const size_t tl = strlen(ty[i].t);
+        for (const char *q = p; q + tl < end; q++) {
+            if (memcmp(q, ty[i].t, tl) || q[tl] != ' ')
+                continue;
+            unsigned n = 1;
+            const char *br = memchr(q, '[', (size_t)(end - q));
+            if (br)
+                n = (unsigned)strtoul(br + 1, NULL, 10);
+            *size = ty[i].sz * n;
+            *align = al ? al : ty[i].sz;
+            return *size != 0;
+        }
+    }
+    return 0;
+}
+
+/* Parse ".entry name(params)" blocks of one module's PTX into the map. */
+static void fc_mk_map_module(fc_mk_state *st, const char *stem, CUmodule mod, const char *ptx);
+
+struct fc_mk_rec;
+
+typedef struct fc_mk_item {
+    int kind;   /* FC_MK_ITEM_* */
+    /* MK: one megakernel run over table bytes [off, off + bytes) of the tab's device buffer */
+    size_t off, bytes;
+    int n_ops, n_bar;
+    unsigned rec0, shm;
+    /* LAUNCH */
+    CUfunction fn;
+    unsigned g[3], b[3], lshm;
+    unsigned char *args;   /* packed values */
+    void *argp[FC_MK_MAX_PAR];
+} fc_mk_item;
+
+enum { FC_MK_ITEM_MK = 1, FC_MK_ITEM_LAUNCH = 2 };
 
 struct fc_mk_rec {
     fc_cuda_ctx *ctx;
     const char *failed;   /* first reason the recording cannot be replayed; NULL = fine */
-    unsigned char *tab;   /* records: fc_mk_op header + packed arguments each */
-    size_t n_tab, cap_tab, last;   /* last: offset of the last record */
-    int n_ops;
-    unsigned max_shm;
+    unsigned char *tab;   /* every MK item's records, each item padded by FC_MK_REC_MAX */
+    size_t n_tab, cap_tab, last;   /* last: offset of the last record of the open MK item */
+    fc_mk_item *items;
+    size_t n_items, cap_items;
+    int open;   /* the last item is an MK item still taking ops */
+    int group, group_ops;   /* inside fc_megak_group_begin/end; ops recorded in it so far */
 };
 
 struct fc_mk_state {
@@ -59,16 +202,121 @@ struct fc_mk_state {
     int refused_logged;
     fc_megak_cfg cfg;
     struct fc_mk_rec rec;
+    fc_mk_fn *map;
+    int n_map, cap_map, mapped_mods;
+    int body_ok[FC_MK_BODY_COUNT];   /* registered body found and checked against its PTX */
 };
 
 struct fc_megak_tab {
     fc_cuda_ctx *ctx;
     CUdeviceptr tab;
-    int n_ops, n_bar;
-    unsigned rec0;   /* bytes of the first record */
-    unsigned shm;
     size_t bytes;
+    fc_mk_item *items;
+    int n_items;
+    int n_ops, n_bar, n_launch;
+    unsigned shm;   /* largest dynamic shared bytes of any MK item */
 };
+
+static void fc_mk_map_module(fc_mk_state *st, const char *stem, CUmodule mod, const char *ptx)
+{
+    for (const char *p = ptx; (p = strstr(p, ".entry ")) != NULL;) {
+        p += 7;
+        const char *nb = p, *ne = p;
+        while (*ne && *ne != '(' && *ne != '\n' && *ne != ' ')
+            ne++;
+        const char *open = strchr(ne, '(');
+        const char *close = open ? strchr(open, ')') : NULL;
+        if (!open || !close || (size_t)(ne - nb) >= sizeof(st->map[0].name))
+            continue;
+        if (st->n_map == st->cap_map) {
+            int cap = st->cap_map ? 2 * st->cap_map : 512;
+            fc_mk_fn *m = (fc_mk_fn *)realloc(st->map, (size_t)cap * sizeof(*m));
+            if (!m)
+                return;
+            st->map = m;
+            st->cap_map = cap;
+        }
+        fc_mk_fn *f = &st->map[st->n_map];
+        memset(f, 0, sizeof(*f));
+        memcpy(f->name, nb, (size_t)(ne - nb));
+        f->stem = stem;
+        int ok = 1;
+        for (const char *q = open + 1; q < close && ok;) {
+            const char *d = strstr(q, ".param");
+            if (!d || d >= close)
+                break;
+            const char *de = d + 6;
+            while (de < close && *de != ',')
+                de++;
+            unsigned sz = 0, al = 0;
+            if (f->n_par == FC_MK_MAX_PAR || !fc_mk_ptx_param(d + 6, de, &sz, &al))
+                ok = 0;
+            else {
+                f->size[f->n_par] = (unsigned short)sz;
+                f->align[f->n_par] = (unsigned short)al;
+                f->n_par++;
+            }
+            q = de;
+        }
+        p = close;
+        if (!ok || p_cuModuleGetFunction(&f->fn, mod, f->name) != CUDA_SUCCESS || !f->fn)
+            continue;
+        for (int b = 1; b < FC_MK_BODY_COUNT; b++)
+            if (!strcmp(fc_mk_reg[b].entry, f->name) && !strcmp(fc_mk_reg[b].stem, stem))
+                f->body = b;
+        st->n_map++;
+    }
+}
+
+/* Map every module ctx has loaded (again, if one was loaded since: moe_q80h is lazy), and
+ * check each registered body against its entry's parameters. ctx current. */
+static void fc_mk_map_build(fc_cuda_ctx *ctx, fc_mk_state *st)
+{
+    const char *stem[24], *ptx[24];
+    CUmodule mod[24];
+    const int n = fc_mk_modules(ctx, stem, mod, ptx, 24);
+    if (n == st->mapped_mods)
+        return;
+    st->n_map = 0;
+    for (int i = 0; i < n; i++)
+        fc_mk_map_module(st, stem[i], mod[i], ptx[i]);
+    st->mapped_mods = n;
+    for (int b = 1; b < FC_MK_BODY_COUNT; b++) {
+        const fc_mk_reg_entry *r = &fc_mk_reg[b];
+        st->body_ok[b] = 0;
+        if (!strcmp(r->stem, "megak_interp")) {   /* the interpreter's own ops */
+            st->body_ok[b] = 1;
+            continue;
+        }
+        int found = 0;
+        for (int i = 0; i < st->n_map; i++) {
+            fc_mk_fn *f = &st->map[i];
+            if (f->body != b)
+                continue;
+            found = 1;
+            int ok = f->n_par == r->n_par;
+            for (int k = 0; ok && k < r->n_par; k++)
+                ok = !r->size[k] || r->size[k] == f->size[k];
+            if (!ok) {
+                fprintf(stderr, "[fc_megak] %s: registered parameters differ from its PTX; "
+                                "it replays as a launch\n", r->entry);
+                f->body = 0;
+            }
+            st->body_ok[b] = ok;
+        }
+        if (!found && getenv("FC_MEGAK_VERBOSE"))
+            fprintf(stderr, "[fc_megak] %s (%s) not loaded on this context\n", r->entry,
+                    r->stem);
+    }
+}
+
+static const fc_mk_fn *fc_mk_map_find(fc_mk_state *st, CUfunction f)
+{
+    for (int i = 0; i < st->n_map; i++)
+        if (st->map[i].fn == f)
+            return &st->map[i];
+    return NULL;
+}
 
 /* ---------------------------------------------------------------------------------------
  * Record mode hooks (declared ahead of fc_cuda.c's wrappers)
@@ -80,17 +328,6 @@ static CUresult fc_mk_rec_refuse(const char *why)
     if (!r->failed)
         r->failed = why;
     return CUDA_ERROR_STREAM_CAPTURE_UNSUPPORTED;
-}
-
-static int fc_mk_body_of(const fc_cuda_ctx *ctx, CUfunction f)
-{
-    if (!f)
-        return 0;
-    if (f == ctx->kern_add)
-        return FC_MK_BODY_ADD;
-    if (f == ctx->kern_matvec_q80)
-        return FC_MK_BODY_MATVEC_Q80;
-    return 0;
 }
 
 static int fc_mk_grow(void **p, size_t *cap, size_t need, size_t unit)
@@ -108,62 +345,175 @@ static int fc_mk_grow(void **p, size_t *cap, size_t need, size_t unit)
     return 0;
 }
 
-static CUresult fc_mk_rec_launch(CUfunction f, unsigned gx, unsigned gy, unsigned gz,
-                                 unsigned bx, unsigned by, unsigned bz, unsigned shm,
-                                 CUstream st, void **args, void **extra)
+static fc_mk_item *fc_mk_item_new(struct fc_mk_rec *r, int kind)
 {
-    struct fc_mk_rec *r = fc_mk_rec_cur;
-    if (r->failed)
-        return CUDA_SUCCESS;   /* already unrecordable: the caller re-issues everything */
-    if (st != r->ctx->stream)
-        return fc_mk_rec_refuse("launch on another stream");
-    if (extra || !args)
-        return fc_mk_rec_refuse("launch with extra parameters");
-    const int body = fc_mk_body_of(r->ctx, f);
-    if (!body)
-        return fc_mk_rec_refuse("kernel without a megakernel body");
-    if (by != 1 || bz != 1 || bx > FC_MK_THREADS || !gx || !gy || !gz)
-        return fc_mk_rec_refuse("block shape the megakernel cannot run");
-    if (fc_mk_bodies[body].sync && bx != FC_MK_THREADS)
-        return fc_mk_rec_refuse("synchronising body at another block size");
-    if (body == FC_MK_BODY_MATVEC_Q80 && (gy != 1 || gz != 1))
-        return fc_mk_rec_refuse("matvec_q80 grid with columns");
+    if (fc_mk_grow((void **)&r->items, &r->cap_items, r->n_items + 1, sizeof(fc_mk_item)) != 0)
+        return NULL;
+    fc_mk_item *it = &r->items[r->n_items++];
+    memset(it, 0, sizeof(*it));
+    it->kind = kind;
+    return it;
+}
 
-    size_t end = sizeof(fc_mk_op);
-    for (int i = 0; fc_mk_bodies[body].size[i]; i++) {
-        size_t sz = (size_t)fc_mk_bodies[body].size[i];
-        end = ((end + sz - 1) & ~(sz - 1)) + sz;
+/* Close the open MK item: its last op needs no barrier (the launch's end orders it), and the
+ * table is padded by one record (the megakernel prefetches FC_MK_REC_MAX bytes past every
+ * record). */
+static int fc_mk_close(struct fc_mk_rec *r)
+{
+    if (!r->open)
+        return 0;
+    r->open = 0;
+    fc_mk_item *it = &r->items[r->n_items - 1];
+    fc_mk_op last;
+    memcpy(&last, r->tab + r->last, sizeof(last));
+    if (last.flags & FC_MK_OP_BARRIER) {
+        last.flags &= ~FC_MK_OP_BARRIER;
+        it->n_bar--;
     }
-    end = (end + 15) & ~(size_t)15;
+    memcpy(r->tab + r->last, &last, sizeof(last));
+    if (fc_mk_grow((void **)&r->tab, &r->cap_tab, r->n_tab + FC_MK_REC_MAX, 1) != 0)
+        return -1;
+    memset(r->tab + r->n_tab, 0, FC_MK_REC_MAX);
+    r->n_tab += FC_MK_REC_MAX;
+    it->bytes = r->n_tab - it->off;
+    return 0;
+}
+
+/* Append one op (body, grid, block threads, dynamic shared bytes, packed arguments) to the
+ * open MK item, opening one if needed. */
+static CUresult fc_mk_rec_op(struct fc_mk_rec *r, int body, unsigned gx, unsigned gy,
+                             unsigned gz, unsigned bd, unsigned shm, const unsigned char *args,
+                             size_t n_args)
+{
+    const size_t end = (sizeof(fc_mk_op) + n_args + 15) & ~(size_t)15;
     if (end > FC_MK_REC_MAX)
-        return fc_mk_rec_refuse("arguments larger than a record");
+        return 1;   /* caller replays it as a launch */
+    if (!r->open) {
+        fc_mk_item *it = fc_mk_item_new(r, FC_MK_ITEM_MK);
+        if (!it)
+            return fc_mk_rec_refuse("out of host memory");
+        it->off = r->n_tab;
+        r->open = 1;
+        r->group_ops = 0;
+    }
+    fc_mk_item *it = &r->items[r->n_items - 1];
     if (fc_mk_grow((void **)&r->tab, &r->cap_tab, r->n_tab + end, 1) != 0)
         return fc_mk_rec_refuse("out of host memory");
+    if (r->group && r->group_ops > 0) {
+        /* an independent group: no barrier between its ops */
+        fc_mk_op prev;
+        memcpy(&prev, r->tab + r->last, sizeof(prev));
+        if (prev.flags & FC_MK_OP_BARRIER) {
+            prev.flags &= ~FC_MK_OP_BARRIER;
+            it->n_bar--;
+        }
+        memcpy(r->tab + r->last, &prev, sizeof(prev));
+    }
     unsigned char *rec = r->tab + r->n_tab;
     memset(rec, 0, end);
-    size_t at = sizeof(fc_mk_op);
-    for (int i = 0; fc_mk_bodies[body].size[i]; i++) {
-        size_t sz = (size_t)fc_mk_bodies[body].size[i];
-        at = (at + sz - 1) & ~(sz - 1);
-        memcpy(rec + at, args[i], sz);
-        at += sz;
-    }
+    memcpy(rec + sizeof(fc_mk_op), args, n_args);
     fc_mk_op op;
     op.body = (unsigned)body;
     op.flags = r->ctx->mk->cfg.drop_barriers ? 0u : FC_MK_OP_BARRIER;
     op.gx = gx;
     op.gy = gy;
     op.gz = gz;
-    op.bd = bx;
+    op.bd = bd;
     op.shm = shm;
     op.size = (unsigned)end;
     memcpy(rec, &op, sizeof(op));
     r->last = r->n_tab;
     r->n_tab += end;
-    r->n_ops++;
-    if (shm > r->max_shm)
-        r->max_shm = shm;
+    it->n_ops++;
+    it->n_bar += (op.flags & FC_MK_OP_BARRIER) != 0;
+    if (shm > it->shm)
+        it->shm = shm;
+    if (r->group)
+        r->group_ops++;
     return CUDA_SUCCESS;
+}
+
+static CUresult fc_mk_rec_launch(CUfunction f, unsigned gx, unsigned gy, unsigned gz,
+                                 unsigned bx, unsigned by, unsigned bz, unsigned shm,
+                                 CUstream stream, void **args, void **extra)
+{
+    struct fc_mk_rec *r = fc_mk_rec_cur;
+    if (r->failed)
+        return CUDA_SUCCESS;   /* already unrecordable: the caller re-issues everything */
+    fc_mk_state *st = r->ctx->mk;
+    if (stream != r->ctx->stream)
+        return fc_mk_rec_refuse("launch on another stream");
+    if (extra || !args)
+        return fc_mk_rec_refuse("launch with extra parameters");
+    const fc_mk_fn *fn = fc_mk_map_find(st, f);
+    if (!fn) {
+        fc_mk_map_build(r->ctx, st);   /* a module loaded since the map was built */
+        fn = fc_mk_map_find(st, f);
+    }
+    if (!fn)
+        return fc_mk_rec_refuse("kernel not in any loaded module");
+    unsigned char packed[1024];
+    size_t at = 0;
+    unsigned off[FC_MK_MAX_PAR];
+    for (int i = 0; i < fn->n_par; i++) {
+        at = (at + fn->align[i] - 1) & ~((size_t)fn->align[i] - 1);
+        if (at + fn->size[i] > sizeof(packed))
+            return fc_mk_rec_refuse("arguments too large");
+        memcpy(packed + at, args[i], fn->size[i]);
+        off[i] = (unsigned)at;
+        at += fn->size[i];
+    }
+    const int body = fn->body && st->body_ok[fn->body] ? fn->body : 0;
+    const int shape_ok = by == 1 && bz == 1 && bx >= 1 && bx <= FC_MK_THREADS &&
+                         (!fc_mk_reg[body].sync || bx % 32 == 0) && gx && gy && gz;
+    if (body && shape_ok && !st->cfg.no_bodies) {
+        CUresult rc = fc_mk_rec_op(r, body, gx, gy, gz, bx, shm, packed, at);
+        if (rc != 1)
+            return rc;
+    }
+    /* replay as a launch */
+    if (fc_mk_close(r) != 0)
+        return fc_mk_rec_refuse("out of host memory");
+    fc_mk_item *it = fc_mk_item_new(r, FC_MK_ITEM_LAUNCH);
+    if (!it || !(it->args = (unsigned char *)malloc(at ? at : 1)))
+        return fc_mk_rec_refuse("out of host memory");
+    memcpy(it->args, packed, at);
+    for (int i = 0; i < fn->n_par; i++)
+        it->argp[i] = it->args + off[i];
+    it->fn = f;
+    it->g[0] = gx;
+    it->g[1] = gy;
+    it->g[2] = gz;
+    it->b[0] = bx;
+    it->b[1] = by;
+    it->b[2] = bz;
+    it->lshm = shm;
+    return CUDA_SUCCESS;
+}
+
+/* A device-to-device copy on the recording context's stream: the copy op. */
+static CUresult fc_mk_rec_copy(CUdeviceptr d, CUdeviceptr s, size_t n, CUstream stream)
+{
+    struct fc_mk_rec *r = fc_mk_rec_cur;
+    if (r->failed)
+        return CUDA_SUCCESS;
+    if (stream != r->ctx->stream)
+        return fc_mk_rec_refuse("device copy on another stream");
+    if (!n)
+        return CUDA_SUCCESS;
+    unsigned char packed[24];
+    const unsigned long long nn = (unsigned long long)n;
+    memcpy(packed, &s, 8);
+    memcpy(packed + 8, &d, 8);
+    memcpy(packed + 16, &nn, 8);
+    unsigned long long units = (nn + 15) / 16;
+    unsigned vb = (unsigned)((units + FC_MK_THREADS - 1) / FC_MK_THREADS);
+    if (vb > FC_MK_COPY_MAX_VB)
+        vb = FC_MK_COPY_MAX_VB;
+    if (vb < 1)
+        vb = 1;
+    CUresult rc = fc_mk_rec_op(r, FC_MK_BODY_MK_COPY, vb, 1, 1, FC_MK_THREADS, 0, packed, 24);
+    return rc == 1 ? fc_mk_rec_refuse("copy op") : rc;
 }
 
 /* ---------------------------------------------------------------------------------------
@@ -232,11 +582,19 @@ static fc_mk_state *fc_mk_state_get(fc_cuda_ctx *ctx)
                                     ctx->device) == CUDA_SUCCESS &&
              p_cuMemAlloc(&st->sync, sizeof(fc_mk_sync)) == CUDA_SUCCESS &&
              p_cuMemcpyHtoD(st->sync, &zero, sizeof(zero)) == CUDA_SUCCESS;
+    if (ok)
+        fc_mk_map_build(ctx, st);
     fc_ctx_leave();
     if (!ok)
         fprintf(stderr, "[fc_megak] megakernel unavailable on device %d\n", ctx->device_id);
     st->ok = ok;
     return ok ? st : NULL;
+}
+
+static void fc_mk_items_free(fc_mk_item *items, size_t n)
+{
+    for (size_t i = 0; i < n; i++)
+        free(items[i].args);
 }
 
 static void fc_mk_state_free(fc_cuda_ctx *ctx)
@@ -248,7 +606,10 @@ static void fc_mk_state_free(fc_cuda_ctx *ctx)
         p_cuMemFree(st->sync);
     if (st->mod && p_cuModuleUnload)
         p_cuModuleUnload(st->mod);
+    fc_mk_items_free(st->rec.items, st->rec.n_items);
+    free(st->rec.items);
     free(st->rec.tab);
+    free(st->map);
     free(st);
     ctx->mk = NULL;
 }
@@ -282,6 +643,17 @@ void fc_megak_get_config_ctx(fc_cuda_ctx *ctx, fc_megak_cfg *cfg)
         *cfg = st ? st->cfg : (fc_megak_cfg){ 0 };
 }
 
+int fc_megak_has_body_ctx(fc_cuda_ctx *ctx, const char *entry)
+{
+    fc_mk_state *st = fc_cuda_ctx_available(ctx) ? fc_mk_state_get(ctx) : NULL;
+    if (!st || !entry)
+        return 0;
+    for (int b = 1; b < FC_MK_BODY_COUNT; b++)
+        if (!strcmp(fc_mk_reg[b].entry, entry))
+            return st->body_ok[b];
+    return 0;
+}
+
 /* ---------------------------------------------------------------------------------------
  * Recording
  * ------------------------------------------------------------------------------------- */
@@ -291,14 +663,37 @@ int fc_megak_record_begin(fc_cuda_ctx *ctx)
     fc_mk_state *st = fc_cuda_ctx_available(ctx) ? fc_mk_state_get(ctx) : NULL;
     if (!st || fc_mk_rec_cur)
         return -1;
+    if (fc_ctx_enter(ctx) == 0) {
+        fc_mk_map_build(ctx, st);
+        fc_ctx_leave();
+    }
     struct fc_mk_rec *r = &st->rec;
+    fc_mk_items_free(r->items, r->n_items);
     r->ctx = ctx;
     r->failed = NULL;
-    r->n_ops = 0;
     r->n_tab = 0;
-    r->max_shm = 0;
+    r->n_items = 0;
+    r->open = 0;
+    r->group = 0;
+    r->group_ops = 0;
     fc_mk_rec_cur = r;
     return 0;
+}
+
+void fc_megak_group_begin(fc_cuda_ctx *ctx)
+{
+    struct fc_mk_rec *r = fc_mk_rec_cur;
+    if (r && r->ctx == ctx) {
+        r->group = 1;
+        r->group_ops = 0;
+    }
+}
+
+void fc_megak_group_end(fc_cuda_ctx *ctx)
+{
+    struct fc_mk_rec *r = fc_mk_rec_cur;
+    if (r && r->ctx == ctx)
+        r->group = 0;
 }
 
 fc_megak_tab *fc_megak_record_end(fc_cuda_ctx *ctx)
@@ -307,49 +702,53 @@ fc_megak_tab *fc_megak_record_end(fc_cuda_ctx *ctx)
     if (!r || r->ctx != ctx)
         return NULL;
     fc_mk_rec_cur = NULL;
-    if (r->failed || r->n_ops == 0) {
+    if (!r->failed && fc_mk_close(r) != 0)
+        r->failed = "out of host memory";
+    if (r->failed || r->n_items == 0) {
         if (r->failed && getenv("FC_MEGAK_VERBOSE"))
             fprintf(stderr, "[fc_megak] recording not replayable: %s\n", r->failed);
         return NULL;
     }
-    /* the launch's end orders the last op */
-    fc_mk_op last;
-    memcpy(&last, r->tab + r->last, sizeof(last));
-    last.flags &= ~FC_MK_OP_BARRIER;
-    memcpy(r->tab + r->last, &last, sizeof(last));
-    int n_bar = 0;
-    for (size_t off = 0; off < r->n_tab;) {
-        fc_mk_op op;
-        memcpy(&op, r->tab + off, sizeof(op));
-        n_bar += (op.flags & FC_MK_OP_BARRIER) != 0;
-        off += op.size;
-    }
-    /* padded by one record: the megakernel prefetches FC_MK_REC_MAX bytes past every record */
-    if (fc_mk_grow((void **)&r->tab, &r->cap_tab, r->n_tab + FC_MK_REC_MAX, 1) != 0)
-        return NULL;
-    memset(r->tab + r->n_tab, 0, FC_MK_REC_MAX);
-    const size_t bytes = r->n_tab + FC_MK_REC_MAX;
     fc_megak_tab *t = (fc_megak_tab *)calloc(1, sizeof(*t));
     if (!t)
         return NULL;
-    if (fc_ctx_enter(ctx) != 0) {
+    t->ctx = ctx;
+    t->items = (fc_mk_item *)malloc(r->n_items * sizeof(fc_mk_item));
+    if (!t->items) {
         free(t);
         return NULL;
     }
-    int ok = p_cuMemAlloc(&t->tab, bytes) == CUDA_SUCCESS &&
-             p_cuMemcpyHtoD(t->tab, r->tab, bytes) == CUDA_SUCCESS;
-    fc_ctx_leave();
-    fc_mk_op first;
-    memcpy(&first, r->tab, sizeof(first));
-    t->ctx = ctx;
-    t->n_ops = r->n_ops;
-    t->n_bar = n_bar;
-    t->rec0 = first.size;
-    t->shm = r->max_shm;
-    t->bytes = bytes;
-    if (!ok) {
-        fc_megak_tab_free(t);
-        return NULL;
+    /* the items (and their argument copies) move to the tab */
+    memcpy(t->items, r->items, r->n_items * sizeof(fc_mk_item));
+    t->n_items = (int)r->n_items;
+    r->n_items = 0;
+    for (int i = 0; i < t->n_items; i++) {
+        fc_mk_item *it = &t->items[i];
+        if (it->kind == FC_MK_ITEM_MK) {
+            fc_mk_op first;
+            memcpy(&first, r->tab + it->off, sizeof(first));
+            it->rec0 = first.size;
+            t->n_ops += it->n_ops;
+            t->n_bar += it->n_bar;
+            if (it->shm > t->shm)
+                t->shm = it->shm;
+        } else {
+            t->n_launch++;
+        }
+    }
+    t->bytes = r->n_tab;
+    if (t->bytes) {
+        if (fc_ctx_enter(ctx) != 0) {
+            fc_megak_tab_free(t);
+            return NULL;
+        }
+        int ok = p_cuMemAlloc(&t->tab, t->bytes) == CUDA_SUCCESS &&
+                 p_cuMemcpyHtoD(t->tab, r->tab, t->bytes) == CUDA_SUCCESS;
+        fc_ctx_leave();
+        if (!ok) {
+            fc_megak_tab_free(t);
+            return NULL;
+        }
     }
     return t;
 }
@@ -362,11 +761,15 @@ void fc_megak_tab_free(fc_megak_tab *t)
         p_cuMemFree(t->tab);
         fc_ctx_leave();
     }
+    fc_mk_items_free(t->items, (size_t)t->n_items);
+    free(t->items);
     free(t);
 }
 
 int fc_megak_tab_ops(const fc_megak_tab *t) { return t ? t->n_ops : 0; }
 int fc_megak_tab_barriers(const fc_megak_tab *t) { return t ? t->n_bar : 0; }
+int fc_megak_tab_launches(const fc_megak_tab *t) { return t ? t->n_launch : 0; }
+int fc_megak_tab_runs(const fc_megak_tab *t) { return t ? t->n_items - t->n_launch : 0; }
 size_t fc_megak_tab_bytes(const fc_megak_tab *t) { return t ? t->bytes : 0; }
 
 /* ---------------------------------------------------------------------------------------
@@ -412,8 +815,8 @@ int fc_megak_launch(fc_megak_tab *t)
         return -1;
     const int resident = fc_mk_blocks_per_sm(st, bar, t->shm) * st->sms;
     const int grid = st->cfg.grid > 0 ? st->cfg.grid : resident;
-    if (grid < 1 || grid > resident || grid > FC_MK_MAX_GRID ||
-        st->cfg.extra_arrivals < 0 || st->cfg.extra_arrivals > 8) {
+    if (t->n_ops && (grid < 1 || grid > resident || grid > FC_MK_MAX_GRID ||
+                     st->cfg.extra_arrivals < 0 || st->cfg.extra_arrivals > 8)) {
         fc_ctx_leave();
         if (!st->refused_logged++)
             fprintf(stderr, "[fc_megak] launch refused: grid %d, %d resident\n", grid, resident);
@@ -429,18 +832,27 @@ int fc_megak_launch(fc_megak_tab *t)
         }
         st->need_reset = 0;
     }
-    unsigned base = st->epoch;
     unsigned extra = (unsigned)st->cfg.extra_arrivals;
     long long budget = st->cfg.spin_clocks > 0 ? st->cfg.spin_clocks : FC_MK_DEFAULT_SPIN_CLOCKS;
-    int n_ops = t->n_ops;
-    void *args[] = { &t->tab, &n_ops, &t->rec0, &st->sync, &base, &extra, &budget };
-    CUresult err = fcw_cuLaunchKernel(st->fn[bar], (unsigned)grid, 1, 1, FC_MK_THREADS, 1, 1,
-                                      t->shm, ctx->stream, args, NULL);
+    CUresult err = CUDA_SUCCESS;
+    for (int i = 0; i < t->n_items && err == CUDA_SUCCESS; i++) {
+        fc_mk_item *it = &t->items[i];
+        if (it->kind == FC_MK_ITEM_LAUNCH) {
+            err = fcw_cuLaunchKernel(it->fn, it->g[0], it->g[1], it->g[2], it->b[0], it->b[1],
+                                     it->b[2], it->lshm, ctx->stream, it->argp, NULL);
+            continue;
+        }
+        CUdeviceptr tab = t->tab + it->off;
+        unsigned base = st->epoch;
+        int n_ops = it->n_ops;
+        void *args[] = { &tab, &n_ops, &it->rec0, &st->sync, &base, &extra, &budget };
+        err = fcw_cuLaunchKernel(st->fn[bar], (unsigned)grid, 1, 1, FC_MK_THREADS, 1, 1,
+                                 t->shm, ctx->stream, args, NULL);
+        if (err == CUDA_SUCCESS)
+            st->epoch = base + (unsigned)it->n_bar;
+    }
     fc_ctx_leave();
-    if (err != CUDA_SUCCESS)
-        return -1;
-    st->epoch = base + (unsigned)t->n_bar;
-    return 0;
+    return err == CUDA_SUCCESS ? 0 : -1;
 }
 
 int fc_megak_check(fc_cuda_ctx *ctx)

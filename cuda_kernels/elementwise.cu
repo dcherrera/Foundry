@@ -12,24 +12,24 @@
  *   - Max 1024 threads per block, 48 KB shared memory per SM
  */
 
-#include "megak_body.cuh"
+/* A peer wait past its bound: trap (the launch fails). The megakernel build stops the wait
+ * and sets its abort word instead (megak_prelude.cuh). */
+#ifndef FC_XCHG_TIMEOUT
+#define FC_XCHG_TIMEOUT() asm volatile("trap;")
+#endif
 
 extern "C" {
 
+/* FC_MK_REG(fc_add, NOSYNC, const float *a, const float *b, float *out, int n) */
 /* out[i] = a[i] + b[i] */
-__device__ __forceinline__ void fc_add_body(const float *a, const float *b, float *out, int n,
-                                            const fc_vb &v) {
-    int idx = v.x * v.bd + threadIdx.x;
+__global__ void fc_add(const float *a, const float *b, float *out, int n) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
     if (idx < n) {
         out[idx] = a[idx] + b[idx];
     }
 }
 
-#ifndef FC_MK_BODIES_ONLY
-__global__ void fc_add(const float *a, const float *b, float *out, int n) {
-    fc_add_body(a, b, out, n, fc_vb_hw());
-}
-
+/* FC_MK_REG(fc_mul, NOSYNC, const float *a, const float *b, float *out, int n) */
 /* out[i] = a[i] * b[i] */
 __global__ void fc_mul(const float *a, const float *b, float *out, int n) {
     int idx = blockIdx.x * blockDim.x + threadIdx.x;
@@ -52,6 +52,8 @@ __global__ void fc_silu(const float *x, float *out, int n) {
  * a peer die's memory (unified addressing, peer access enabled), so a cross-die copy
  * is a PULL by the reader's SMs. A CUDA graph captures it as a kernel node that stays
  * on this die, unlike a memcpy node, which the graph issues from its launching die. */
+/* FC_MK_REG(fc_copy_2d, NOSYNC, const uint4 *src, uint4 *dst, int width16, int src_pitch16,
+ *           int dst_pitch16) */
 __global__ void fc_copy_2d(const uint4 *src, uint4 *dst, int width16, int src_pitch16,
                            int dst_pitch16) {
     const uint4 *s = src + (size_t)blockIdx.y * src_pitch16;
@@ -74,6 +76,9 @@ __global__ void fc_copy_2d(const uint4 *src, uint4 *dst, int width16, int src_pi
  * its next sig for this slot only after this launch's pull of its source (its stream
  * order), so a source may be rewritten once the next exchange's wait has passed. A wait
  * longer than ~2^31 clocks traps (the launch fails; nothing is silently wrong). */
+/* FC_MK_REG(fc_xchg_2d, SYNC, const uint4 *own, const uint4 *peer, uint4 *dst, int width16,
+ *           int src_pitch16, int dst_pitch16, int own_off16, int peer_off16,
+ *           unsigned int *sync, const unsigned int *peer_sig) */
 __global__ void fc_xchg_2d(const uint4 *own, const uint4 *peer, uint4 *dst, int width16,
                            int src_pitch16, int dst_pitch16, int own_off16, int peer_off16,
                            unsigned int *sync, const unsigned int *peer_sig) {
@@ -90,7 +95,7 @@ __global__ void fc_xchg_2d(const uint4 *own, const uint4 *peer, uint4 *dst, int 
             long long t0 = clock64();
             while ((int)(*ps - target) < 0)
                 if (clock64() - t0 > (1LL << 31))
-                    asm volatile("trap;");
+                    FC_XCHG_TIMEOUT();
             __threadfence();
         }
         __syncthreads();
@@ -110,7 +115,5 @@ __global__ void fc_xchg_2d(const uint4 *own, const uint4 *peer, uint4 *dst, int 
         }
     }
 }
-
-#endif /* FC_MK_BODIES_ONLY */
 
 } /* extern "C" */

@@ -84,6 +84,8 @@ __device__ __forceinline__ float fc_ssm_silu(float x) {
  * Block: state_size threads (= S = 128), one thread per i.
  * Shared mem: blockDim.x * sizeof(float) (reduction scratch).
  */
+/* FC_MK_REG(fc_ssm_recurrence, SYNC, float *s, const float *q, const float *k, const float *v,
+ *           const float *g, const float *beta, float *y, int state_size, float scale) */
 __global__ void fc_ssm_recurrence(float *s, const float *q, const float *k,
                                   const float *v, const float *g,
                                   const float *beta, float *y,
@@ -161,6 +163,8 @@ __global__ void fc_ssm_recurrence(float *s, const float *q, const float *k,
  * Grid:  ceil(conv_dim / blockDim.x) blocks.
  * Block: 256 threads. No shared memory.
  */
+/* FC_MK_REG(fc_ssm_conv1d_silu, NOSYNC, const float *qkv, const float *weight,
+ *           float *conv_state, float *out, int conv_dim, int conv_kernel) */
 __global__ void fc_ssm_conv1d_silu(const float *qkv, const float *weight,
                                    float *conv_state, float *out,
                                    int conv_dim, int conv_kernel) {
@@ -251,6 +255,8 @@ __global__ void fc_ssm_gated_norm(const float *y, const float *weight,
  * arguments as fc_ssm_gated_norm plus the flag. fc_ssm_gated_norm itself is
  * left as it was so the Qwen3.6 module keeps its exact PTX.
  */
+/* FC_MK_REG(fc_ssm_gated_norm_gate, SYNC, const float *y, const float *weight, const float *z,
+ *           float *gated, int state_size, float eps, int gate_sigmoid) */
 __global__ void fc_ssm_gated_norm_gate(const float *y, const float *weight,
                                        const float *z, float *gated,
                                        int state_size, float eps,
@@ -295,6 +301,7 @@ __global__ void fc_ssm_gated_norm_gate(const float *y, const float *weight,
 
 /* Per-element sigmoid, in place: x = 1/(1+exp(-x)). One thread per element.
  * Replaces the host-side beta = sigmoid(beta). */
+/* FC_MK_REG(fc_sigmoid, NOSYNC, float *x, int n) */
 __global__ void fc_sigmoid(float *x, int n) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n)
@@ -304,6 +311,8 @@ __global__ void fc_sigmoid(float *x, int n) {
 /* GDA decay gate: g[h] = ssm_a[h] * softplus(alpha[h] + ssm_dt[h]), per V-head.
  * softplus(v) = v>20 ? v : log1p(exp(v)); ssm_a = -exp(A_log) (pre-baked host
  * side). One thread per head. Replaces the 3x D2H + CPU + H2D decay-gate glue. */
+/* FC_MK_REG(fc_ssm_decay_gate, NOSYNC, const float *alpha, const float *ssm_dt,
+ *           const float *ssm_a, float *g, int n) */
 __global__ void fc_ssm_decay_gate(const float *alpha, const float *ssm_dt,
                                   const float *ssm_a, float *g, int n) {
     int h = blockIdx.x * blockDim.x + threadIdx.x;
@@ -319,6 +328,8 @@ __global__ void fc_ssm_decay_gate(const float *alpha, const float *ssm_dt,
  * [q key_dim | k key_dim | v val_dim]; this handles q,k only (v is a straight
  * copy done by the launcher). One block per K-head, blockDim.x == S, shared mem
  * [2*S]. L2-norm matches gpu_l2_norm: x / max(sqrt(sum x^2), eps). */
+/* FC_MK_REG(fc_ssm_qknorm_gqa, SYNC, const float *conv_out, float *qg, float *kg,
+ *           int n_k_heads, int kv_groups, int S, int key_dim, float eps) */
 __global__ void fc_ssm_qknorm_gqa(const float *conv_out, float *qg, float *kg,
                                   int n_k_heads, int kv_groups, int S,
                                   int key_dim, float eps) {
@@ -1268,6 +1279,8 @@ __global__ void fc_ssm_gdn_step_slots_warp8(float *s, const float *q,
 /* Decay gate over n positions: g[t][h] = ssm_a[h] * softplus(alpha[t][h] +
  * ssm_dt[h]). One thread per (t, h); n_heads gives the per-position head
  * count for the broadcast vectors. total = n * n_heads. */
+/* FC_MK_REG(fc_ssm_decay_gate_nx, NOSYNC, const float *alpha, const float *ssm_dt,
+ *           const float *ssm_a, float *g, int n_heads, int total) */
 __global__ void fc_ssm_decay_gate_nx(const float *alpha, const float *ssm_dt,
                                      const float *ssm_a, float *g,
                                      int n_heads, int total) {
@@ -1283,6 +1296,8 @@ __global__ void fc_ssm_decay_gate_nx(const float *alpha, const float *ssm_dt,
 /* q/k L2-norm + GQA repeat over n positions (grid.y = position), with the v
  * passthrough folded in (each block copies its val_dim / n_k_heads slice of
  * v — a plain copy, no fp math, replacing the launcher's DtoD). */
+/* FC_MK_REG(fc_ssm_qknorm_gqa_nx, SYNC, const float *conv_out, float *qg, float *kg, float *vg,
+ *           int n_k_heads, int kv_groups, int S, int key_dim, int val_dim, float eps) */
 __global__ void fc_ssm_qknorm_gqa_nx(const float *conv_out, float *qg,
                                      float *kg, float *vg, int n_k_heads,
                                      int kv_groups, int S, int key_dim,

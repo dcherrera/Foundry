@@ -288,8 +288,8 @@ static fc_call_census fc_census;
     do { if (fc_census_on) __atomic_fetch_add(&fc_census.field, (unsigned long long)(v), \
                                               __ATOMIC_RELAXED); } while (0)
 /* Megakernel record mode (fc_megak.c, included at the end of this file): while this thread
- * records a context, its launches become ops of a table instead of running, and host copies,
- * syncs and graph launches fail the recording (the wrappers below return an error and do
+ * records a context, its launches and device copies are recorded instead of running, and host
+ * copies, syncs and graph launches fail the recording (the wrappers below return an error and do
  * nothing; the caller then issues the chain directly, as after a failed graph capture). */
 struct fc_mk_rec;
 static _Thread_local struct fc_mk_rec *fc_mk_rec_cur;
@@ -297,6 +297,7 @@ static CUresult fc_mk_rec_launch(CUfunction f, unsigned gx, unsigned gy, unsigne
                                  unsigned bx, unsigned by, unsigned bz, unsigned shm,
                                  CUstream st, void **args, void **extra);
 static CUresult fc_mk_rec_refuse(const char *why);
+static CUresult fc_mk_rec_copy(CUdeviceptr d, CUdeviceptr s, size_t n, CUstream st);
 static void fc_mk_state_free(fc_cuda_ctx *ctx);
 #define FC_MK_REFUSE_IF_RECORDING(what) \
     do { if (fc_mk_rec_cur) return fc_mk_rec_refuse(what); } while (0)
@@ -340,7 +341,8 @@ static CUresult fcw_cuMemcpyDtoHAsync(void *h, CUdeviceptr d, size_t n, CUstream
 }
 static CUresult fcw_cuMemcpyDtoDAsync(CUdeviceptr d, CUdeviceptr s, size_t n, CUstream st)
 {
-    FC_MK_REFUSE_IF_RECORDING("device copy");
+    if (fc_mk_rec_cur)
+        return fc_mk_rec_copy(d, s, n, st);
     FC_CENSUS_ADD(d2d, 1);
     FC_CENSUS_ADD(d2d_bytes, n);
     return p_cuMemcpyDtoDAsync(d, s, n, st);

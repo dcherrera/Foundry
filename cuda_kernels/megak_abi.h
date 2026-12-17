@@ -11,14 +11,11 @@
 #ifndef FC_MEGAK_ABI_H
 #define FC_MEGAK_ABI_H
 
-/* Body ids. 0 is never a body (an unknown id aborts the megakernel). */
-enum {
-    FC_MK_BODY_ADD = 1,          /* fc_add */
-    FC_MK_BODY_MATVEC_Q80 = 2,   /* fc_matvec_q80 (single column) */
-    FC_MK_BODY_COUNT
-};
+/* Body ids (FC_MK_BODY_*), generated from the FC_MK_REG lines of the kernel files. */
+#include "megak_reg.h"
 
-/* Threads per physical block of the megakernel (every body's launch block size today). */
+/* Threads per physical block of the megakernel. An op launched with fewer runs on the first
+ * bd threads; one launched with more is not recorded as an op (it stays a launch). */
 #define FC_MK_THREADS 256
 /* Largest grid the sync words serve (13 SMs x at most 16 resident blocks). */
 #define FC_MK_MAX_GRID 208
