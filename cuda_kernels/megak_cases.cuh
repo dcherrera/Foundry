@@ -4,7 +4,8 @@
  * (cd cuda_kernels && make megak-gen). */
 /* Inside fc_mk_run's switch: one case per registered entry. fc_mk_a = the record's
  * packed arguments (cuLaunchKernel layout: each at its natural alignment). FC_MK_ONLY = n
- * builds an interpreter with body n alone (the per-body register census). */
+ * builds an interpreter with body n alone (the per-body register census); HEAVY bodies
+ * are in an FC_MK_HEAVY build only. */
 #if !defined(FC_MK_ONLY) || FC_MK_ONLY == 1
 case FC_MK_BODY_ADD: {
     constexpr unsigned fc_mk_o0 = 0;
@@ -117,7 +118,7 @@ case FC_MK_BODY_HC_COMBINE: {
     break;
 }
 #endif
-#if !defined(FC_MK_ONLY) || FC_MK_ONLY == 7
+#if (!defined(FC_MK_ONLY) && defined(FC_MK_HEAVY)) || FC_MK_ONLY == 7
 case FC_MK_BODY_HC_DOWN_NX4_Q8L: {
     constexpr unsigned fc_mk_o0 = 0;
     const float * const Xn = fc_mk_arg<const float *>(fc_mk_a, fc_mk_o0);
@@ -143,7 +144,7 @@ case FC_MK_BODY_HC_DOWN_NX4_Q8L: {
     break;
 }
 #endif
-#if !defined(FC_MK_ONLY) || FC_MK_ONLY == 8
+#if (!defined(FC_MK_ONLY) && defined(FC_MK_HEAVY)) || FC_MK_ONLY == 8
 case FC_MK_BODY_HC_DOWN_Q8L: {
     constexpr unsigned fc_mk_o0 = 0;
     const float * const X = fc_mk_arg<const float *>(fc_mk_a, fc_mk_o0);
@@ -181,7 +182,7 @@ case FC_MK_BODY_HC_DOWN_Q8L: {
     break;
 }
 #endif
-#if !defined(FC_MK_ONLY) || FC_MK_ONLY == 9
+#if (!defined(FC_MK_ONLY) && defined(FC_MK_HEAVY)) || FC_MK_ONLY == 9
 case FC_MK_BODY_HC_NORM: {
     constexpr unsigned fc_mk_o0 = 0;
     const float * const X = fc_mk_arg<const float *>(fc_mk_a, fc_mk_o0);
@@ -434,34 +435,6 @@ case FC_MK_BODY_MOE_GATEUP_Q80: {
 }
 #endif
 #if !defined(FC_MK_ONLY) || FC_MK_ONLY == 21
-case FC_MK_BODY_MOE_GATEUP_Q80_DEDUP: {
-    constexpr unsigned fc_mk_o0 = 0;
-    const unsigned char * const gate_all = fc_mk_arg<const unsigned char *>(fc_mk_a, fc_mk_o0);
-    constexpr unsigned fc_mk_o1 = fc_mk_next<const unsigned char *, const unsigned char *>(fc_mk_o0);
-    const unsigned char * const up_all = fc_mk_arg<const unsigned char *>(fc_mk_a, fc_mk_o1);
-    constexpr unsigned fc_mk_o2 = fc_mk_next<const unsigned char *, const float *>(fc_mk_o1);
-    const float * const x = fc_mk_arg<const float *>(fc_mk_a, fc_mk_o2);
-    constexpr unsigned fc_mk_o3 = fc_mk_next<const float *, const int *>(fc_mk_o2);
-    const int * const ereq = fc_mk_arg<const int *>(fc_mk_a, fc_mk_o3);
-    constexpr unsigned fc_mk_o4 = fc_mk_next<const int *, const int2 *>(fc_mk_o3);
-    const int2 * const wlist = fc_mk_arg<const int2 *>(fc_mk_a, fc_mk_o4);
-    constexpr unsigned fc_mk_o5 = fc_mk_next<const int2 *, float *>(fc_mk_o4);
-    float * const hid = fc_mk_arg<float *>(fc_mk_a, fc_mk_o5);
-    constexpr unsigned fc_mk_o6 = fc_mk_next<float *, int>(fc_mk_o5);
-    int const k = fc_mk_arg<int>(fc_mk_a, fc_mk_o6);
-    constexpr unsigned fc_mk_o7 = fc_mk_next<int, int>(fc_mk_o6);
-    int const ff = fc_mk_arg<int>(fc_mk_a, fc_mk_o7);
-    constexpr unsigned fc_mk_o8 = fc_mk_next<int, int>(fc_mk_o7);
-    int const cols = fc_mk_arg<int>(fc_mk_a, fc_mk_o8);
-    constexpr unsigned fc_mk_o9 = fc_mk_next<int, int>(fc_mk_o8);
-    int const row_stride = fc_mk_arg<int>(fc_mk_a, fc_mk_o9);
-    constexpr unsigned fc_mk_o10 = fc_mk_next<int, int>(fc_mk_o9);
-    int const maxr = fc_mk_arg<int>(fc_mk_a, fc_mk_o10);
-    FC_MK_VB_LOOP(1, fc_moe_gateup_q80_dedup(gate_all, up_all, x, ereq, wlist, hid, k, ff, cols, row_stride, maxr));
-    break;
-}
-#endif
-#if !defined(FC_MK_ONLY) || FC_MK_ONLY == 22
 case FC_MK_BODY_MOE_GATEUP_Q80_NX: {
     constexpr unsigned fc_mk_o0 = 0;
     const unsigned char * const gate_all = fc_mk_arg<const unsigned char *>(fc_mk_a, fc_mk_o0);
@@ -485,7 +458,7 @@ case FC_MK_BODY_MOE_GATEUP_Q80_NX: {
     break;
 }
 #endif
-#if !defined(FC_MK_ONLY) || FC_MK_ONLY == 23
+#if !defined(FC_MK_ONLY) || FC_MK_ONLY == 22
 case FC_MK_BODY_MOE_ROUTER_TOPK_RANK: {
     constexpr unsigned fc_mk_o0 = 0;
     float * const logits = fc_mk_arg<float *>(fc_mk_a, fc_mk_o0);
@@ -503,7 +476,7 @@ case FC_MK_BODY_MOE_ROUTER_TOPK_RANK: {
     break;
 }
 #endif
-#if !defined(FC_MK_ONLY) || FC_MK_ONLY == 24
+#if !defined(FC_MK_ONLY) || FC_MK_ONLY == 23
 case FC_MK_BODY_MOE_SHEXP_DOT_GATE: {
     constexpr unsigned fc_mk_o0 = 0;
     const float * const gate_w = fc_mk_arg<const float *>(fc_mk_a, fc_mk_o0);
@@ -517,7 +490,7 @@ case FC_MK_BODY_MOE_SHEXP_DOT_GATE: {
     break;
 }
 #endif
-#if !defined(FC_MK_ONLY) || FC_MK_ONLY == 25
+#if !defined(FC_MK_ONLY) || FC_MK_ONLY == 24
 case FC_MK_BODY_MOE_SHEXP_DOT_GATE_NX: {
     constexpr unsigned fc_mk_o0 = 0;
     const float * const gate_w = fc_mk_arg<const float *>(fc_mk_a, fc_mk_o0);
@@ -531,7 +504,7 @@ case FC_MK_BODY_MOE_SHEXP_DOT_GATE_NX: {
     break;
 }
 #endif
-#if !defined(FC_MK_ONLY) || FC_MK_ONLY == 26
+#if !defined(FC_MK_ONLY) || FC_MK_ONLY == 25
 case FC_MK_BODY_MOE_SILU_MUL: {
     constexpr unsigned fc_mk_o0 = 0;
     const float * const a = fc_mk_arg<const float *>(fc_mk_a, fc_mk_o0);
@@ -545,7 +518,7 @@ case FC_MK_BODY_MOE_SILU_MUL: {
     break;
 }
 #endif
-#if !defined(FC_MK_ONLY) || FC_MK_ONLY == 27
+#if !defined(FC_MK_ONLY) || FC_MK_ONLY == 26
 case FC_MK_BODY_MUL: {
     constexpr unsigned fc_mk_o0 = 0;
     const float * const a = fc_mk_arg<const float *>(fc_mk_a, fc_mk_o0);
@@ -559,7 +532,7 @@ case FC_MK_BODY_MUL: {
     break;
 }
 #endif
-#if !defined(FC_MK_ONLY) || FC_MK_ONLY == 28
+#if !defined(FC_MK_ONLY) || FC_MK_ONLY == 27
 case FC_MK_BODY_PLE_COMBINE: {
     constexpr unsigned fc_mk_o0 = 0;
     struct fc_ple_parts const parts = fc_mk_arg<struct fc_ple_parts>(fc_mk_a, fc_mk_o0);
@@ -577,7 +550,7 @@ case FC_MK_BODY_PLE_COMBINE: {
     break;
 }
 #endif
-#if !defined(FC_MK_ONLY) || FC_MK_ONLY == 29
+#if !defined(FC_MK_ONLY) || FC_MK_ONLY == 28
 case FC_MK_BODY_PLE_GATHER_Q80: {
     constexpr unsigned fc_mk_o0 = 0;
     const unsigned char * const table = fc_mk_arg<const unsigned char *>(fc_mk_a, fc_mk_o0);
@@ -599,7 +572,7 @@ case FC_MK_BODY_PLE_GATHER_Q80: {
     break;
 }
 #endif
-#if !defined(FC_MK_ONLY) || FC_MK_ONLY == 30
+#if !defined(FC_MK_ONLY) || FC_MK_ONLY == 29
 case FC_MK_BODY_PLE_MIX: {
     constexpr unsigned fc_mk_o0 = 0;
     const float * const kv = fc_mk_arg<const float *>(fc_mk_a, fc_mk_o0);
@@ -635,7 +608,7 @@ case FC_MK_BODY_PLE_MIX: {
     break;
 }
 #endif
-#if !defined(FC_MK_ONLY) || FC_MK_ONLY == 31
+#if (!defined(FC_MK_ONLY) && defined(FC_MK_HEAVY)) || FC_MK_ONLY == 30
 case FC_MK_BODY_QSA_ATTN_DECODE_F16: {
     constexpr unsigned fc_mk_o0 = 0;
     const float * const q = fc_mk_arg<const float *>(fc_mk_a, fc_mk_o0);
@@ -671,7 +644,7 @@ case FC_MK_BODY_QSA_ATTN_DECODE_F16: {
     break;
 }
 #endif
-#if !defined(FC_MK_ONLY) || FC_MK_ONLY == 32
+#if !defined(FC_MK_ONLY) || FC_MK_ONLY == 31
 case FC_MK_BODY_QSA_IDX_KEY_APPEND: {
     constexpr unsigned fc_mk_o0 = 0;
     const float * const ki = fc_mk_arg<const float *>(fc_mk_a, fc_mk_o0);
@@ -699,7 +672,7 @@ case FC_MK_BODY_QSA_IDX_KEY_APPEND: {
     break;
 }
 #endif
-#if !defined(FC_MK_ONLY) || FC_MK_ONLY == 33
+#if !defined(FC_MK_ONLY) || FC_MK_ONLY == 32
 case FC_MK_BODY_QSA_IDX_SCORE: {
     constexpr unsigned fc_mk_o0 = 0;
     const float * const qi = fc_mk_arg<const float *>(fc_mk_a, fc_mk_o0);
@@ -731,7 +704,7 @@ case FC_MK_BODY_QSA_IDX_SCORE: {
     break;
 }
 #endif
-#if !defined(FC_MK_ONLY) || FC_MK_ONLY == 34
+#if !defined(FC_MK_ONLY) || FC_MK_ONLY == 33
 case FC_MK_BODY_QSA_KV_APPEND_KVT_DPOS: {
     constexpr unsigned fc_mk_o0 = 0;
     const float * const k_new = fc_mk_arg<const float *>(fc_mk_a, fc_mk_o0);
@@ -767,7 +740,7 @@ case FC_MK_BODY_QSA_KV_APPEND_KVT_DPOS: {
     break;
 }
 #endif
-#if !defined(FC_MK_ONLY) || FC_MK_ONLY == 35
+#if !defined(FC_MK_ONLY) || FC_MK_ONLY == 34
 case FC_MK_BODY_SIGMOID: {
     constexpr unsigned fc_mk_o0 = 0;
     float * const x = fc_mk_arg<float *>(fc_mk_a, fc_mk_o0);
@@ -777,7 +750,7 @@ case FC_MK_BODY_SIGMOID: {
     break;
 }
 #endif
-#if !defined(FC_MK_ONLY) || FC_MK_ONLY == 36
+#if !defined(FC_MK_ONLY) || FC_MK_ONLY == 35
 case FC_MK_BODY_SSM_CONV1D_SILU: {
     constexpr unsigned fc_mk_o0 = 0;
     const float * const qkv = fc_mk_arg<const float *>(fc_mk_a, fc_mk_o0);
@@ -795,7 +768,7 @@ case FC_MK_BODY_SSM_CONV1D_SILU: {
     break;
 }
 #endif
-#if !defined(FC_MK_ONLY) || FC_MK_ONLY == 37
+#if !defined(FC_MK_ONLY) || FC_MK_ONLY == 36
 case FC_MK_BODY_SSM_DECAY_GATE: {
     constexpr unsigned fc_mk_o0 = 0;
     const float * const alpha = fc_mk_arg<const float *>(fc_mk_a, fc_mk_o0);
@@ -811,7 +784,7 @@ case FC_MK_BODY_SSM_DECAY_GATE: {
     break;
 }
 #endif
-#if !defined(FC_MK_ONLY) || FC_MK_ONLY == 38
+#if !defined(FC_MK_ONLY) || FC_MK_ONLY == 37
 case FC_MK_BODY_SSM_DECAY_GATE_NX: {
     constexpr unsigned fc_mk_o0 = 0;
     const float * const alpha = fc_mk_arg<const float *>(fc_mk_a, fc_mk_o0);
@@ -829,7 +802,7 @@ case FC_MK_BODY_SSM_DECAY_GATE_NX: {
     break;
 }
 #endif
-#if !defined(FC_MK_ONLY) || FC_MK_ONLY == 39
+#if !defined(FC_MK_ONLY) || FC_MK_ONLY == 38
 case FC_MK_BODY_SSM_GATED_NORM_GATE: {
     constexpr unsigned fc_mk_o0 = 0;
     const float * const y = fc_mk_arg<const float *>(fc_mk_a, fc_mk_o0);
@@ -849,7 +822,7 @@ case FC_MK_BODY_SSM_GATED_NORM_GATE: {
     break;
 }
 #endif
-#if !defined(FC_MK_ONLY) || FC_MK_ONLY == 40
+#if !defined(FC_MK_ONLY) || FC_MK_ONLY == 39
 case FC_MK_BODY_SSM_QKNORM_GQA: {
     constexpr unsigned fc_mk_o0 = 0;
     const float * const conv_out = fc_mk_arg<const float *>(fc_mk_a, fc_mk_o0);
@@ -871,7 +844,7 @@ case FC_MK_BODY_SSM_QKNORM_GQA: {
     break;
 }
 #endif
-#if !defined(FC_MK_ONLY) || FC_MK_ONLY == 41
+#if !defined(FC_MK_ONLY) || FC_MK_ONLY == 40
 case FC_MK_BODY_SSM_QKNORM_GQA_NX: {
     constexpr unsigned fc_mk_o0 = 0;
     const float * const conv_out = fc_mk_arg<const float *>(fc_mk_a, fc_mk_o0);
@@ -897,7 +870,7 @@ case FC_MK_BODY_SSM_QKNORM_GQA_NX: {
     break;
 }
 #endif
-#if !defined(FC_MK_ONLY) || FC_MK_ONLY == 42
+#if !defined(FC_MK_ONLY) || FC_MK_ONLY == 41
 case FC_MK_BODY_SSM_RECURRENCE: {
     constexpr unsigned fc_mk_o0 = 0;
     float * const s = fc_mk_arg<float *>(fc_mk_a, fc_mk_o0);
@@ -921,7 +894,7 @@ case FC_MK_BODY_SSM_RECURRENCE: {
     break;
 }
 #endif
-#if !defined(FC_MK_ONLY) || FC_MK_ONLY == 43
+#if !defined(FC_MK_ONLY) || FC_MK_ONLY == 42
 case FC_MK_BODY_XCHG_2D: {
     constexpr unsigned fc_mk_o0 = 0;
     const uint4 * const own = fc_mk_arg<const uint4 *>(fc_mk_a, fc_mk_o0);

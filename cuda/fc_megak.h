@@ -63,6 +63,12 @@ int fc_megak_has_body_ctx(fc_cuda_ctx *ctx, const char *entry);
  * recording). */
 int fc_megak_record_begin(fc_cuda_ctx *ctx);
 
+/* Record n contexts at once (a stage's tensor-parallel ranks, issued from one thread): each
+ * launch, copy and event goes to its stream's context; the replay issues every item in the
+ * order it was recorded, each die's megakernel runs on its own stream. */
+int fc_megak_record_begin_set(fc_cuda_ctx *const *ctx, int n);
+fc_megak_tab *fc_megak_record_end_set(void);
+
 /* Ops recorded between these two calls are independent (no op reads what another writes):
  * no barrier between them, so their virtual blocks share the grid. */
 void fc_megak_group_begin(fc_cuda_ctx *ctx);

@@ -44,6 +44,8 @@
  * n_expert=256, so it is cheap and exactly reproduces the CPU tie-break order.
  */
 
+#include "megak_shared.cuh"
+
 extern "C" {
 
 /* Hard cap on top-k — sized for the on-block selection scratch. Matches the
@@ -322,8 +324,8 @@ __device__ __forceinline__ int fc_moe_router_beats(float av, int ai,
 __global__ void fc_moe_router_topk_rank(float *logits, int *top_idx,
                                         float *top_wt, int n_expert, int k,
                                         float expert_weights_scale) {
-    __shared__ float sp[FC_MOE_RANK_MAX_EXPERT];
-    __shared__ int ssi[FC_MOE_RANK_MAX_EXPERT];
+    FC_MK_SHARED(float, sp, FC_MOE_RANK_MAX_EXPERT, 0);
+    FC_MK_SHARED(int, ssi, FC_MOE_RANK_MAX_EXPERT, FC_MOE_RANK_MAX_EXPERT * 4);
     __shared__ float swv[8];
     __shared__ int swi[8];
     __shared__ float st_v;

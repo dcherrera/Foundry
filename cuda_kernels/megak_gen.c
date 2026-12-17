@@ -14,8 +14,11 @@
  *   FC_MK_REG(fc_sigmoid, NOSYNC, float *x, int n)
  *
  * entry name (or "stem:entry" when another module loads it, e.g. moe_q80h), SYNC if the
- * kernel (or anything it calls) uses __syncthreads, else NOSYNC, then its parameters in signature order. The interpreter calls the kernel itself, compiled
- * as a device function (megak_prelude.cuh), with the arguments unpacked from the op record.
+ * kernel (or anything it calls) uses __syncthreads, else NOSYNC, optionally followed by HEAVY
+ * (a body whose registers or shared memory would cut the interpreter's occupancy: it is left
+ * out of the default build and replays as a launch), then its parameters in signature order.
+ * The interpreter calls the kernel itself, compiled as a device function (megak_prelude.cuh),
+ * with the arguments unpacked from the op record.
  * The host checks every registered entry against its PTX .param list at load.
  *
  * Build: cc -O1 -o megak_gen megak_gen.c; ./megak_gen <out_dir> <kernel files...>
@@ -32,7 +35,7 @@
 
 typedef struct {
     char entry[96], stem[64];
-    int sync;
+    int sync, heavy;
     int n;
     char type[MAX_PAR][96], name[MAX_PAR][64];
 } reg_t;
@@ -174,10 +177,15 @@ static void scan(const char *path)
         if (!tok)
             die(path, "FC_MK_REG without SYNC / NOSYNC", r->entry);
         trim(tok);
+        char *hv = strstr(tok, " HEAVY");   /* "SYNC HEAVY": left out of the default build */
+        if (hv) {
+            *hv = 0;
+            r->heavy = 1;
+        }
         if (!strcmp(tok, "SYNC"))
             r->sync = 1;
         else if (strcmp(tok, "NOSYNC"))
-            die(path, "expected SYNC or NOSYNC", tok);
+            die(path, "expected SYNC or NOSYNC [HEAVY]", tok);
         while ((tok = strtok_r(NULL, ",", &save)) != NULL) {
             if (r->n == MAX_PAR)
                 die(path, "too many parameters", r->entry);
@@ -275,7 +283,7 @@ int main(int argc, char **argv)
                " * sizes of the parameters whose type is known here (0 = the PTX says). */\n"
                "typedef struct fc_mk_reg_entry {\n"
                "    const char *entry, *stem;\n"
-               "    int sync, n_par;\n"
+               "    int sync, heavy, n_par;\n"
                "    signed char size[%d];\n"
                "} fc_mk_reg_entry;\n\n"
                "static const fc_mk_reg_entry fc_mk_reg[FC_MK_BODY_COUNT] = {\n",
@@ -283,8 +291,8 @@ int main(int argc, char **argv)
     for (int i = 0; i < n_regs; i++) {
         char u[96];
         upper(regs[i].entry, u);
-        fprintf(h, "    [FC_MK_BODY_%s] = { \"%s\", \"%s\", %d, %d, {", u + 3, regs[i].entry,
-                regs[i].stem, regs[i].sync, regs[i].n);
+        fprintf(h, "    [FC_MK_BODY_%s] = { \"%s\", \"%s\", %d, %d, %d, {", u + 3, regs[i].entry,
+                regs[i].stem, regs[i].sync, regs[i].heavy, regs[i].n);
         for (int k = 0; k < regs[i].n; k++)
             fprintf(h, "%s%d", k ? ", " : " ", known_size(regs[i].type[k]));
         fprintf(h, " } },\n");
@@ -295,12 +303,17 @@ int main(int argc, char **argv)
     FILE *c = open_out(argv[1], "megak_cases.cuh");
     fprintf(c, "/* Inside fc_mk_run's switch: one case per registered entry. fc_mk_a = the record's\n"
                " * packed arguments (cuLaunchKernel layout: each at its natural alignment). FC_MK_ONLY = n\n"
-               " * builds an interpreter with body n alone (the per-body register census). */\n");
+               " * builds an interpreter with body n alone (the per-body register census); HEAVY bodies\n"
+               " * are in an FC_MK_HEAVY build only. */\n");
     for (int i = 0; i < n_regs; i++) {
         const reg_t *r = &regs[i];
         char u[96];
         upper(r->entry, u);
-        fprintf(c, "#if !defined(FC_MK_ONLY) || FC_MK_ONLY == %d\n", i + 1);
+        if (r->heavy)   /* only in an FC_MK_HEAVY build */
+            fprintf(c, "#if (!defined(FC_MK_ONLY) && defined(FC_MK_HEAVY)) || FC_MK_ONLY == %d\n",
+                    i + 1);
+        else
+            fprintf(c, "#if !defined(FC_MK_ONLY) || FC_MK_ONLY == %d\n", i + 1);
         fprintf(c, "case FC_MK_BODY_%s: {\n", u + 3);
         for (int k = 0; k < r->n; k++) {
             if (k == 0)

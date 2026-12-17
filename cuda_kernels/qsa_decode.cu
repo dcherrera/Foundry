@@ -73,6 +73,7 @@
 
 #include "kv_format.cuh"
 #include "kvq4_format.cuh"
+#include "megak_shared.cuh"
 
 #define FC_QSA_FULL_MASK      0xffffffffu
 #define FC_QSA_MAX_IDX_HEADS  8
@@ -568,7 +569,7 @@ __global__ void fc_qsa_idx_score(const float *qi, const float *q_gamma,
                                  const float *rope_freq, const void *pool, int idx_f16,
                                  float *scores, const int *pos, int n_idx_head, int idx_dim,
                                  int rope_dim, int cr, int budget_blocks, float eps) {
-    __shared__ float q_s[FC_QSA_MAX_IDX_HEADS * FC_QSA_MAX_IDX_DIM];
+    FC_MK_SHARED(float, q_s, FC_QSA_MAX_IDX_HEADS * FC_QSA_MAX_IDX_DIM, 0);
     const int p = pos[0], n_blocks = (p + 1) / cr;
     if (n_blocks <= budget_blocks)
         return;
@@ -737,7 +738,7 @@ __global__ void fc_qsa_attn_decode(const float *q, const float *k_cache, const f
 }
 
 /* As fc_qsa_attn_decode over an f16 cache (kv_format.cuh, FC_KV_F16). */
-/* FC_MK_REG(fc_qsa_attn_decode_f16, SYNC, const float *q, const void *k_cache,
+/* FC_MK_REG(fc_qsa_attn_decode_f16, SYNC HEAVY, const float *q, const void *k_cache,
  *           const void *v_cache, const int *sel, const int *pos, float *m_out, float *l_out,
  *           float *acc_out, int kv_groups, int head_dim, int max_seq, int cr,
  *           int budget_blocks, int split_len, float scale) */

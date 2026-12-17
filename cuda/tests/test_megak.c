@@ -24,6 +24,9 @@
  *   launch_items a kernel without a body inside a recording replays as a launch between two
  *                megakernel runs, exactly
  *   red_group    two dependent ops marked independent (no barrier) must differ
+ *   pair_xchg    two dies (CUDA_VISIBLE_DEVICES with a board's two dies; else skipped): an
+ *                add, the rank pair's fc_xchg_2d, an add, recorded on both contexts at once:
+ *                each die's megakernel waits on the other's inside the exchange; replays exact
  * Bench (`test_megak bench`): ptxas-side numbers (registers, stack, occupancy) and
  * microseconds per op: launched chain, graph, megakernel (both barriers) at 13-104 blocks,
  * on tiny adds (one block per op, as the launch-gap probe) and Q8_0 matvecs at decode shapes.
@@ -810,6 +813,115 @@ static void test_red_group(void)
     kb_free(&k.s);
 }
 
+/* Two dies (the TP rank pair, both dies of a board): each adds, the pair exchanges halves
+ * through fc_xchg_2d (device counters, the pull side spins on the peer), each adds again.
+ * Recorded as one set across both contexts: each die's megakernel waits on the other's
+ * inside the exchange op. Replays = the launched pair, byte for byte, three times over. */
+#define PX_N 4096   /* floats per die's half */
+
+static fc_buffer *pair_f32(fc_cuda_ctx *c, int n, int random)
+{
+    float *h = malloc((size_t)n * sizeof(float));
+    for (int i = 0; h && i < n; i++)
+        h[i] = random ? (float)((int)(rng() % 2001) - 1000) / 1000.0f : 0.0f;
+    fc_buffer *b = h ? fc_buffer_from_ptr_ctx(c, h, (size_t)n * sizeof(float)) : NULL;
+    free(h);
+    return b;
+}
+
+typedef struct {
+    fc_cuda_ctx *c[2];
+    fc_buffer *x[2], *y[2], *d[2], *z[2], *sync[2];
+} pair_t;
+
+static int pair_issue(pair_t *p)
+{
+    const size_t half = (size_t)PX_N * sizeof(float);
+    for (int r = 0; r < 2; r++)
+        fc_add_ctx(p->c[r], p->x[r], p->x[r], p->y[r], PX_N);
+    if (fc_xchg_2d_async(p->d[0], 0, half, 2 * half, p->y[0], p->y[1], half, half, 1, p->sync[0],
+                         p->sync[1], 0, p->c[0]) != 0 ||
+        fc_xchg_2d_async(p->d[1], half, 0, 2 * half, p->y[1], p->y[0], half, half, 1, p->sync[1],
+                         p->sync[0], 0, p->c[1]) != 0)
+        return -1;
+    for (int r = 0; r < 2; r++)
+        fc_add_ctx(p->c[r], p->d[r], p->d[r], p->z[r], 2 * PX_N);
+    return 0;
+}
+
+static void pair_read(pair_t *p, float **o)
+{
+    for (int r = 0; r < 2; r++) {
+        fc_sync_ctx(p->c[r]);
+        o[r] = malloc((size_t)2 * PX_N * sizeof(float));
+        fc_buffer_to_cpu(p->z[r], o[r]);
+    }
+}
+
+static void test_pair_xchg(void)
+{
+    pair_t p;
+    memset(&p, 0, sizeof(p));
+    p.c[0] = g_ctx;
+    p.c[1] = fc_cuda_init_device(1);
+    if (!p.c[1] || fc_cuda_enable_peer(p.c[0], p.c[1]) != 0 || !fc_megak_available_ctx(p.c[1])) {
+        printf("    pair_xchg: SKIPPED (no second die with peer access)\n");
+        fc_cuda_ctx_free(p.c[1]);
+        return;
+    }
+    static const unsigned char zero[4 * FC_XCHG_SYNC_BYTES];
+    for (int r = 0; r < 2; r++) {
+        p.x[r] = pair_f32(p.c[r], PX_N, 1);
+        p.y[r] = pair_f32(p.c[r], PX_N, 0);
+        p.d[r] = pair_f32(p.c[r], 2 * PX_N, 0);
+        p.z[r] = pair_f32(p.c[r], 2 * PX_N, 0);
+        p.sync[r] = fc_buffer_from_ptr_ctx(p.c[r], zero, sizeof(zero));
+        ASSERT_TRUE(p.x[r] && p.y[r] && p.d[r] && p.z[r] && p.sync[r]);
+    }
+    float *ref[2], *got[2];
+    ASSERT_TRUE(pair_issue(&p) == 0);
+    pair_read(&p, ref);
+    int bad = 0;
+    for (int rep = 0; rep < 3; rep++) {
+        for (int r = 0; r < 2; r++) {   /* poison the outputs */
+            fc_buffer *zz = pair_f32(p.c[r], 2 * PX_N, 0);
+            fc_buffer_copy_d2d_ctx(p.c[r], p.z[r], 0, zz, 0, (size_t)2 * PX_N * sizeof(float));
+            fc_buffer_copy_d2d_ctx(p.c[r], p.d[r], 0, zz, 0, (size_t)2 * PX_N * sizeof(float));
+            fc_sync_ctx(p.c[r]);
+            fc_buffer_free(zz);
+        }
+        ASSERT_TRUE(fc_megak_record_begin_set(p.c, 2) == 0);
+        ASSERT_TRUE(pair_issue(&p) == 0);
+        fc_megak_tab *t = fc_megak_record_end_set();
+        ASSERT_NOT_NULL(t);
+        if (rep == 0)
+            printf("    pair_xchg: ops %d, launches %d, runs %d\n", fc_megak_tab_ops(t),
+                   fc_megak_tab_launches(t), fc_megak_tab_runs(t));
+        ASSERT_TRUE(fc_megak_tab_launches(t) == 0 && fc_megak_tab_runs(t) == 2);
+        ASSERT_TRUE(fc_megak_launch(t) == 0);
+        int ab0 = fc_megak_check(p.c[0]), ab1 = fc_megak_check(p.c[1]);
+        pair_read(&p, got);
+        for (int r = 0; r < 2; r++) {
+            bad += memcmp(ref[r], got[r], (size_t)2 * PX_N * sizeof(float)) != 0;
+            free(got[r]);
+        }
+        printf("    pair_xchg replay %d: abort %d/%d, %s\n", rep, ab0, ab1,
+               bad ? "DIFFERS" : "exact");
+        bad += ab0 != 0 || ab1 != 0;
+        fc_megak_tab_free(t);
+    }
+    ASSERT_TRUE(bad == 0);
+    for (int r = 0; r < 2; r++) {
+        free(ref[r]);
+        fc_buffer_free(p.x[r]);
+        fc_buffer_free(p.y[r]);
+        fc_buffer_free(p.d[r]);
+        fc_buffer_free(p.z[r]);
+        fc_buffer_free(p.sync[r]);
+    }
+    fc_cuda_ctx_free(p.c[1]);
+}
+
 /* ---------------------------------------------------------------------------------------
  * Bench
  * ------------------------------------------------------------------------------------- */
@@ -967,6 +1079,7 @@ int main(int argc, char **argv)
     RUN_TEST(body_matvecs);
     RUN_TEST(body_misc);
     RUN_TEST(red_group);
+    RUN_TEST(pair_xchg);
     fc_free();
     TEST_REPORT();
     return __ft_failed > 0 ? 1 : 0;

@@ -685,7 +685,7 @@ __device__ __forceinline__ void fc_hc_down_body(const float *X, const float *y,
 }
 
 /* Batched launch 1a: combine + groupRMS for token blockIdx.x, all of it. Shared as launch 1. */
-/* FC_MK_REG(fc_hc_norm, SYNC, const float *X, const float *y, const float *inj_prev,
+/* FC_MK_REG(fc_hc_norm, SYNC HEAVY, const float *X, const float *y, const float *inj_prev,
  *           float *X_out, const float *gamma, float *Xn, int e, int hc, float eps) */
 extern "C" __global__ void fc_hc_norm(const float *X, const float *y, const float *inj_prev,
                                       float *X_out, const float *gamma, float *Xn, int e,
@@ -1059,11 +1059,11 @@ __device__ __forceinline__ void fc_hc_up_mix_body(const float *lo, const float *
                                                vec);                                        \
     }
 
-/* FC_MK_REG(fc_hc_down_q8l, SYNC, const float *X, const float *y, const float *inj_prev,
+/* FC_MK_REG(fc_hc_down_q8l, SYNC HEAVY, const float *X, const float *y, const float *inj_prev,
  *           float *X_out, const float *gamma, const unsigned char *w_down,
  *           const unsigned char *w_inj, int row_stride, float *lo, float *inj, float *Xn, int e,
  *           int hc, int lr, float eps, int vec)
- * FC_MK_REG(fc_hc_down_nx4_q8l, SYNC, const float *Xn, const unsigned char *w_down,
+ * FC_MK_REG(fc_hc_down_nx4_q8l, SYNC HEAVY, const float *Xn, const unsigned char *w_down,
  *           const unsigned char *w_inj, int row_stride, float *lo, float *inj, int e, int hc,
  *           int lr, int n)
  * FC_MK_REG(fc_hc_up_mix_q8l, SYNC, const float *lo, const float *Xn, const unsigned char *w_up,

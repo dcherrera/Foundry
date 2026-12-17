@@ -37,6 +37,10 @@ __shared__ uint3 fc_mk_bi[FC_MK_THREADS];
 __shared__ uint3 fc_mk_gd;
 __shared__ uint3 fc_mk_bdm;
 
+/* The pool FC_MK_SHARED arrays live in (megak_shared.cuh): the largest one body uses. */
+#define FC_MK_POOL_BYTES 8192
+__shared__ __align__(16) unsigned char fc_mk_pool[FC_MK_POOL_BYTES];
+
 /* Synchronise the op's bd threads. bd is a multiple of 32 (the host refuses other sizes
  * for a SYNC body). */
 __device__ __forceinline__ void fc_mk_bsync() {
