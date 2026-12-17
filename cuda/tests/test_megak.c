@@ -553,13 +553,20 @@ static int run_bench(void)
 
 int main(int argc, char **argv)
 {
+    if (fc_init() != 0) {
+        printf("test_megak: no CUDA device\n");
+        return 1;
+    }
     g_ctx = fc_default_ctx();
     if (!g_ctx || !fc_megak_available_ctx(g_ctx)) {
         printf("test_megak: no CUDA context or no megakernel module\n");
         return 1;
     }
-    if (argc > 1 && strcmp(argv[1], "bench") == 0)
-        return run_bench();
+    if (argc > 1 && strcmp(argv[1], "bench") == 0) {
+        int rc = run_bench();
+        fc_free();
+        return rc;
+    }
     g_red_ptx = argc > 1 ? argv[1] : NULL;
     printf("test_megak (one die)\n");
     report_info();
@@ -568,5 +575,7 @@ int main(int argc, char **argv)
     RUN_TEST(red_ldg);
     RUN_TEST(timeout);
     RUN_TEST(refusals);
+    fc_free();
     TEST_REPORT();
+    return __ft_failed > 0 ? 1 : 0;
 }

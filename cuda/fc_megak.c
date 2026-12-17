@@ -171,10 +171,18 @@ static int fc_mk_load_module(fc_cuda_ctx *ctx, fc_mk_state *st, const char *ptx)
 {
     CUmodule mod = NULL;
     CUfunction fn[FC_MK_BAR_VARIANTS];
-    if (!ptx || !ptx[0] || p_cuModuleLoadData(&mod, ptx) != CUDA_SUCCESS)
+    if (!ptx || !ptx[0]) {
+        fprintf(stderr, "[fc_megak] no megakernel PTX in this build\n");
         return -1;
+    }
+    CUresult err = p_cuModuleLoadData(&mod, ptx);
+    if (err != CUDA_SUCCESS) {
+        fprintf(stderr, "[fc_megak] megakernel module load failed: %d\n", (int)err);
+        return -1;
+    }
     for (int i = 0; i < FC_MK_BAR_VARIANTS; i++)
         if (p_cuModuleGetFunction(&fn[i], mod, fc_mk_entry_names[i]) != CUDA_SUCCESS) {
+            fprintf(stderr, "[fc_megak] no entry %s\n", fc_mk_entry_names[i]);
             p_cuModuleUnload(mod);
             return -1;
         }
@@ -203,8 +211,11 @@ static fc_mk_state *fc_mk_state_get(fc_cuda_ctx *ctx)
                 _fc_libcuda, "cuOccupancyMaxActiveBlocksPerMultiprocessor");
     if (!p_cuFuncGetAttribute)
         p_cuFuncGetAttribute = (pfn_cuFuncGetAttribute)dlsym(_fc_libcuda, "cuFuncGetAttribute");
-    if (!p_cuOccupancyMaxActiveBlocksPerMultiprocessor || !p_cuDeviceGetAttribute ||
-        fc_ctx_enter(ctx) != 0)
+    if (!p_cuOccupancyMaxActiveBlocksPerMultiprocessor || !p_cuDeviceGetAttribute) {
+        fprintf(stderr, "[fc_megak] driver lacks the occupancy / attribute calls\n");
+        return NULL;
+    }
+    if (fc_ctx_enter(ctx) != 0)
         return NULL;
 #ifdef FC_PTX_HAVE_MEGAK_INTERP
     const char *ptx = FC_PTX_MEGAK_INTERP;
@@ -219,6 +230,8 @@ static fc_mk_state *fc_mk_state_get(fc_cuda_ctx *ctx)
              p_cuMemAlloc(&st->sync, sizeof(fc_mk_sync)) == CUDA_SUCCESS &&
              p_cuMemcpyHtoD(st->sync, &zero, sizeof(zero)) == CUDA_SUCCESS;
     fc_ctx_leave();
+    if (!ok)
+        fprintf(stderr, "[fc_megak] megakernel unavailable on device %d\n", ctx->device_id);
     st->ok = ok;
     return ok ? st : NULL;
 }
