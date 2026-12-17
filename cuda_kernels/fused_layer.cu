@@ -657,11 +657,14 @@ __device__ __forceinline__ void fc_fu_q80_seg(const fc_fused_seg_dev *sg, int br
 
 /* An AND the compiler cannot re-associate, so the hoisted exponent OR stays
  * hoisted (in C the compiler folds (w | E) & (m | E) back to (w & m) | E). */
+#ifndef FC_AND_OPAQUE_DEFINED   /* also in the other kernel files: one copy in the megakernel */
+#define FC_AND_OPAQUE_DEFINED
 __device__ __forceinline__ unsigned int fc_and_opaque(unsigned int a, unsigned int b) {
     unsigned int r;
     asm("and.b32 %0, %1, %2;" : "=r"(r) : "r"(a), "r"(b));
     return r;
 }
+#endif
 /* Magic decodes of words whose exponent was OR'd in once (we = w | 0x4B000000): the same
  * bits as the plain macros by (w | E) & (m | E) = (w & m) | E, one OR fewer per element. */
 #define FC_MAGIC_NIB_E(we, p, bias)                                         \
@@ -1073,6 +1076,9 @@ __global__ void fc_attn_qknorm_rope(float *q, float *k, const float *q_norm_w,
  * launch replays at every position). Same body, so bit-identical to the host-position kernel at
  * pos = pos[0]. Same launch shape.
  */
+/* FC_MK_REG(fc_attn_qknorm_rope_dpos, SYNC, float *q, float *k, const float *q_norm_w,
+ *           const float *k_norm_w, int n_head, int n_head_kv, int head_dim, float eps,
+ *           int rope_dim, const int *pos, float theta_base) */
 __global__ void fc_attn_qknorm_rope_dpos(float *q, float *k, const float *q_norm_w,
                                          const float *k_norm_w, int n_head,
                                          int n_head_kv, int head_dim, float eps,

@@ -93,6 +93,9 @@ __device__ __forceinline__ float fc_ple_block_sum(float v, float *sh) {
  * of each 32-block. Heads the shard does not own are written as zeros, so a partial
  * never carries stale data; mask[t] bit h = owned.
  */
+/* FC_MK_REG(fc_ple_gather_q80, SYNC, const unsigned char *table,
+ *           const unsigned long long *rows, float *out, unsigned long long *mask, int n_heads,
+ *           int head_dim, unsigned long long row_begin, unsigned long long row_end) */
 __global__ void fc_ple_gather_q80(const unsigned char *table, const unsigned long long *rows,
                                   float *out, unsigned long long *mask, int n_heads,
                                   int head_dim, unsigned long long row_begin,
@@ -301,6 +304,8 @@ __global__ void fc_q80r_check(const unsigned char *area, unsigned long long bloc
  * head with zero or two owners is a sharding bug, flagged in *err (left set) and
  * written as zeros. Grid (n), block 256.
  */
+/* FC_MK_REG(fc_ple_combine, SYNC, struct fc_ple_parts parts, int n_shards, float *out,
+ *           int *err, int n_heads, int head_dim) */
 __global__ void fc_ple_combine(struct fc_ple_parts parts, int n_shards, float *out, int *err,
                                int n_heads, int head_dim) {
     const int t = blockIdx.x, e = n_heads * head_dim;
@@ -351,6 +356,9 @@ __device__ float fc_ple_gate_one(const float *K, const float *X, const float *gk
  * also finishes its stream: C from the ring, X += Gv + C, ring[ring_pos] = N.
  * conv_w is f32 [hcd][4] (the GGUF BF16 taps widened once at upload; row c = taps of c).
  */
+/* FC_MK_REG(fc_ple_mix, SYNC, const float *kv, int kv_stride, float *X, const float *gk,
+ *           const float *gq, const float *gc, const float *conv_w, float *ring, int ring_pos,
+ *           float *gate, float *N, int hc, int e, float eps, int fuse) */
 __global__ void fc_ple_mix(const float *kv, int kv_stride, float *X, const float *gk,
                            const float *gq, const float *gc, const float *conv_w, float *ring,
                            int ring_pos, float *gate, float *N, int hc, int e, float eps,

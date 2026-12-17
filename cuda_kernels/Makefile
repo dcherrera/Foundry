@@ -25,7 +25,7 @@ KERNELS = elementwise normalization matvec_q8 matvec_q3k matvec_kquants rope moe
 PTX_FILES = $(KERNELS:=.ptx)
 PTX_HEADER = ../cuda/fc_cuda_ptx.h
 
-.PHONY: all clean
+.PHONY: all clean megak-gen megak-red
 
 all: $(PTX_HEADER)
 
@@ -70,17 +70,31 @@ $(PTX_HEADER): $(PTX_FILES)
 	@echo "Generated $(PTX_HEADER) from $(PTX_FILES)"
 
 clean:
-	rm -f $(PTX_FILES) megak_interp_actldg.ptx
+	rm -f $(PTX_FILES) megak_interp_actldg.ptx megak_gen
 
-# The megakernel's stale-read red (cuda/tests/test_megak.c argv[1]): activations read
-# through __ldg inside the persistent kernel. Not embedded.
+# The megakernel's stale-read red (cuda/tests/test_megak.c argv[1]): __ldg kept inside the
+# persistent kernel. Not embedded.
 megak-red: megak_interp_actldg.ptx
 megak_interp_actldg.ptx: megak_interp.cu
-	$(NVCC) -ptx -arch=$(ARCH) -ccbin $(HOST_CC) -Wno-deprecated-gpu-targets -isystem nvcc_shim -DFC_MK_ACT_LDG $(NVCCFLAGS_EXTRA) -o $@ $<
+	$(NVCC) -ptx -arch=$(ARCH) -ccbin $(HOST_CC) -Wno-deprecated-gpu-targets -isystem nvcc_shim -DFC_MK_KEEP_LDG $(NVCCFLAGS_EXTRA) -o $@ $<
 
 # moe_q80h.cu includes moe_expert_group.cu
 moe_q80h.ptx: moe_expert_group.cu
 ple_engram.ptx: ple_q80r.h
-elementwise.ptx: megak_body.cuh
-matvec_kquants.ptx matvec_q3k.ptx: matvec_nx_staging.cuh megak_body.cuh
-megak_interp.ptx megak_interp_actldg.ptx: megak_body.cuh megak_abi.h elementwise.cu matvec_kquants.cu matvec_nx_staging.cuh
+qsa_decode.ptx moe_routing.ptx: megak_shared.cuh
+matvec_kquants.ptx matvec_q3k.ptx: matvec_nx_staging.cuh
+
+# The megakernel compiles these kernel files as device functions (megak_prelude.cuh).
+MEGAK_SRC = elementwise.cu matvec_kquants.cu ssm_gated_delta.cu hyper_conn.cu moe_routing.cu \
+	moe_expert_group.cu qsa_decode.cu attention.cu fused_layer.cu ple_engram.cu megak_interp.cu
+megak_interp.ptx megak_interp_actldg.ptx: megak_prelude.cuh megak_abi.h megak_reg.h megak_cases.cuh megak_shared.cuh \
+	$(MEGAK_SRC) matvec_nx_staging.cuh moe_dedup_shx_staging.cuh kv_format.cuh kvq4_format.cuh \
+	attention_prefill_g8.cuh attention_decode_rows.cuh attention_decode_fast.cuh ple_q80r.h
+
+# The body registry (megak_reg.h, megak_cases.cuh) from the FC_MK_REG lines: host cc, no nvcc.
+# Both outputs are checked in; regenerate after adding or changing a registration.
+HOST_CC_GEN ?= cc
+megak-gen:
+	$(HOST_CC_GEN) -O1 -Wall -Wextra -o megak_gen megak_gen.c
+	./megak_gen . $(MEGAK_SRC)
+	rm -f megak_gen

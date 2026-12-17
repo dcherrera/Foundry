@@ -685,6 +685,8 @@ __device__ __forceinline__ void fc_hc_down_body(const float *X, const float *y,
 }
 
 /* Batched launch 1a: combine + groupRMS for token blockIdx.x, all of it. Shared as launch 1. */
+/* FC_MK_REG(fc_hc_norm, SYNC HEAVY, const float *X, const float *y, const float *inj_prev,
+ *           float *X_out, const float *gamma, float *Xn, int e, int hc, float eps) */
 extern "C" __global__ void fc_hc_norm(const float *X, const float *y, const float *inj_prev,
                                       float *X_out, const float *gamma, float *Xn, int e,
                                       int hc, float eps) {
@@ -1057,6 +1059,15 @@ __device__ __forceinline__ void fc_hc_up_mix_body(const float *lo, const float *
                                                vec);                                        \
     }
 
+/* FC_MK_REG(fc_hc_down_q8l, SYNC HEAVY, const float *X, const float *y, const float *inj_prev,
+ *           float *X_out, const float *gamma, const unsigned char *w_down,
+ *           const unsigned char *w_inj, int row_stride, float *lo, float *inj, float *Xn, int e,
+ *           int hc, int lr, float eps, int vec)
+ * FC_MK_REG(fc_hc_down_nx4_q8l, SYNC HEAVY, const float *Xn, const unsigned char *w_down,
+ *           const unsigned char *w_inj, int row_stride, float *lo, float *inj, int e, int hc,
+ *           int lr, int n)
+ * FC_MK_REG(fc_hc_up_mix_q8l, SYNC, const float *lo, const float *Xn, const unsigned char *w_up,
+ *           int row_stride, float *m, int e, int hc, int lr, int n, int vec) */
 FC_HC_DOWN_ENTRY(fc_hc_down_bf16, FC_HC_WT_BF16)
 FC_HC_DOWN_ENTRY(fc_hc_down_f32, FC_HC_WT_F32)
 FC_HC_DOWN_NX_ENTRY(fc_hc_down_nx_bf16, FC_HC_WT_BF16)
@@ -1085,6 +1096,8 @@ FC_HC_DOWN_RX_ENTRY(fc_hc_down_rx_q8l, FC_HC_WT_Q8L)
 FC_HC_UP_T_ENTRY(fc_hc_up_mix_q8l_nt8, FC_HC_WT_Q8L)
 
 /* X[t][s][i] += 2 * sigmoid(inj[t][s]) * y[t][i], one thread per element of X. */
+/* FC_MK_REG(fc_hc_combine, NOSYNC, float *X, const float *y, const float *inj, int e, int hc,
+ *           int n) */
 extern "C" __global__ void fc_hc_combine(float *X, const float *y, const float *inj, int e,
                                          int hc, int n) {
     const long long k = (long long)blockIdx.x * blockDim.x + threadIdx.x;

@@ -288,8 +288,8 @@ static fc_call_census fc_census;
     do { if (fc_census_on) __atomic_fetch_add(&fc_census.field, (unsigned long long)(v), \
                                               __ATOMIC_RELAXED); } while (0)
 /* Megakernel record mode (fc_megak.c, included at the end of this file): while this thread
- * records a context, its launches become ops of a table instead of running, and host copies,
- * syncs and graph launches fail the recording (the wrappers below return an error and do
+ * records a context, its launches and device copies are recorded instead of running, and host
+ * copies, syncs and graph launches fail the recording (the wrappers below return an error and do
  * nothing; the caller then issues the chain directly, as after a failed graph capture). */
 struct fc_mk_rec;
 static _Thread_local struct fc_mk_rec *fc_mk_rec_cur;
@@ -297,6 +297,8 @@ static CUresult fc_mk_rec_launch(CUfunction f, unsigned gx, unsigned gy, unsigne
                                  unsigned bx, unsigned by, unsigned bz, unsigned shm,
                                  CUstream st, void **args, void **extra);
 static CUresult fc_mk_rec_refuse(const char *why);
+static CUresult fc_mk_rec_copy(CUdeviceptr d, CUdeviceptr s, size_t n, CUstream st);
+static CUresult fc_mk_rec_event(fc_cuda_ctx *ctx, CUevent e, int wait);
 static void fc_mk_state_free(fc_cuda_ctx *ctx);
 #define FC_MK_REFUSE_IF_RECORDING(what) \
     do { if (fc_mk_rec_cur) return fc_mk_rec_refuse(what); } while (0)
@@ -340,7 +342,8 @@ static CUresult fcw_cuMemcpyDtoHAsync(void *h, CUdeviceptr d, size_t n, CUstream
 }
 static CUresult fcw_cuMemcpyDtoDAsync(CUdeviceptr d, CUdeviceptr s, size_t n, CUstream st)
 {
-    FC_MK_REFUSE_IF_RECORDING("device copy");
+    if (fc_mk_rec_cur)
+        return fc_mk_rec_copy(d, s, n, st);
     FC_CENSUS_ADD(d2d, 1);
     FC_CENSUS_ADD(d2d_bytes, n);
     return p_cuMemcpyDtoDAsync(d, s, n, st);
@@ -8079,6 +8082,8 @@ int fc_event_record_ctx(fc_cuda_ctx *ctx, fc_event *ev)
 {
     if (!ev || !ev->ev || ev->owner != ctx || !fc_cuda_ctx_available(ctx))
         return -1;
+    if (fc_mk_rec_cur)   /* recorded: replayed in order with the megakernel runs */
+        return fc_mk_rec_event(ctx, ev->ev, 0) == CUDA_SUCCESS ? 0 : -1;
     if (fc_ctx_enter(ctx) != 0)
         return -1;
     CUresult err = p_cuEventRecord(ev->ev, ctx->stream);
@@ -8092,6 +8097,10 @@ int fc_event_record_ctx(fc_cuda_ctx *ctx, fc_event *ev)
 
 int fc_event_query(fc_event *ev)
 {
+    if (fc_mk_rec_cur) {
+        fc_mk_rec_refuse("event query");
+        return -1;
+    }
     if (!ev || !ev->ev || !fc_cuda_ctx_available(ev->owner))
         return -1;
     if (fc_ctx_enter(ev->owner) != 0)
@@ -8108,6 +8117,10 @@ int fc_event_query(fc_event *ev)
 
 int fc_event_sync(fc_event *ev)
 {
+    if (fc_mk_rec_cur) {
+        fc_mk_rec_refuse("event sync");
+        return -1;
+    }
     if (!ev || !ev->ev || !p_cuEventSynchronize ||
         !fc_cuda_ctx_available(ev->owner))
         return -1;
@@ -8136,6 +8149,8 @@ int fc_event_wait_ctx(fc_cuda_ctx *waiter, fc_event *ev)
     if (!ev || !ev->ev || !p_cuStreamWaitEvent ||
         !fc_cuda_ctx_available(waiter))
         return -1;
+    if (fc_mk_rec_cur)   /* recorded: replayed in order with the megakernel runs */
+        return fc_mk_rec_event(waiter, ev->ev, 1) == CUDA_SUCCESS ? 0 : -1;
     /* cuStreamWaitEvent is issued in the WAITER's context — the event may have
      * been recorded on another device entirely, which is the whole point: this
      * is the only cross-die ordering primitive here that does not route through
