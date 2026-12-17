@@ -2060,6 +2060,15 @@ size_t fc_ple_scratch_bytes(int hc, int n_embd, int n);
 int fc_ple_apply_ctx(fc_cuda_ctx *ctx, const fc_ple_weights *w, fc_buffer *e, fc_buffer *x,
                      fc_buffer *ring, int ring_pos, fc_buffer *scratch, int n);
 
+/* fc_ple_apply_ctx for one token with ring_pos = pos[0] % FC_PLE_RING_TOKENS read on the device
+ * (pos: an int32 device buffer holding the token's position, as the device-position QSA
+ * kernels read): same bits as fc_ple_apply_ctx(.., pos[0] % FC_PLE_RING_TOKENS, .., 1), and no
+ * host value, so a captured graph or a megakernel recording can cover it. -1 when the PTX has
+ * no fc_ple_mix_dpos (fc_ple_dpos_available_ctx). */
+int fc_ple_apply_dpos_ctx(fc_cuda_ctx *ctx, const fc_ple_weights *w, fc_buffer *e, fc_buffer *x,
+                          fc_buffer *ring, const fc_buffer *pos, fc_buffer *scratch);
+int fc_ple_dpos_available_ctx(fc_cuda_ctx *ctx);
+
 /* ================================================================
  * Qwen4 sparse attention (QSA), decode (qsa_decode.cu)
  *
