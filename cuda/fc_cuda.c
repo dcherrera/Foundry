@@ -1631,6 +1631,27 @@ cleanup:
     return NULL;
 }
 
+int fc_cuda_profiler(int start)
+{
+    typedef CUresult (*pfn_profiler)(void);
+    pfn_profiler fn = _fc_libcuda ? (pfn_profiler)dlsym(_fc_libcuda, start ? "cuProfilerStart"
+                                                                         : "cuProfilerStop")
+                                  : NULL;
+    if (!fn)
+        return -1;
+    int n = 0, bad = 0;
+    for (int i = 0; i < _fc_live_ctx_n; i++) {   /* a start / stop is per current context */
+        if (fc_ctx_enter(_fc_live_ctx[i]) != 0) {
+            bad = 1;
+            continue;
+        }
+        bad |= fn() != CUDA_SUCCESS;
+        fc_ctx_leave();
+        n++;
+    }
+    return bad ? -1 : n;
+}
+
 static void fc_topk_graphs_drop(fc_cuda_ctx *ctx);
 
 void fc_cuda_ctx_free(fc_cuda_ctx *ctx)
