@@ -928,11 +928,12 @@ static int fc_mk_part_grid(fc_mk_state *st, int bar, unsigned shm)
         return -1;
     }
     if (st->need_reset) {
-        /* arrive (offset 0) and abort (offset 12); gen / release / flags keep their epochs */
-        const unsigned zero = 0;
-        if (p_cuMemcpyHtoD(st->sync, &zero, 4) != CUDA_SUCCESS ||
-            p_cuMemcpyHtoD(st->sync + 12, &zero, 4) != CUDA_SUCCESS)
+        /* every word back to zero: an aborted launch can leave flags past the release epoch */
+        fc_mk_sync zero;
+        memset(&zero, 0, sizeof(zero));
+        if (p_cuMemcpyHtoD(st->sync, &zero, sizeof(zero)) != CUDA_SUCCESS)
             return -1;
+        st->epoch = 0;
         st->need_reset = 0;
     }
     return grid;
@@ -984,7 +985,7 @@ int fc_megak_launch(fc_megak_tab *t)
             break;
         default: {
             CUdeviceptr tab = t->tab[it->part] + it->off;
-            unsigned base = st->epoch;
+            unsigned base = st->cfg.device_epoch ? FC_MK_BASE_DEVICE : st->epoch;
             unsigned extra = (unsigned)st->cfg.extra_arrivals;
             long long budget =
                 st->cfg.spin_clocks > 0 ? st->cfg.spin_clocks : FC_MK_DEFAULT_SPIN_CLOCKS;
@@ -994,7 +995,7 @@ int fc_megak_launch(fc_megak_tab *t)
                                      FC_MK_THREADS, 1, 1, t->shm[it->part], ctx->stream, args,
                                      NULL);
             if (err == CUDA_SUCCESS)
-                st->epoch = base + (unsigned)it->n_bar;
+                st->epoch += (unsigned)it->n_bar;
             break;
         }
         }

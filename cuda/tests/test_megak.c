@@ -17,6 +17,8 @@
  *   timeout      a barrier expecting one block more than the grid aborts within the budget,
  *                fc_megak_check names its op, and the next launch on the context is exact;
  *                fc_megak_poll after a plain sync reports the same abort once
+ *   graph_items  a replay captured into a CUDA graph, launched 3 times: exact with device epochs;
+ *                with the host epoch baked into the graph the later launches must differ (red)
  *   refusals     a grid above residency is refused; a sync or a host copy inside a recording
  *                makes it unreplayable
  *   body_*       every Qwen4 decode kernel with a body, through the engine's ctx calls at
@@ -200,7 +202,7 @@ static void outs_free(uint32_t **o)
 
 static void set_cfg(int grid, int barrier, int drop, int extra, long long spin)
 {
-    fc_megak_cfg c = { grid, barrier, spin, extra, drop, 0 };
+    fc_megak_cfg c = { grid, barrier, spin, extra, drop, 0, 0 };
     fc_megak_config_ctx(g_ctx, &c);
 }
 
@@ -413,6 +415,49 @@ static void test_timeout(void)
         ASSERT_TRUE(d == 0 && ab == 0);
     }
     set_cfg(0, 0, 0, 0, 0);
+    outs_free(ref);
+    chain_free(&k);
+}
+
+/* A replay captured into a CUDA graph and the graph launched 3 times: with device epochs every
+ * launch is exact; with the host's epoch baked into the captured arguments, the later launches'
+ * barriers are already passed and must differ (the red). */
+static void test_graph_items(void)
+{
+    chain_t k;
+    ASSERT_TRUE(chain_init(&k) == 0);
+    uint32_t *ref[NOUT];
+    chain_ref(&k, ref);
+    int differ[2] = { 0, 0 };
+    for (int dev = 1; dev >= 0; dev--) {
+        fc_megak_cfg c = { 0, 0, 0, 0, 0, 0, dev };
+        fc_megak_config_ctx(g_ctx, &c);
+        ASSERT_TRUE(fc_megak_record_begin(g_ctx) == 0);
+        chain_issue(&k);
+        fc_megak_tab *t = fc_megak_record_end(g_ctx);
+        ASSERT_NOT_NULL(t);
+        ASSERT_TRUE(fc_graph_begin_ctx(g_ctx) == 0);
+        const int rc = fc_megak_launch(t);
+        fc_graph *gr = fc_graph_end_ctx(g_ctx);
+        ASSERT_TRUE(rc == 0 && gr != NULL);
+        for (int rep = 0; rep < 3; rep++) {
+            chain_poison(&k);
+            ASSERT_TRUE(fc_graph_launch(gr) == 0);
+            fc_sync_ctx(g_ctx);
+            uint32_t *got[NOUT];
+            chain_read(&k, got);
+            differ[dev] += chain_diff(&k, ref, got) != 0;
+            outs_free(got);
+        }
+        fc_megak_check(g_ctx);
+        fc_graph_free(gr);
+        fc_megak_tab_free(t);
+    }
+    set_cfg(0, 0, 0, 0, 0);
+    printf("    graph_items: device epochs differ %d of 3, host epoch baked differ %d of 3 "
+           "(want 0, > 0)\n", differ[1], differ[0]);
+    ASSERT_TRUE(differ[1] == 0);
+    ASSERT_TRUE(differ[0] > 0);
     outs_free(ref);
     chain_free(&k);
 }
@@ -1090,6 +1135,7 @@ int main(int argc, char **argv)
     RUN_TEST(red_drop);
     RUN_TEST(red_ldg);
     RUN_TEST(timeout);
+    RUN_TEST(graph_items);
     RUN_TEST(refusals);
     RUN_TEST(launch_items);
     RUN_TEST(body_gdn);

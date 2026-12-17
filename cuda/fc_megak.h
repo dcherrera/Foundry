@@ -45,6 +45,8 @@ typedef struct fc_megak_cfg {
     int extra_arrivals;   /* red only: arrivals expected beyond the grid (the barrier times out) */
     int drop_barriers;    /* red only: record no barriers */
     int no_bodies;        /* test only: replay every launch and copy as itself (no megakernel ops) */
+    int device_epoch;     /* each run reads its barrier epoch from the device: a replay may be
+                           * captured into a graph and the graph launched many times */
 } fc_megak_cfg;
 
 /* 1 if ctx can run the megakernel (module loaded, occupancy known). Loads the module on

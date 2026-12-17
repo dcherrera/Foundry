@@ -179,18 +179,25 @@ __device__ __forceinline__ int fc_mk_barrier(fc_mk_sync *s, unsigned target, uns
     }
 
 /* tab: n_ops records (the first rec0 bytes long); base: the epoch before this launch's first
- * barrier; extra: arrivals expected beyond the grid (0; the timeout red sets 1); budget: clocks
- * a wait may spin before it aborts. */
+ * barrier, or FC_MK_BASE_DEVICE: the last released epoch in s (gen / release), read by every
+ * block at entry (no barrier can release before every block has arrived, so all read the same);
+ * extra: arrivals expected beyond the grid (0; the timeout red sets 1); budget: clocks a wait may
+ * spin before it aborts. */
 template <int BAR>
 __device__ __forceinline__ void fc_mk_run(const unsigned char *tab, int n_ops, unsigned rec0,
                                           fc_mk_sync *s, unsigned base, unsigned extra,
                                           long long budget) {
     __shared__ uint4 rec[2][FC_MK_REC_VECS];
-    unsigned epoch = base;
-    if (threadIdx.x == 0)
+    __shared__ unsigned fc_mk_base;
+    if (threadIdx.x == 0) {
         fc_mk_abort_ptr = &s->abort;
+        const volatile fc_mk_sync *vs = s;
+        fc_mk_base = base != FC_MK_BASE_DEVICE ? base
+                     : BAR == FC_MK_BAR_COUNTER ? vs->gen : vs->release;
+    }
     fc_mk_fetch(rec[0], tab, rec0);
     __syncthreads();
+    unsigned epoch = fc_mk_base;
     for (int i = 0; i < n_ops; i++) {
         const fc_mk_op fc_mk_o = *(const fc_mk_op *)rec[i & 1];
         const unsigned char *fc_mk_a = (const unsigned char *)rec[i & 1] + sizeof(fc_mk_op);
