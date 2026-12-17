@@ -113,7 +113,7 @@ __device__ __forceinline__ float fc_kq_byte(uint2 v, int k) {
 __device__ __forceinline__ void fc_kq_stage_single(float *sx, const float *x, int cbase,
                                                    int cend) {
     for (int i = threadIdx.x; i < cend; i += FC_KQ_THREADS)
-        sx[i] = __ldg(x + cbase + i);
+        sx[i] = fc_ld_act(x + cbase + i);
 }
 
 /* Stage one chunk of NC columns; the single-column form when CHUNK is the 2048 chunk. */
@@ -603,14 +603,15 @@ __device__ __forceinline__ void fc_q80_store_row(float *out, float (&p)[NC][4], 
     }
 }
 
+/* bx: the block's row-group index (blockIdx.x launched; a virtual block in the megakernel). */
 template <int NC, int CHUNK>
-__device__ __forceinline__ void fc_q80_body(const unsigned char *w, const float *x, float *out,
-                                            int rows, int cols, int row_stride, int col0,
-                                            int nc) {
+__device__ __forceinline__ void fc_q80_body_vb(const unsigned char *w, const float *x,
+                                               float *out, int rows, int cols, int row_stride,
+                                               int col0, int nc, unsigned bx) {
     float *sx = fc_kq_shared;
     const int lane = threadIdx.x & 31;
     const int sub = lane & (FC_Q80_LANES_PER_ROW - 1);
-    const int row = FC_Q80_ROWS_PER_BLOCK * blockIdx.x + threadIdx.x / FC_Q80_LANES_PER_ROW;
+    const int row = FC_Q80_ROWS_PER_BLOCK * bx + threadIdx.x / FC_Q80_LANES_PER_ROW;
     const bool active = row < rows;
     const unsigned char *row_blk = w + (long long)row * row_stride;
     const bool g4 = (cols & 127) == 0;   /* fc_repack_weight's G4 layout; CHUNKs are x128 */
@@ -634,6 +635,13 @@ __device__ __forceinline__ void fc_q80_body(const unsigned char *w, const float 
         row_blk += nblk * FC_Q80_BLOCK_BYTES;
     }
     fc_q80_store_row<NC>(out, p, rows, row, active, col0, nc);
+}
+
+template <int NC, int CHUNK>
+__device__ __forceinline__ void fc_q80_body(const unsigned char *w, const float *x, float *out,
+                                            int rows, int cols, int row_stride, int col0,
+                                            int nc) {
+    fc_q80_body_vb<NC, CHUNK>(w, x, out, rows, cols, row_stride, col0, nc, blockIdx.x);
 }
 
 /* ---------------------------------------------------------------------------------------
@@ -728,6 +736,7 @@ __device__ __forceinline__ void fc_q80_tile_body(const unsigned char *w, const f
     }
 }
 
+#ifndef FC_MK_BODIES_ONLY   /* entries: left out of the megakernel module (megak_body.cuh) */
 #define FC_Q80_TILE(NAME, R, NC)                                                           \
     extern "C" __global__ void __launch_bounds__(FC_KQ_THREADS)                            \
     NAME(const unsigned char *w, const float *x, float *out, int rows, int cols,          \
@@ -780,6 +789,7 @@ FC_Q80_TILE_MINB(fc_matvec_q80_r4c5, 4, 5, 3)
 FC_Q80_TILE(fc_matvec_q80_r4c5, 4, 5)
 #endif
 FC_Q80_TILE(fc_matvec_q80_r4c8, 4, 8)
+#endif /* FC_MK_BODIES_ONLY */
 
 /* ---------------------------------------------------------------------------------------
  * Q8_0 PARITY matvec: one half of a K-split that is bit-exact with the full kernel.
@@ -892,6 +902,7 @@ __device__ __forceinline__ void fc_q80p_body(const unsigned char *w, const float
     }
 }
 
+#ifndef FC_MK_BODIES_ONLY   /* entries: left out of the megakernel module (megak_body.cuh) */
 #define FC_Q80P(NAME, R, NC, CHUNK)                                                        \
     extern "C" __global__ void __launch_bounds__(FC_KQ_THREADS)                            \
     NAME(const unsigned char *w, const float *x, float *out, int rows, int kh,            \
@@ -919,6 +930,7 @@ FC_Q80P(fc_matvec_q80p_r2c4, 2, 4, 512)
 FC_Q80P(fc_matvec_q80p_r2c5, 2, 5, 512)
 FC_Q80P(fc_matvec_q80p_r2c8, 2, 8, 512)
 FC_Q80P(fc_matvec_q80p_r4c8, 4, 8, 512)
+#endif /* FC_MK_BODIES_ONLY */
 
 /* ---------------------------------------------------------------------------------------
  * Q2_0_g128: activation-quantised integer dot per 32-element sub-block.
@@ -1080,6 +1092,7 @@ FC_KQ_BODY_ALIAS(fc_f32_body, (fc_dense_body<FC_DENSE_F32, NC>))
 FC_KQ_BODY_ALIAS(fc_f16_body, (fc_dense_body<FC_DENSE_F16, NC>))
 FC_KQ_BODY_ALIAS(fc_bf16_body, (fc_dense_body<FC_DENSE_BF16, NC>))
 
+#ifndef FC_MK_BODIES_ONLY   /* entries: left out of the megakernel module (megak_body.cuh) */
 #define FC_KQ_BATCHED(NAME, BODY, NC)                                                      \
     extern "C" __global__ void NAME(const unsigned char *w, const float *x, float *out,    \
                                     int rows, int cols, int row_stride, int n) {           \
@@ -1109,3 +1122,4 @@ extern "C" __global__ void fc_matvec_q2_0(const unsigned char *w, const float *x
                                           int rows, int cols, int row_stride) {
     fc_q2_0_body(w, x, out, rows, cols, row_stride);
 }
+#endif /* FC_MK_BODIES_ONLY */

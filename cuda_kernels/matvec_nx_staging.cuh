@@ -36,7 +36,7 @@
  *     [0, NC) x [0, cend); nested iterates that product set directly.
  *   - each address is written exactly ONCE by exactly ONE thread in both forms,
  *     so the change of *order* is unobservable.
- *   - the value written is the same expression: __ldg of the same address, or
+ *   - the value written is the same expression: fc_ld_act of the same address, or
  *     the same 0.0f for a column past nc.
  *   - both sit between the same two __syncthreads() of the caller, which are
  *     NOT part of this macro and are not moved.
@@ -73,6 +73,8 @@
 
 #ifndef FC_MATVEC_NX_STAGING_CUH
 #define FC_MATVEC_NX_STAGING_CUH
+
+#include "megak_body.cuh"   /* fc_ld_act: the x reads below */
 
 /* Activation floats staged per column per chunk. Also the COMPILE-TIME shared
  * stride between columns, which is why it is not the same thing as `cend`. */
@@ -177,7 +179,7 @@
         for (int i = threadIdx.x; i < (NC) * (CEND); i += 256) {                \
             int c = i / (CEND), e = i - c * (CEND);                             \
             (SH_X)[c * FC_NX_CHUNK + e] = (c < (NC_LIVE))                       \
-                ? XF(__ldg((X) + (size_t)((COL0) + c) * (COLS) + (CBASE) + e))  \
+                ? XF(fc_ld_act((X) + (size_t)((COL0) + c) * (COLS) + (CBASE) + e))  \
                 : 0.0f;                                                         \
         }                                                                      \
     } while (0)
@@ -203,7 +205,7 @@
                     (X) + (size_t)((COL0) + nxc) * (COLS) + (CBASE);            \
                 FC_NX_STAGE_ROLLED                                              \
                 for (int e = (int)threadIdx.x; e < (CEND); e += 256)            \
-                    nxdst[e] = XF(__ldg(nxsrc + e));                            \
+                    nxdst[e] = XF(fc_ld_act(nxsrc + e));                            \
             } else {                                                            \
                 FC_NX_STAGE_ROLLED                                              \
                 for (int e = (int)threadIdx.x; e < (CEND); e += 256)            \
@@ -237,7 +239,7 @@
             _Pragma("unroll")                                                   \
             for (int nxc = 0; nxc < (NC); nxc++)                                \
                 (SH_X)[nxc * FC_NX_CHUNK + nxe] = (nxc < (NC_LIVE))              \
-                    ? XF(__ldg((X) + (size_t)((COL0) + nxc) * (COLS)             \
+                    ? XF(fc_ld_act((X) + (size_t)((COL0) + nxc) * (COLS)             \
                                + (CBASE) + nxe))                                \
                     : 0.0f;                                                     \
         }                                                                       \

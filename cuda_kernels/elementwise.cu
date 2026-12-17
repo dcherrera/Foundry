@@ -12,14 +12,22 @@
  *   - Max 1024 threads per block, 48 KB shared memory per SM
  */
 
+#include "megak_body.cuh"
+
 extern "C" {
 
 /* out[i] = a[i] + b[i] */
-__global__ void fc_add(const float *a, const float *b, float *out, int n) {
-    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+__device__ __forceinline__ void fc_add_body(const float *a, const float *b, float *out, int n,
+                                            const fc_vb &v) {
+    int idx = v.x * v.bd + threadIdx.x;
     if (idx < n) {
         out[idx] = a[idx] + b[idx];
     }
+}
+
+#ifndef FC_MK_BODIES_ONLY
+__global__ void fc_add(const float *a, const float *b, float *out, int n) {
+    fc_add_body(a, b, out, n, fc_vb_hw());
 }
 
 /* out[i] = a[i] * b[i] */
@@ -102,5 +110,7 @@ __global__ void fc_xchg_2d(const uint4 *own, const uint4 *peer, uint4 *dst, int 
         }
     }
 }
+
+#endif /* FC_MK_BODIES_ONLY */
 
 } /* extern "C" */
