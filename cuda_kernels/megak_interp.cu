@@ -223,8 +223,14 @@ __device__ __forceinline__ void fc_mk_run(const unsigned char *tab, int n_ops, u
 }
 
 
+/* Resident blocks per SM the register budget is set for (ptxas caps registers at
+ * 128K / (256 x this)): 5 = 102 registers, grid 65. */
+#ifndef FC_MK_MIN_BLOCKS
+#define FC_MK_MIN_BLOCKS 5
+#endif
+
 #define FC_MK_ENTRY(NAME, BAR)                                                             \
-    extern "C" __global__ void __launch_bounds__(FC_MK_THREADS)                            \
+    extern "C" __global__ void __launch_bounds__(FC_MK_THREADS, FC_MK_MIN_BLOCKS)           \
     NAME(const unsigned char *tab, int n_ops, unsigned rec0, fc_mk_sync *s, unsigned base,  \
          unsigned extra, long long budget) {                                               \
         fc_mk_run<BAR>(tab, n_ops, rec0, s, base, extra, budget);                          \
