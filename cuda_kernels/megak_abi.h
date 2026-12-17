@@ -26,17 +26,21 @@ enum {
 /* op flags */
 #define FC_MK_OP_BARRIER 1u   /* every block waits here until all blocks finished the op */
 
-/* One recorded launch: body, grid (gx * gy * gz virtual blocks), block threads, dynamic
- * shared bytes and the byte offset of its packed kernel arguments in the table's argument
- * buffer (each argument at its natural alignment, as cuLaunchKernel's parameter buffer). */
+/* One recorded launch is one record of the table: this header, then its packed kernel
+ * arguments (each at its natural alignment, as cuLaunchKernel's parameter buffer), padded to
+ * 16 bytes. Header: body, grid (gx * gy * gz virtual blocks), block threads, dynamic shared
+ * bytes and the record's size in bytes (header + arguments). */
 typedef struct fc_mk_op {
     unsigned body;
     unsigned flags;
     unsigned gx, gy, gz;
     unsigned bd;
     unsigned shm;
-    unsigned arg;
+    unsigned size;
 } fc_mk_op;
+
+/* Largest record (header + arguments); the megakernel stages two in shared memory. */
+#define FC_MK_REC_MAX 256
 
 /* Barrier variants (one megakernel entry each). */
 #define FC_MK_BAR_COUNTER 0   /* one atomic arrival counter; the last arrival releases */

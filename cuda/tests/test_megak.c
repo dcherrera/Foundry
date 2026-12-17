@@ -472,7 +472,7 @@ static void bench_modes(const char *what, int width, issue_fn fn, void *arg, int
         }
     }
 
-    const int grids[] = { 13, 26, 39, 52, 104 };
+    const int grids[] = { 13, 26, 39, 52, 65, 78, 91 };
     for (int bar = 0; bar < FC_MK_BAR_VARIANTS; bar++)
         for (size_t gi = 0; gi < sizeof(grids) / sizeof(grids[0]); gi++) {
             set_cfg(grids[gi], bar, 0, 0, 0);

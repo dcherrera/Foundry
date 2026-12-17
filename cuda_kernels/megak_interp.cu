@@ -8,8 +8,8 @@
  *         refuses to record them otherwise).
  * @todo   None
  *
- * The host records a chain of launches (cuda/fc_megak.c) into an op table: body id, grid,
- * block threads, dynamic shared bytes and the packed arguments. One launch of this kernel
+ * The host records a chain of launches (cuda/fc_megak.c) into an op table of records: body
+ * id, grid, block threads, dynamic shared bytes and the packed arguments. One launch of this kernel
  * replays the chain: every physical block walks the table; for op i it runs virtual blocks
  * vb = blockIdx.x, blockIdx.x + gridDim.x, ... < gx * gy * gz through the op's body, then
  * waits at a software grid barrier if the op is flagged. Each output is computed by the
@@ -31,31 +31,26 @@
 #include "matvec_kquants.cu"
 
 /* ---------------------------------------------------------------------------------------
- * Arguments and the op descriptor (read-only for the whole launch, so __ldg is coherent)
+ * Op records. The table is read-only for the whole launch. Record i + 1 is fetched into
+ * shared memory while op i runs and waits at its barrier, so an op starts with no dependent
+ * global load; its header and arguments are read from shared.
  * ------------------------------------------------------------------------------------- */
 
+#define FC_MK_REC_VECS (FC_MK_REC_MAX / 16)
+
+/* Threads 0 .. size/16 - 1 copy the record at rec (size bytes) into dst. */
+__device__ __forceinline__ void fc_mk_fetch(uint4 *dst, const unsigned char *rec, unsigned size) {
+    if (threadIdx.x < size / 16)
+        dst[threadIdx.x] = __ldg((const uint4 *)rec + threadIdx.x);
+}
+
 __device__ __forceinline__ unsigned long long fc_mk_u64(const unsigned char *a, unsigned off) {
-    return __ldg((const unsigned long long *)(a + off));
+    return *(const unsigned long long *)(a + off);
 }
 __device__ __forceinline__ int fc_mk_i32(const unsigned char *a, unsigned off) {
-    return __ldg((const int *)(a + off));
+    return *(const int *)(a + off);
 }
 #define FC_MK_PTR(T, a, off) ((T)fc_mk_u64((a), (off)))
-
-__device__ __forceinline__ fc_mk_op fc_mk_load_op(const fc_mk_op *p) {
-    const uint4 lo = __ldg((const uint4 *)p);
-    const uint4 hi = __ldg((const uint4 *)p + 1);
-    fc_mk_op op;
-    op.body = lo.x;
-    op.flags = lo.y;
-    op.gx = lo.z;
-    op.gy = lo.w;
-    op.gz = hi.x;
-    op.bd = hi.y;
-    op.shm = hi.z;
-    op.arg = hi.w;
-    return op;
-}
 
 /* Virtual block vb of the op as launched block coordinates (x fastest, as the hardware). */
 __device__ __forceinline__ fc_vb fc_mk_vb(const fc_mk_op &op, unsigned vb) {
@@ -151,18 +146,25 @@ __device__ __forceinline__ int fc_mk_barrier(fc_mk_sync *s, unsigned target, uns
         }                                                                                  \
     }
 
-/* ops: n_ops descriptors; args: the packed arguments; base: the epoch before this launch's
- * first barrier; extra: arrivals expected beyond the grid (0; the timeout red sets 1);
- * budget: clocks a wait may spin before it aborts. */
+/* tab: n_ops records (the first rec0 bytes long); base: the epoch before this launch's first
+ * barrier; extra: arrivals expected beyond the grid (0; the timeout red sets 1); budget: clocks
+ * a wait may spin before it aborts. */
 template <int BAR>
-__device__ __forceinline__ void fc_mk_run(const fc_mk_op *ops, int n_ops,
-                                          const unsigned char *args, fc_mk_sync *s,
-                                          unsigned base, unsigned extra, long long budget) {
+__device__ __forceinline__ void fc_mk_run(const unsigned char *tab, int n_ops, unsigned rec0,
+                                          fc_mk_sync *s, unsigned base, unsigned extra,
+                                          long long budget) {
+    __shared__ uint4 rec[2][FC_MK_REC_VECS];
     unsigned epoch = base;
+    fc_mk_fetch(rec[0], tab, rec0);
+    __syncthreads();
     for (int i = 0; i < n_ops; i++) {
-        const fc_mk_op op = fc_mk_load_op(ops + i);
-        const unsigned char *a = args + op.arg;
+        const fc_mk_op op = *(const fc_mk_op *)rec[i & 1];
+        const unsigned char *a = (const unsigned char *)rec[i & 1] + sizeof(fc_mk_op);
         const unsigned nvb = op.gx * op.gy * op.gz;
+        /* fetch the largest record size: the host pads the table so this stays inside it */
+        tab += op.size;
+        if (i + 1 < n_ops)
+            fc_mk_fetch(rec[(i + 1) & 1], tab, FC_MK_REC_MAX);
         switch (op.body) {
         case FC_MK_BODY_ADD: {
             const float *x = FC_MK_PTR(const float *, a, 0);
@@ -191,15 +193,17 @@ __device__ __forceinline__ void fc_mk_run(const fc_mk_op *ops, int n_ops,
             epoch++;
             if (fc_mk_barrier<BAR>(s, epoch, gridDim.x + extra, budget, i))
                 return;
+        } else {
+            __syncthreads();   /* record i + 1 staged; record i's slot free for i + 2 */
         }
     }
 }
 
 #define FC_MK_ENTRY(NAME, BAR)                                                             \
     extern "C" __global__ void __launch_bounds__(FC_MK_THREADS)                            \
-    NAME(const fc_mk_op *ops, int n_ops, const unsigned char *args, fc_mk_sync *s,         \
-         unsigned base, unsigned extra, long long budget) {                                \
-        fc_mk_run<BAR>(ops, n_ops, args, s, base, extra, budget);                          \
+    NAME(const unsigned char *tab, int n_ops, unsigned rec0, fc_mk_sync *s, unsigned base,  \
+         unsigned extra, long long budget) {                                               \
+        fc_mk_run<BAR>(tab, n_ops, rec0, s, base, extra, budget);                          \
     }
 
 FC_MK_ENTRY(fc_megak_run_counter, FC_MK_BAR_COUNTER)
