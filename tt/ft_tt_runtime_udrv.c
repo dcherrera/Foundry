@@ -226,6 +226,25 @@ static int find_card(int device_index, ft_tt_runtime_udrv *udrv)
  * (`arch->tlb.kernel_window_index`, 201) is skipped outright: claiming it out
  * from under a loaded tt-kmd corrupts the driver's own telemetry reads.
  */
+/** One bank's window count: `env` (FT_TT_UDRV_REGISTER_WINDOWS / FT_TT_UDRV_BULK_WINDOWS) when set to 1..max, else
+ *  FT_TT_UDRV_WINDOWS's. The two banks' working sets differ: a 48 + 16 member layout misses on the register bank at
+ *  64 windows (68 % hit) while the bulk bank already hits 98 %. */
+static uint32_t bank_windows(const char *env)
+{
+    const char *value = getenv(env);
+    char *end = NULL;
+    long parsed;
+
+    if (!value || !*value)
+        return ft_tt_udrv_noc_bank_windows_selected();
+    parsed = strtol(value, &end, 10);
+    if (end && *end == '\0' && parsed >= 1 && parsed <= (long)FT_TT_UDRV_NOC_BANK_MAX_WINDOWS)
+        return (uint32_t)parsed;
+    ft_tt_log_error("tt runtime udrv: %s=%s is not 1..%u — using FT_TT_UDRV_WINDOWS", env, value,
+                    FT_TT_UDRV_NOC_BANK_MAX_WINDOWS);
+    return ft_tt_udrv_noc_bank_windows_selected();
+}
+
 static int open_window_bank(ft_tt_runtime_udrv *udrv, bool write_combine, const char *name,
                             uint32_t windows, ft_tt_udrv_noc_bank *out_bank)
 {
@@ -434,7 +453,7 @@ static int runtime_udrv_open_locked(int device_index, ft_tt_runtime_udrv *udrv,
     if (rc != FT_TT_OK)
         return rc;
 
-    rc = open_window_bank(udrv, false, "register", ft_tt_udrv_noc_bank_windows_selected(),
+    rc = open_window_bank(udrv, false, "register", bank_windows("FT_TT_UDRV_REGISTER_WINDOWS"),
                           &udrv->control);
     if (rc != FT_TT_OK)
         return rc;
@@ -460,7 +479,7 @@ static int runtime_udrv_open_locked(int device_index, ft_tt_runtime_udrv *udrv,
         return rc;
     }
 
-    rc = open_window_bank(udrv, true, "bulk", ft_tt_udrv_noc_bank_windows_selected(),
+    rc = open_window_bank(udrv, true, "bulk", bank_windows("FT_TT_UDRV_BULK_WINDOWS"),
                           &udrv->bulk);
     if (rc != FT_TT_OK)
         return rc;
