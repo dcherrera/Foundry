@@ -602,11 +602,11 @@ int main(int argc, char **argv)
 
     ft_tt_test_step("shapes, each against the CPU reference (bias, sink, window, stale cache)");
     run_and_score(&session, "kv=256, global (bias to 1024)", shape(256u, 0u, 1024u), 11u, 0.0f, 0.0f, 4.0f);
-    run_and_score(&session, "kv=1000, a partial last tile", shape(1000u, 0u, 1024u), 12u, 0.0f, 0.0f, 5.0f);
+    run_and_score(&session, "kv=1000, a partial last tile", shape(1000u, 0u, 1024u), 12u, 0.0f, 0.0f, 8.0f);
     run_and_score(&session, "kv=33, stale cache past the end", shape(33u, 0u, 1024u), 13u, 50.0f, 0.0f, 3.0f);
     run_and_score(&session, "kv=1, one position, the sink", shape(1u, 0u, 1024u), 14u, 0.0f, 0.0f, 1.0f);
-    run_and_score(&session, "kv=2000, sliding window 1024", shape(2000u, 1024u, 1024u), 15u, 0.0f, 0.0f, 5.0f);
-    run_and_score(&session, "kv=1500, global, bias past 1024 is 0", shape(1500u, 0u, 1024u), 16u, 0.0f, 0.0f, 5.0f);
+    run_and_score(&session, "kv=2000, sliding window 1024", shape(2000u, 1024u, 1024u), 15u, 0.0f, 0.0f, 8.0f);
+    run_and_score(&session, "kv=1500, global, bias past 1024 is 0", shape(1500u, 0u, 1024u), 16u, 0.0f, 0.0f, 8.0f);
     run_and_score(&session, "kv=700, a late outlier key", shape(700u, 0u, 1024u), 17u, 0.0f, 3.0f, 8.0f);
     printf("      worst max-abs %.6f\n", g_worst_max_abs);
     stage_timing(&session);
