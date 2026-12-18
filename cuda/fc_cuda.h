@@ -91,6 +91,14 @@ fc_cuda_ctx* fc_cuda_init_device_flags(int device_id, int flags);
  * cuBLAS handle, stream and context. Safe to call with NULL. */
 void fc_cuda_ctx_free(fc_cuda_ctx *ctx);
 
+/* cuProfilerStart (start = 1) or cuProfilerStop (0) with every live context current in turn
+ * (a profiler's start / stop applies to the current context; foundry's are not left current),
+ * for `nvprof --profile-from-start off`. The number of contexts, or -1 (no driver, or a call
+ * failed).
+ *
+ * Thread-safe: no. Reentrant: no */
+int fc_cuda_profiler(int start);
+
 /* Returns true if the context is initialized and ready. */
 bool fc_cuda_ctx_available(const fc_cuda_ctx *ctx);
 
