@@ -120,6 +120,8 @@ __global__ void fc_rope_neox_partial_nx(float *data, int n_heads, int head_dim,
  * is identical to fc_rope_neox_partial at pos = pos[t] -> bit-exact per
  * user vs decoding alone.
  */
+/* FC_MK_REG(fc_rope_neox_partial_pos, NOSYNC, float *data, int n_heads, int head_dim,
+ *           int rope_dim, const int *pos, float theta_base) */
 __global__ void fc_rope_neox_partial_pos(float *data, int n_heads,
                                          int head_dim, int rope_dim,
                                          const int *pos, float theta_base) {

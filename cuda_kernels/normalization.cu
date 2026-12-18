@@ -25,6 +25,8 @@ extern "C" {
  *
  * weight may be NULL (passed as 0 device pointer) — if so, skip scaling.
  */
+/* FC_MK_REG(fc_rms_norm, SYNC, const float *x, const float *weight, float *out, int n,
+ *           float eps) */
 __global__ void fc_rms_norm(const float *x, const float *weight, float *out,
                             int n, float eps) {
     extern __shared__ float sdata[];
@@ -143,6 +145,8 @@ __global__ void fc_softmax(const float *x, float *out, int rows, int cols) {
  *
  * weight may be NULL (passed as 0 device pointer) — if so, skip scaling.
  */
+/* FC_MK_REG(fc_qk_rms_norm, SYNC, float *data, const float *weight, int n_heads, int head_dim,
+ *           float eps) */
 __global__ void fc_qk_rms_norm(float *data, const float *weight,
                                int n_heads, int head_dim, float eps) {
     extern __shared__ float sdata[];
@@ -191,6 +195,8 @@ __global__ void fc_qk_rms_norm(float *data, const float *weight,
  * Launched with `rows` blocks, blockDim.x threads (the single-row
  * launcher's choice: min(256, n)). Shared: blockDim.x * sizeof(float).
  */
+/* FC_MK_REG(fc_rms_norm_nx, SYNC, const float *x, const float *weight, float *out, int n,
+ *           float eps, int rows) */
 __global__ void fc_rms_norm_nx(const float *x, const float *weight, float *out,
                                int n, float eps, int rows) {
     extern __shared__ float sdata[];

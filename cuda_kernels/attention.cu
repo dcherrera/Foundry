@@ -79,6 +79,7 @@
 #define FC_ATTN_K_STRIDE(hd)  ((hd) + FC_ATTN_K_PAD)
 
 #include "kvq4_format.cuh"
+#include "megak_shared.cuh"
 
 /* Sliding-window tile predicate: is the key tile [j0, j0+tk) attended by the
  * query at absolute position cur_pos? True when attn_win <= 0 (full attention),
@@ -2082,6 +2083,10 @@ __global__ void fc_attn_kv_append_slots(const float *k_new, const float *v_new,
  * k_win/v_win:     [nslots][n_head_kv][FC_KVQ4_WMAX][head_dim] fp16
  *
  * Grid (nslots, n_head_kv), block head_dim threads (multiple of 32). */
+/* FC_MK_REG(fc_attn_kv_append_slots_q4, SYNC, const float *k_new, const float *v_new,
+ *           unsigned char *k_cache, unsigned char *v_cache, __half *k_sink, __half *v_sink,
+ *           __half *k_win, __half *v_win, int n_head_kv, int head_dim, int max_seq,
+ *           const int *pos, int sink, int win, const int *rows) */
 __global__ void fc_attn_kv_append_slots_q4(const float *k_new,
                                            const float *v_new,
                                            unsigned char *k_cache,
@@ -2107,8 +2112,8 @@ __global__ void fc_attn_kv_append_slots_q4(const float *k_new,
     int lane = tid & (FC_KVQ4_BLK - 1);
 
     /* Shared staging for the shuffle-free block quantizer (Kepler-safe). */
-    __shared__ float s_k[FC_KVQ4_MAX_HEAD_DIM];
-    __shared__ float s_v[FC_KVQ4_MAX_HEAD_DIM];
+    FC_MK_SHARED(float, s_k, FC_KVQ4_MAX_HEAD_DIM, 0);
+    FC_MK_SHARED(float, s_v, FC_KVQ4_MAX_HEAD_DIM, FC_KVQ4_MAX_HEAD_DIM * 4);
     float kf = k_new[src];
     float vf = v_new[src];
     s_k[tid] = kf;

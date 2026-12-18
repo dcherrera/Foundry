@@ -1100,8 +1100,26 @@ FC_KQ_BODY_ALIAS(fc_bf16_body, (fc_dense_body<FC_DENSE_BF16, NC>))
     FC_KQ_BATCHED(PREFIX##_nx, BODY, 4)                                                    \
     FC_KQ_BATCHED(PREFIX##_nx8, BODY, 8)
 
+/* FC_MK_REG(fc_matvec_q4k, SYNC, const unsigned char *w, const float *x, float *out, int rows,
+ *           int cols, int row_stride)
+ * FC_MK_REG(fc_matvec_q4k_nx2, SYNC, const unsigned char *w, const float *x, float *out,
+ *           int rows, int cols, int row_stride, int n)
+ * FC_MK_REG(fc_matvec_q4k_nx, SYNC, const unsigned char *w, const float *x, float *out,
+ *           int rows, int cols, int row_stride, int n) */
 FC_KQ_FAMILY(fc_matvec_q4k, fc_q4k_body)
+/* FC_MK_REG(fc_matvec_q5k, SYNC, const unsigned char *w, const float *x, float *out, int rows,
+ *           int cols, int row_stride)
+ * FC_MK_REG(fc_matvec_q5k_nx2, SYNC, const unsigned char *w, const float *x, float *out,
+ *           int rows, int cols, int row_stride, int n)
+ * FC_MK_REG(fc_matvec_q5k_nx, SYNC, const unsigned char *w, const float *x, float *out,
+ *           int rows, int cols, int row_stride, int n) */
 FC_KQ_FAMILY(fc_matvec_q5k, fc_q5k_body)
+/* FC_MK_REG(fc_matvec_q6k, SYNC, const unsigned char *w, const float *x, float *out, int rows,
+ *           int cols, int row_stride)
+ * FC_MK_REG(fc_matvec_q6k_nx2, SYNC, const unsigned char *w, const float *x, float *out,
+ *           int rows, int cols, int row_stride, int n)
+ * FC_MK_REG(fc_matvec_q6k_nx, SYNC, const unsigned char *w, const float *x, float *out,
+ *           int rows, int cols, int row_stride, int n) */
 FC_KQ_FAMILY(fc_matvec_q6k, fc_q6k_body)
 /* FC_MK_REG(fc_matvec_q80, SYNC, const unsigned char *w, const float *x, float *out, int rows,
  *           int cols, int row_stride)

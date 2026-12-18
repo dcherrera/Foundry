@@ -1231,6 +1231,9 @@ __global__ void fc_moe_down_q80(const unsigned char *down_all,
     const float *xt = x + (size_t)tok * cols;                                 \
     int e = __ldg(top_idx + (size_t)tok * k + slot);
 
+/* FC_MK_REG(fc_moe_gateup_q3k_nx, SYNC, const unsigned char *gate_all,
+ *           const unsigned char *up_all, const float *x, const int *top_idx, float *hid, int k,
+ *           int ff, int cols, int row_stride) */
 FC_MOE_OTHER void fc_moe_gateup_q3k_nx(const unsigned char *gate_all,
                                      const unsigned char *up_all,
                                      const float *x, const int *top_idx,
@@ -1245,6 +1248,9 @@ FC_MOE_OTHER void fc_moe_gateup_q3k_nx(const unsigned char *gate_all,
 /* Batched (prefill / multi-user decode) Q4_K gate+up — fc_moe_gateup_q4k with
  * grid.z = token, exactly as _q3k_nx is to _q3k. Per token bit-exact with the
  * single-token Q4_K kernel (same warp body). */
+/* FC_MK_REG(fc_moe_gateup_q4k_nx, SYNC, const unsigned char *gate_all,
+ *           const unsigned char *up_all, const float *x, const int *top_idx, float *hid, int k,
+ *           int ff, int cols, int row_stride) */
 FC_MOE_OTHER void fc_moe_gateup_q4k_nx(const unsigned char *gate_all,
                                      const unsigned char *up_all,
                                      const float *x, const int *top_idx,
@@ -1352,6 +1358,9 @@ __global__ void fc_moe_gateup_q80_nxp(const unsigned char *gate_all,
     top_wt += (size_t)tok * k;                                                \
     out += (size_t)tok * rows;
 
+/* FC_MK_REG(fc_moe_down_q3k_nx, SYNC, const unsigned char *down_all, const float *hid,
+ *           const int *top_idx, const float *top_wt, float *out, int k, int rows, int ff,
+ *           int row_stride, int wpp) */
 FC_MOE_OTHER void fc_moe_down_q3k_nx(const unsigned char *down_all,
                                    const float *hid, const int *top_idx,
                                    const float *top_wt, float *out, int k,
@@ -1360,6 +1369,9 @@ FC_MOE_OTHER void fc_moe_down_q3k_nx(const unsigned char *down_all,
     FC_MOE_DOWN_BODY(FC_Q3K_RBLOCK_BYTES, fc_q3k_sb_lane_grp2)
 }
 
+/* FC_MK_REG(fc_moe_down_q4k_nx, SYNC, const unsigned char *down_all, const float *hid,
+ *           const int *top_idx, const float *top_wt, float *out, int k, int rows, int ff,
+ *           int row_stride, int wpp) */
 FC_MOE_OTHER void fc_moe_down_q4k_nx(const unsigned char *down_all,
                                    const float *hid, const int *top_idx,
                                    const float *top_wt, float *out, int k,
@@ -1368,6 +1380,9 @@ FC_MOE_OTHER void fc_moe_down_q4k_nx(const unsigned char *down_all,
     FC_MOE_DOWN_BODY(FC_Q4K_RBLOCK_BYTES, fc_q4k_sb_lane_grp2)
 }
 
+/* FC_MK_REG(fc_moe_down_q6k_nx, SYNC, const unsigned char *down_all, const float *hid,
+ *           const int *top_idx, const float *top_wt, float *out, int k, int rows, int ff,
+ *           int row_stride, int wpp) */
 FC_MOE_OTHER void fc_moe_down_q6k_nx(const unsigned char *down_all,
                                    const float *hid, const int *top_idx,
                                    const float *top_wt, float *out, int k,
@@ -1496,6 +1511,8 @@ FC_MOE_OTHER void fc_moe_shexp_dot_gate_nx(const float *gate_w, const float *x,
  * __fmul_rn/__fadd_rn so moe_out + shexp*sg can never contract into an FMA
  * the three separate kernels could not form. BIT-EXACT.
  * Launch: grid ntok, 256 threads, shared 256 * sizeof(float). */
+/* FC_MK_REG(fc_moe_shexp_gate_combine_nx, SYNC, const float *gate_w, const float *x,
+ *           float *shexp, const float *moe_out, float *block_out, float *hidden, int n) */
 FC_MOE_OTHER void fc_moe_shexp_gate_combine_nx(const float *gate_w,
                                              const float *x, float *shexp,
                                              const float *moe_out,
