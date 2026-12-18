@@ -463,6 +463,18 @@ static CUresult fc_mk_rec_op(struct fc_mk_rec *r, int part, int body, unsigned g
     return CUDA_SUCCESS;
 }
 
+/* FC_MEGAK_VERBOSE (read once): 1 = refusals and unloaded bodies, 2 = also every launch a
+ * recording replays as a launch, with the reason. */
+static int fc_mk_verbose(void)
+{
+    static int v = -1;
+    if (v < 0) {
+        const char *e = getenv("FC_MEGAK_VERBOSE");
+        v = e && e[0] ? atoi(e) : 0;
+    }
+    return v;
+}
+
 static CUresult fc_mk_rec_launch(CUfunction f, unsigned gx, unsigned gy, unsigned gz,
                                  unsigned bx, unsigned by, unsigned bz, unsigned shm,
                                  CUstream stream, void **args, void **extra)
@@ -505,6 +517,11 @@ static CUresult fc_mk_rec_launch(CUfunction f, unsigned gx, unsigned gy, unsigne
             return rc;
     }
     /* replay as a launch */
+    if (fc_mk_verbose() >= 2)
+        fprintf(stderr, "[fc_megak] launch item %s (%u x %u x %u, %u threads): %s\n", fn->name, gx,
+                gy, gz, bx, !fn->body ? "no body" : !st->body_ok[fn->body] ? "body not checked"
+                : fc_mk_reg[fn->body].heavy ? "heavy body" : st->cfg.no_bodies ? "bodies off"
+                : !shape_ok ? "block shape" : "arguments too large");
     if (fc_mk_close(r, part) != 0)
         return fc_mk_rec_refuse("out of host memory");
     fc_mk_item *it = fc_mk_item_new(r, FC_MK_ITEM_LAUNCH, part);
