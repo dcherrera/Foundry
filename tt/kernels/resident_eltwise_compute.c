@@ -39,6 +39,7 @@
 #ifdef FT_TRISC_MATH
 #include "ft_tensix_compute_math.h"
 #include "ft_tensix_math_eltwise_sfpu.h"
+#include "ft_tensix_sfpu_inkling_ctrl.h"
 #endif
 #ifdef FT_TRISC_UNPACK
 #include "ft_tensix_compute_unpack.h"
@@ -167,6 +168,25 @@ static void apply_mul_rne(void)
     FT_TENSIX_MATH(ft_tensix_math_mul_rne_tile());
 }
 
+/* Inkling's loop-controller gates (ft_tt_op_vector.h FT_TT_OP_VECTOR_FN_TANH_MUL / _ONE_MINUS_TANH_MUL): binary by
+ * resident_vector_protocol.h's arity rule (>= kVecFnAdd); named here so that header, and every program that includes
+ * it, does not move. */
+enum { kVecFnTanhMul = 8 };
+enum { kVecFnOneMinusTanhMul = 9 };
+
+/** y = tanh(a) * b (or b - tanh(a) * b) for one tile, on the SFPU in fp32: a and b copied into Dst tiles 0 and 1,
+ *  as MUL_RNE. */
+static void apply_tanh_mul(int one_minus)
+{
+    eltwise_copy_init(cb_in0);
+    FT_TENSIX_UNPACK(ft_tensix_unpack_a(cb_in0, 0));
+    FT_TENSIX_MATH(ft_tensix_math_datacopy(0));
+    FT_TENSIX_UNPACK(ft_tensix_unpack_a(cb_in1, 0));
+    FT_TENSIX_MATH(ft_tensix_math_datacopy(1));
+    FT_TENSIX_MATH(ft_tensix_math_sfpu_generic_init());
+    FT_TENSIX_MATH(ft_tensix_math_tanh_mul_tile(one_minus));
+}
+
 /* ===== Per-descriptor steps ============================================================= */
 
 /** Configure the units for `function` once per descriptor. */
@@ -227,6 +247,12 @@ static void apply_to_dst(uint32_t function, bool row0)
         break;
     case kVecFnMulRne:
         apply_mul_rne();
+        break;
+    case kVecFnTanhMul:
+        apply_tanh_mul(0);
+        break;
+    case kVecFnOneMinusTanhMul:
+        apply_tanh_mul(1);
         break;
     default:
         break;
