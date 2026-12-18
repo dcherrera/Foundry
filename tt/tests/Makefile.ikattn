@@ -54,3 +54,18 @@ clean:
 	rm -rf $(BUILD) $(CARD_BUILD)
 
 -include $(wildcard $(BUILD)/*.d) $(wildcard $(CARD_BUILD)/*.d)
+
+# The pre-ops header against the CPU reference (no card).
+PREOP_TARGET := $(BUILD)/test_inkling_preop
+.PHONY: preop
+preop: $(PREOP_TARGET)
+	./$(PREOP_TARGET)
+$(PREOP_TARGET): test_inkling_preop.c ../kernels/ft_tt_inkling_preop.h ft_tt_test_report.c | $(BUILD)
+	$(CC) $(CFLAGS) -ffp-contract=off -fno-fast-math -o $@ test_inkling_preop.c ft_tt_test_report.c $(LDLIBS)
+
+PRE_CARD_TARGET := $(CARD_BUILD)/test_ikattn_pre_card
+card: $(PRE_CARD_TARGET)
+$(PRE_CARD_TARGET): test_ikattn_pre_card.c ../kernels/ft_tt_inkling_preop.h $(BACKEND) $(CONVERT_SRC) $(SUPPORT) \
+                    $(CARD_SUPPORT) | $(CARD_BUILD)
+	$(CC) $(CFLAGS) -ffp-contract=off -fno-fast-math $(DEPFLAGS) -o $@ $< $(BACKEND) $(CONVERT_SRC) $(SUPPORT) \
+	    $(CARD_SUPPORT) $(LDLIBS)

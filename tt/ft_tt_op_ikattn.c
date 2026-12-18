@@ -18,8 +18,9 @@
 #include "ft_tt_op_l1_layout.h"
 
 #define IKATTN_KV_BLOCKS 2u
-/** QSTAGE holds the group's raw Q tiles, then the aux tiles it spans: up to 1 + 16. */
-#define IKATTN_AUX_STAGE_MAX 17u
+/** QSTAGE holds the group's raw Q tiles, then the aux tiles it spans (up to 1 + 16), or in the `ikattn_pre` program
+ *  the raw projections (q, k, v, r, the sink, two tap tiles: 25 at Inkling's shape). */
+#define IKATTN_AUX_STAGE_MAX 32u
 
 static uint32_t pack_coordinate(const ft_tt_op_operand *operand)
 {
@@ -180,4 +181,61 @@ void ft_tt_op_ikattn_build_table(const float *rel_bias, uint32_t rel_rows, uint3
 uint32_t ft_tt_op_ikattn_bias_row0(int64_t d_at_row0, uint32_t pos, uint32_t first)
 {
     return (uint32_t)(d_at_row0 - ((int64_t)pos - (int64_t)first));
+}
+
+int ft_tt_op_ikattn_pre_extension(const ft_tt_op_ikattn_pre *pre, uint32_t out_words[FT_TT_OP_IKATTN_WORDS])
+{
+    union { float f; uint32_t u; } tau;
+
+    if (!pre || !out_words || (pre->pre_offset % 64u) != 0u || pre->kd == 0u || pre->qd == 0u ||
+        pre->history.tile_bytes == 0u)
+        return FT_TT_EINVAL;
+    memset(out_words, 0, FT_TT_OP_IKATTN_WORDS * sizeof(out_words[0]));
+    tau.f = pre->tau;
+    out_words[0] = pre->k_tile;
+    out_words[1] = pre->v_tile;
+    out_words[2] = pre->r_tile;
+    out_words[3] = pre->sink_tile;
+    out_words[4] = pre->tk_tile;
+    out_words[5] = pre->tv_tile;
+    out_words[6] = pre->group;
+    out_words[7] = pack_coordinate(&pre->history);
+    out_words[8] = pre->history.address;
+    out_words[9] = pre->pre_offset;
+    out_words[10] = pre->kd;
+    out_words[11] = pre->qd;
+    out_words[12] = tau.u;
+    out_words[13] = pre->position;
+    out_words[14] = pre->global ? 1u : 0u;
+    return FT_TT_OK;
+}
+
+size_t ft_tt_op_ikattn_pre_bytes(uint32_t kd, uint32_t qd, uint32_t n_head)
+{
+    const size_t bytes = FT_TT_OP_IKATTN_PRE_HEADER_BYTES +
+                         ((size_t)2u * kd * FT_TT_OP_IKATTN_CONV + qd + (size_t)n_head * FT_TT_OP_IKATTN_REL_DIM) * 4u;
+
+    return (bytes + 63u) & ~(size_t)63u;
+}
+
+void ft_tt_op_ikattn_build_pre(float qk_clip, float rel_clip, float eps, const float *k_conv, const float *v_conv,
+                               const float *q_clip, const float *rel_clip_scale, uint32_t kd, uint32_t qd,
+                               uint32_t n_head, void *out)
+{
+    float *f = out;
+    uint32_t conv = FT_TT_OP_IKATTN_CONV;
+
+    memset(out, 0, ft_tt_op_ikattn_pre_bytes(kd, qd, n_head));
+    f[0] = qk_clip;
+    f[1] = rel_clip;
+    f[2] = eps;
+    memcpy(&f[3], &conv, sizeof(conv));
+    f += FT_TT_OP_IKATTN_PRE_HEADER_BYTES / 4u;
+    memcpy(f, k_conv, (size_t)kd * FT_TT_OP_IKATTN_CONV * sizeof(float));
+    f += (size_t)kd * FT_TT_OP_IKATTN_CONV;
+    memcpy(f, v_conv, (size_t)kd * FT_TT_OP_IKATTN_CONV * sizeof(float));
+    f += (size_t)kd * FT_TT_OP_IKATTN_CONV;
+    memcpy(f, q_clip, (size_t)qd * sizeof(float));
+    f += qd;
+    memcpy(f, rel_clip_scale, (size_t)n_head * FT_TT_OP_IKATTN_REL_DIM * sizeof(float));
 }

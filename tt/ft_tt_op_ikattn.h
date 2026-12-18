@@ -134,4 +134,35 @@ void ft_tt_op_ikattn_build_table(const float *rel_bias, uint32_t rel_rows, uint3
  *  `d_at_row0`: the row of distance pos - first. */
 uint32_t ft_tt_op_ikattn_bias_row0(int64_t d_at_row0, uint32_t pos, uint32_t first);
 
+/* ================================================================
+ * PRE mode: the `ikattn_pre` program (kernels/resident_ikattn_protocol.h §4)
+ * ================================================================
+ * The group's pre-ops in the reader, from the visit's RAW strip (the projections as the matmuls wrote them):
+ * query.address = the raw strip's tile 0 (q there, the rest at the tile offsets below); aux_address is unused.
+ * One more parameter block of FT_TT_OP_IKATTN_WORDS words follows the descriptor's (the extension). */
+typedef struct ft_tt_op_ikattn_pre {
+    uint32_t k_tile, v_tile, r_tile, sink_tile, tk_tile, tv_tile; /**< raw-strip tile offsets (taps: global only) */
+    uint32_t group;                 /**< the KV head */
+    ft_tt_op_operand history;       /**< this slot's ring for this group: 6 rows of head_dim fp32 (k 0-2, v 0-2) */
+    uint32_t pre_offset;            /**< the PRE constants' byte offset from the constants base (64-aligned) */
+    uint32_t kd, qd;                /**< KV and Q channels of the layer (all heads) */
+    float tau;                      /**< 1 on a sliding-window layer */
+    uint32_t position;              /**< absolute */
+    uint32_t global;                /**< dynamic taps and tau */
+} ft_tt_op_ikattn_pre;
+
+#define FT_TT_OP_IKATTN_PRE_HEADER_BYTES 64u
+#define FT_TT_OP_IKATTN_CONV 4u
+
+int ft_tt_op_ikattn_pre_extension(const ft_tt_op_ikattn_pre *pre, uint32_t out_words[FT_TT_OP_IKATTN_WORDS]);
+
+/** Bytes of one layer's PRE constants (header, k_conv, v_conv, q_clip, rel_clip), a multiple of 64. */
+size_t ft_tt_op_ikattn_pre_bytes(uint32_t kd, uint32_t qd, uint32_t n_head);
+
+/** Lay out one layer's PRE constants into `out` (ft_tt_op_ikattn_pre_bytes() bytes): the header (qk_clip, rel_clip,
+ *  eps, conv), k_conv / v_conv [kd][4], q_clip [qd], rel_clip [n_head * 16], all fp32 as the model holds them. */
+void ft_tt_op_ikattn_build_pre(float qk_clip, float rel_clip, float eps, const float *k_conv, const float *v_conv,
+                               const float *q_clip, const float *rel_clip_scale, uint32_t kd, uint32_t qd,
+                               uint32_t n_head, void *out);
+
 #endif /* FT_TT_OP_IKATTN_H */

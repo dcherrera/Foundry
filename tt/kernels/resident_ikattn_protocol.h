@@ -85,6 +85,31 @@ enum { kIkSeedSum = 1 };
 enum { kIkSeedZero = 2 };
 enum { kIkSeedPages = 3 };
 
+// ===========================================================================
+// 4. PRE MODE (the `ikattn_pre` program, -DIKATTN_PRE): the group's pre-ops in the reader
+// ===========================================================================
+// Q base (word 7) is then the visit's RAW strip: the projections as the matmuls wrote them (row 0), q at tile 0
+// and the others at the extension's tile offsets. The reader computes, in IEEE fp32 in the CPU reference's order
+// (ft_tt_inkling_preop.h): K = conv(k, hist) [+ dynamic taps] then the L2 clip, V = conv(v, hist) then the RMS norm,
+// q and r clipped with their per-channel scales [* tau on a global layer], writes this position's K and V rows
+// (bf16, nearest even) into the cache and its k, v inputs into the history ring, then packs Q, R and the sinks
+// from its own values. The aux operand (word 5) is unused. The PRE constants live in the constants operand at
+// byte offset kIkxPreOff: kIkPreHeaderBytes of header (fp32 qk_clip, fp32 rel_clip, fp32 eps, u32 conv), then
+// k_conv [kd][conv], v_conv [kd][conv], q_clip [qd], rel_clip [n_head * 16], all fp32.
+// The 16 extension words follow the descriptor's own 16 (the next parameter slot):
+enum { kIkxK = 0, kIkxV = 1, kIkxR = 2, kIkxSink = 3, kIkxTk = 4, kIkxTv = 5 }; /* raw-strip tile offsets */
+enum { kIkxGroup = 6 };      /* the KV head */
+enum { kIkxHistCoord = 7, kIkxHistBase = 8 }; /* this slot's ring for this group: k rows 0-2, then v rows 0-2 (fp32) */
+enum { kIkxPreOff = 9 };     /* bytes from the constants base */
+enum { kIkxKd = 10, kIkxQd = 11 };
+enum { kIkxTau = 12 };       /* fp32 bits */
+enum { kIkxPos = 13 };       /* the absolute position */
+enum { kIkxFlags = 14 };     /* bit 0: a global layer (dynamic taps, tau) */
+enum { kIkxWords = 16 };
+enum { kIkPreHeaderBytes = 64 };
+enum { kIkFlagGlobal = 1 };
+enum { kIkConv = 4 };        /* the short conv's length (3 past inputs + this one) */
+
 typedef struct fik_shape {
     fta_shape base; /**< in the plain op's terms: flags 0, positions 1 */
     uint32_t q_first;

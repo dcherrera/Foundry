@@ -13,7 +13,8 @@
  *   6 wait mode  7 CB_R  8 CB_B  9 CB_SEED  10 CB_BSTAGE (reader-private)
  * Runtime args: the ten of resident_queue_protocol.h, identical on all five processors
  *
- * Build (BRISC, NoC 0): as resident_attention_reader.c with CTARGS=0,1,2,3,13,2048,1,17,18,19,15.
+ * Build (BRISC, NoC 0): as resident_attention_reader.c with CTARGS=0,1,2,3,13,2048,1,17,18,19,15. The `ikattn_pre`
+ * program: KERNEL_DEFINES=-DIKATTN_PRE (the pre-ops in this reader, resident_ikattn_protocol.h §4).
  *
  * @status New 2026-12-18 (Inkling p150 attention on the card).
  * @issues None
@@ -266,6 +267,187 @@ static bool read_bias_block(ftq_context *ctx, const fik_shape *shape, uint32_t x
     return true;
 }
 
+#ifdef IKATTN_PRE
+/* EXACT IEEE ORDER: the data-movement build is -ffast-math, which may reassociate or reciprocate; the pre-ops must be
+ * the reference's own sequence of correctly rounded operations (ft_tt_inkling_preop.h), so they are not. */
+#pragma GCC push_options
+#pragma GCC optimize("no-fast-math")
+#include "ft_tt_inkling_preop.h"
+
+/** Word `i` of the extension block, as an fp32. */
+static float ext_float(volatile FTQ_L1_PTR uint32_t *ext, uint32_t i)
+{
+    union { uint32_t u; float f; } v;
+
+    v.u = ext[i];
+    return v.f;
+}
+
+/** Logical row 0's element `col` of a staged bf16 tile row, as fp32. */
+static float tile_value(uint32_t tile, uint32_t col)
+{
+    return ftp_from_bf16((uint16_t)get_bf16(tile, 0u, col));
+}
+
+/**
+ * PRE mode (resident_ikattn_protocol.h §4). The raw projections land in CB_QSTAGE (q: q_rows * dim_tiles tiles, then
+ * k, v: dim_tiles each, r: the group's 1-2 tiles, the sink tile, a global layer's two tap tiles); the constants,
+ * the ring and the fp32 work rows in CB_BSTAGE (free until the first bias block). Then R, the seed and Q go into
+ * their CBs from the computed values, and this position's K / V rows into the cache (a write barrier before any
+ * block is read).
+ */
+static bool pre_ops(ftq_context *ctx, const fik_shape *shape, volatile FTQ_L1_PTR uint32_t *parameters)
+{
+    volatile FTQ_L1_PTR uint32_t *ext = parameters + kIkWords;
+    const fta_shape *b = &shape->base;
+    const uint32_t D = b->dim_tiles, hd = D * kAttnTileRows, rows = b->q_rows, g = ext[kIkxGroup];
+    const uint32_t q_x = fta_coord_x(parameters[kIkQCoord]), q_y = fta_coord_y(parameters[kIkQCoord]);
+    const uint32_t c_x = fta_coord_x(parameters[kIkConstCoord]), c_y = fta_coord_y(parameters[kIkConstCoord]);
+    const uint32_t h_x = fta_coord_x(ext[kIkxHistCoord]), h_y = fta_coord_y(ext[kIkxHistCoord]);
+    const uint32_t raw = parameters[kIkQBase], hist_base = ext[kIkxHistBase];
+    const uint32_t pre = parameters[kIkConstBase] + ext[kIkxPreOff], kd = ext[kIkxKd], qd = ext[kIkxQd];
+    const uint32_t pos = ext[kIkxPos], global = ext[kIkxFlags] & (uint32_t)kIkFlagGlobal;
+    const uint32_t r_first = shape->q_first / 2u, r_tiles = (shape->q_first + rows - 1u) / 2u - r_first + 1u;
+    const uint32_t conv = kIkConv, rel = b->kv_positions - 1u;
+    const uint32_t qst = ft_tensix_cb_write_pointer(CB_QSTAGE), bst = ft_tensix_cb_write_pointer(CB_BSTAGE);
+    /* CB_QSTAGE tiles */
+    const uint32_t t_q = qst, t_k = t_q + rows * D * TILE_BYTES, t_v = t_k + D * TILE_BYTES;
+    const uint32_t t_r = t_v + D * TILE_BYTES, t_sink = t_r + r_tiles * TILE_BYTES, t_tk = t_sink + TILE_BYTES;
+    const uint32_t t_tv = t_tk + TILE_BYTES;
+    /* CB_BSTAGE bytes */
+    float *const hdr = (float *)(uintptr_t)bst;
+    float *const kw = hdr + kIkPreHeaderBytes / 4u, *const vw = kw + hd * conv, *const qs = vw + hd * conv;
+    float *const rs = qs + rows * hd, *const ring = rs + rows * kIkRelDim, *const kp = ring + 6u * hd;
+    float *const vp = kp + hd, *const ko = vp + hd, *const vo = ko + hd, *const q = vo + hd, *const r = q + rows * hd;
+    uint16_t *const row16 = (uint16_t *)(uintptr_t)(r + rows * kIkRelDim);
+    const float *hk[kIkConv - 1], *hv[kIkConv - 1];
+    float tk[kIkConv], tv[kIkConv], qk_clip, rel_clip, eps, tau = ext_float(ext, kIkxTau);
+    uint32_t cq, cr, cs;
+
+    if ((uint32_t)((uintptr_t)(row16 + 2u * hd) - bst) > ft_tensix_cb(CB_BSTAGE)->fifo_num_pages * TILE_BYTES ||
+        t_tv + TILE_BYTES - qst > ft_tensix_cb(CB_QSTAGE)->fifo_num_pages * TILE_BYTES || conv != 4u) {
+        ftq_abort(ctx, kErrBadParameters);
+        return false;
+    }
+    /* the raw projections and the constants */
+    if (!read_into(ctx, q_x, q_y, raw + shape->q_first * D * TILE_BYTES, t_q, rows * D * TILE_BYTES) ||
+        !read_into(ctx, q_x, q_y, raw + (ext[kIkxK] + g * D) * TILE_BYTES, t_k, D * TILE_BYTES) ||
+        !read_into(ctx, q_x, q_y, raw + (ext[kIkxV] + g * D) * TILE_BYTES, t_v, D * TILE_BYTES) ||
+        !read_into(ctx, q_x, q_y, raw + (ext[kIkxR] + r_first) * TILE_BYTES, t_r, r_tiles * TILE_BYTES) ||
+        !read_into(ctx, q_x, q_y, raw + ext[kIkxSink] * TILE_BYTES, t_sink, TILE_BYTES) ||
+        (global && (!read_into(ctx, q_x, q_y, raw + ext[kIkxTk] * TILE_BYTES, t_tk, TILE_BYTES) ||
+                    !read_into(ctx, q_x, q_y, raw + ext[kIkxTv] * TILE_BYTES, t_tv, TILE_BYTES))) ||
+        !read_into(ctx, c_x, c_y, pre, (uint32_t)(uintptr_t)hdr, kIkPreHeaderBytes) ||
+        !read_into(ctx, c_x, c_y, pre + kIkPreHeaderBytes + g * hd * conv * 4u, (uint32_t)(uintptr_t)kw,
+                   hd * conv * 4u) ||
+        !read_into(ctx, c_x, c_y, pre + kIkPreHeaderBytes + (kd + g * hd) * conv * 4u, (uint32_t)(uintptr_t)vw,
+                   hd * conv * 4u) ||
+        !read_into(ctx, c_x, c_y, pre + kIkPreHeaderBytes + 2u * kd * conv * 4u + shape->q_first * hd * 4u,
+                   (uint32_t)(uintptr_t)qs, rows * hd * 4u) ||
+        !read_into(ctx, c_x, c_y, pre + kIkPreHeaderBytes + 2u * kd * conv * 4u + qd * 4u +
+                                      shape->q_first * kIkRelDim * 4u,
+                   (uint32_t)(uintptr_t)rs, rows * kIkRelDim * 4u) ||
+        (pos > 0u && !read_into(ctx, h_x, h_y, hist_base, (uint32_t)(uintptr_t)ring, 6u * hd * 4u)))
+        return false;
+    if (ctx->aborting)
+        return true;
+    qk_clip = hdr[0];
+    rel_clip = hdr[1];
+    eps = hdr[2];
+    /* the inputs, widened: k / v of this group, q / r of its heads, the taps */
+    for (uint32_t c = 0; c < hd; c++) {
+        kp[c] = tile_value(t_k + (c / kAttnTileRows) * TILE_BYTES, c % kAttnTileRows);
+        vp[c] = tile_value(t_v + (c / kAttnTileRows) * TILE_BYTES, c % kAttnTileRows);
+    }
+    for (uint32_t h = 0; h < rows; h++) {
+        const uint32_t head = shape->q_first + h, rt = t_r + (head / 2u - r_first) * TILE_BYTES;
+
+        for (uint32_t i = 0; i < hd; i++)
+            q[h * hd + i] = tile_value(t_q + (h * D + i / kAttnTileRows) * TILE_BYTES, i % kAttnTileRows);
+        for (uint32_t i = 0; i < kIkRelDim; i++)
+            r[h * kIkRelDim + i] = tile_value(rt, (head % 2u) * kIkRelDim + i);
+    }
+    for (uint32_t lag = 0; lag < conv; lag++) {
+        tk[lag] = global ? tile_value(t_tk, g * conv + lag) : 0.0f;
+        tv[lag] = global ? tile_value(t_tv, g * conv + lag) : 0.0f;
+    }
+    /* the ring: logical k = position pos - 3 + k at physical (pos + k) % 3, absent before position 0 */
+    for (uint32_t k = 0; k < conv - 1u; k++) {
+        const uint32_t phys = (pos + k) % (conv - 1u);
+        const int present = pos + k >= conv - 1u;
+
+        hk[k] = present ? ring + phys * hd : 0;
+        hv[k] = present ? ring + (conv - 1u + phys) * hd : 0;
+    }
+    ftp_conv(kp, kw, hk, conv, hd, global ? tk : 0, ko);
+    ftp_clip(ko, 0, hd, qk_clip);
+    ftp_conv(vp, vw, hv, conv, hd, global ? tv : 0, vo);
+    ftp_rmsnorm(vo, hd, eps);
+    for (uint32_t h = 0; h < rows; h++) {
+        ftp_clip(q + h * hd, qs + h * hd, hd, qk_clip);
+        ftp_clip(r + h * kIkRelDim, rs + h * kIkRelDim, kIkRelDim, rel_clip);
+        if (global) {
+            for (uint32_t i = 0; i < hd; i++)
+                q[h * hd + i] *= tau;
+            for (uint32_t i = 0; i < kIkRelDim; i++)
+                r[h * kIkRelDim + i] *= tau;
+        }
+    }
+    /* this position's inputs into the ring, its K / V rows (bf16) into the cache */
+    {
+        const uint32_t phys = pos % (conv - 1u);
+        const uint32_t k_x = fta_coord_x(parameters[kIkKCoord]), k_y = fta_coord_y(parameters[kIkKCoord]);
+        const uint32_t v_x = fta_coord_x(parameters[kIkVCoord]), v_y = fta_coord_y(parameters[kIkVCoord]);
+        const uint32_t chunk = fta_chunk_bytes(TILE_BYTES);
+
+        ft_tensix_noc_write((uint32_t)(uintptr_t)kp, ft_tensix_noc_address(h_x, h_y, hist_base + phys * hd * 4u),
+                            hd * 4u);
+        ft_tensix_noc_write((uint32_t)(uintptr_t)vp,
+                            ft_tensix_noc_address(h_x, h_y, hist_base + (conv - 1u + phys) * hd * 4u), hd * 4u);
+        for (uint32_t c = 0; c < hd; c++) {
+            row16[c] = ftp_to_bf16(ko[c]);
+            row16[hd + c] = ftp_to_bf16(vo[c]);
+        }
+        for (uint32_t d = 0; d < D; d++)
+            for (uint32_t half = 0; half < 2u; half++) {
+                const uint32_t at = ((rel / kAttnTileRows) * D + d) * TILE_BYTES +
+                                    fta_chunk_offset(rel % kAttnTileRows, half, TILE_BYTES);
+                const uint32_t from = d * kAttnTileRows + half * (kAttnTileRows / 2u);
+
+                ft_tensix_noc_write((uint32_t)(uintptr_t)(row16 + from),
+                                    ft_tensix_noc_address(k_x, k_y, parameters[kIkKBase] + at), chunk);
+                ft_tensix_noc_write((uint32_t)(uintptr_t)(row16 + hd + from),
+                                    ft_tensix_noc_address(v_x, v_y, parameters[kIkVBase] + at), chunk);
+            }
+        ft_tensix_noc_write_barrier();
+    }
+    /* Q, R and the seed from the computed values */
+    if (!ftq_cb_reserve_back_stoppable(ctx, (int32_t)CB_Q, (int32_t)D, WAIT_MODE) ||
+        !ftq_cb_reserve_back_stoppable(ctx, (int32_t)CB_R, 1, WAIT_MODE) ||
+        !ftq_cb_reserve_back_stoppable(ctx, (int32_t)CB_SEED, (int32_t)kIkSeedPages, WAIT_MODE))
+        return false;
+    cq = ft_tensix_cb_write_pointer(CB_Q);
+    cr = ft_tensix_cb_write_pointer(CB_R);
+    cs = ft_tensix_cb_write_pointer(CB_SEED);
+    zero_words(cr, TILE_BYTES);
+    zero_words(cs, kIkSeedPages * TILE_BYTES);
+    for (uint32_t h = 0; h < rows; h++) {
+        for (uint32_t i = 0; i < hd; i++)
+            put_bf16(cq + (i / kAttnTileRows) * TILE_BYTES, h, i % kAttnTileRows, ftp_to_bf16(q[h * hd + i]));
+        for (uint32_t i = 0; i < kIkRelDim; i++)
+            put_bf16(cr, h, i, ftp_to_bf16(r[h * kIkRelDim + i]));
+        put_bf16(cr, h, kIkMaskColumn, BF16_ONE);
+        put_bf16(cs + kIkSeedMax * TILE_BYTES, h, 0u, get_bf16(t_sink, 0u, shape->q_first + h));
+        put_bf16(cs + kIkSeedSum * TILE_BYTES, h, 0u, BF16_ONE);
+    }
+    ft_tensix_cb_push_back(CB_Q, D);
+    ft_tensix_cb_push_back(CB_R, 1);
+    ft_tensix_cb_push_back(CB_SEED, kIkSeedPages);
+    return true;
+}
+#pragma GCC pop_options
+#endif
+
 static bool read_one_attention(ftq_context *ctx, volatile FTQ_L1_PTR uint32_t *parameters)
 {
     const fik_shape shape = fik_decode(parameters);
@@ -284,10 +466,15 @@ static bool read_one_attention(ftq_context *ctx, volatile FTQ_L1_PTR uint32_t *p
         ftq_abort(ctx, ctx->error);
         return false;
     }
+#ifdef IKATTN_PRE
+    if (!pre_ops(ctx, &shape, parameters) || !read_constants(ctx, &shape, c_x, c_y, parameters[kIkConstBase]))
+        return false;
+#else
     if (!read_and_pack_q(ctx, &shape, q_x, q_y, parameters[kIkQBase]) ||
         !read_aux(ctx, &shape, q_x, q_y, parameters[kIkAuxBase]) ||
         !read_constants(ctx, &shape, c_x, c_y, parameters[kIkConstBase]))
         return false;
+#endif
     for (uint32_t block = 0; block < shape.base.blocks; block++) {
         if (!read_block(ctx, CB_K, k_x, k_y, parameters[kIkKBase], block * depth, depth) ||
             !read_bias_block(ctx, &shape, c_x, c_y, table,
