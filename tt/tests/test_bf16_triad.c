@@ -83,10 +83,10 @@ static struct {
 #define SHAPE_OWN (SHAPE_NO_PIPE | SHAPE_A_ROW0 | SHAPE_REAL_B)
 
 #define BANK_A 0u
-#define BANK_B8 1u
+#define BANK_B8 (getenv("B16_B8BANK") ? (uint32_t)strtoul(getenv("B16_B8BANK"), NULL, 0) : 1u) /* the bfp8 control weight */
 #define BANK_B16 (getenv("B16_BBANK") ? (uint32_t)strtoul(getenv("B16_BBANK"), NULL, 0) : 2u) /* the BF16 weight's bank */
 #define BANK_C (getenv("B16_CBANK") ? (uint32_t)strtoul(getenv("B16_CBANK"), NULL, 0) : 3u) /* the output bank (the engine's result strip: 1) */
-#define DRAM_BASE (g_shape.base) /* every buffer's byte offset in its bank */
+#define DRAM_BASE (g_shape.base) /* every buffer's byte offset in its bank: so no two buffers may share a bank */
 
 #define CB_IN0 0u
 #define CB_IN1 1u
@@ -672,6 +672,20 @@ int main(int argc, char **argv)
     if (argc < 4) {
         fprintf(stderr, "usage: %s <rtriad_bfp8-dir> <rtriad_bf16-dir> <matmul-dir>\n", argv[0]);
         return 2;
+    }
+    /* Every buffer is at DRAM_BASE in its bank, so two in one bank overwrite each other: B16_BBANK=3 put the
+     * weights under the output and failed on a good bank. Refused, not run. */
+    {
+        const uint32_t bank[4] = {BANK_A, BANK_B8, BANK_B16, BANK_C};
+        static const char *const name[4] = {"A (0)", "B8 (B16_B8BANK)", "B16 (B16_BBANK)", "C (B16_CBANK)"};
+
+        for (int i = 0; i < 4; i++)
+            for (int j = i + 1; j < 4; j++)
+                if (bank[i] == bank[j]) {
+                    fprintf(stderr, "%s and %s are both in DRAM bank %u at the same address: give each its own bank\n",
+                            name[i], name[j], bank[i]);
+                    return 2;
+                }
     }
     t.index = 75u;
     t.a = malloc((size_t)KT * BF16_TILE);
