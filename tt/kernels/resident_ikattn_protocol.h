@@ -1,4 +1,11 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
+/**
+ * @file resident_ikattn_protocol.h
+ * @brief The device half of ft_tt_op_ikattn.h: the biased, sinked flash-decode attention's words.
+ * @status New 2026-12-18 (Inkling p150 attention on the card).
+ * @issues None
+ * @todo None
+ */
 //
 // resident_ikattn_protocol.h
 //   The device half of ft_tt_op_ikattn.h: the parameter words of the BIASED, SINKED flash-decode

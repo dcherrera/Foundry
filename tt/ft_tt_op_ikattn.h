@@ -6,6 +6,9 @@
  *   attention): one GQA group's query against one KV head's cache with a learned relative
  *   bias per (head, distance) and a per-head sink logit. The device half is
  *   kernels/resident_ikattn_protocol.h; tests/test_ikattn_ops.c pins the pair off-hardware.
+ * @status New 2026-12-18. Off-hardware: test_ikattn_ops; on the card: test_ikattn_card, test_ikattn_pre_card.
+ * @issues None
+ * @todo None
  *
  *     s_hj  = (q_h / sqrt(head_dim)) . k_j + r_h . B[bias_row0 + j]
  *     out_h = sum_j exp(s_hj) v_j / (exp(sink_h) + sum_j exp(s_hj))
@@ -26,10 +29,6 @@
  * the relative queries (row 0, head h's 16 values at flat columns 16h..16h+15). Inkling's
  * `attn_sink_proj` and `attn_rel` matvec outputs, 1 + n_head * 16 / 32 tiles.
  *
- * @status New 2026-12-18. Off-hardware: the words and the table (test_ikattn_ops). On the card:
- *   tests/test_ikattn_card.c against the CPU reference.
- * @issues None
- * @todo None
  */
 #ifndef FT_TT_OP_IKATTN_H
 #define FT_TT_OP_IKATTN_H

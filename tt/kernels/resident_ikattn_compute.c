@@ -4,6 +4,9 @@
  * @brief Compute third of the BIASED, SINKED flash-decode attention triad (`ikattn`,
  *   resident_ikattn_protocol.h). resident_attention_compute.c's online softmax, bf16 KV, with two
  *   changes:
+ * @status New 2026-12-18 (Inkling p150 attention on the card).
+ * @issues None
+ * @todo None
  *
  *     S      = Qs . K_block^T + R . B_block^T     the bias: one more matmul into the score tile
  *     m, l, O start at (sink, 1, 0)               the sink: every block takes the merge path
@@ -25,9 +28,6 @@
  *       bash foundry/tt/build_tensix_kernel.sh \
  *           foundry/tt/kernels/resident_ikattn_compute.c out/ttk_ikattn
  *
- * @status New 2026-12-18 (Inkling p150 attention on the card).
- * @issues None known.
- * @todo None
  */
 #include <stdbool.h>
 #include <stdint.h>

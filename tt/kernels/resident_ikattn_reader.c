@@ -7,6 +7,9 @@
  *   sinks as the first running max, 1 as the first sum, a zero output), and per block the bias
  *   table's rows for that block's positions, staged with one read and scattered into face
  *   layout.
+ * @status New 2026-12-18 (Inkling p150 attention on the card; PRE mode the same day).
+ * @issues None
+ * @todo None
  *
  * Compile-time args:
  *   0 CB_Q  1 CB_K  2 CB_V  3 CB_CONST  4 CB_QSTAGE (reader-private)  5 tile bytes (2048)
@@ -16,9 +19,6 @@
  * Build (BRISC, NoC 0): as resident_attention_reader.c with CTARGS=0,1,2,3,13,2048,1,17,18,19,15. The `ikattn_pre`
  * program: KERNEL_DEFINES=-DIKATTN_PRE (the pre-ops in this reader, resident_ikattn_protocol.h §4).
  *
- * @status New 2026-12-18 (Inkling p150 attention on the card).
- * @issues None
- * @todo None
  */
 
 #include <stdbool.h>
