@@ -1,0 +1,137 @@
+/* SPDX-License-Identifier: AGPL-3.0-or-later */
+/* Copyright (C) 2026 David (Corey) Herrera */
+/**
+ * @file ft_tt_op_ikattn.h
+ * @brief Host driver for the BIASED, SINKED flash-decode attention (`ikattn`, Inkling 2's
+ *   attention): one GQA group's query against one KV head's cache with a learned relative
+ *   bias per (head, distance) and a per-head sink logit. The device half is
+ *   kernels/resident_ikattn_protocol.h; tests/test_ikattn_ops.c pins the pair off-hardware.
+ *
+ *     s_hj  = (q_h / sqrt(head_dim)) . k_j + r_h . B[bias_row0 + j]
+ *     out_h = sum_j exp(s_hj) v_j / (exp(sink_h) + sum_j exp(s_hj))
+ *
+ * Everything else is ft_tt_op_attention.h's decode op: the K / V layout (ft_tt_op_memory.h
+ * PART 1), Q and the output in the activation layout, the constants' first
+ * FT_TT_OP_ATTENTION_CONST_TILES tiles (ft_tt_op_attention_build_constants()), the online
+ * softmax, the masks and the block-prefetch invariant.
+ *
+ * THE BIAS TABLE. Row-major, FT_TT_OP_IKATTN_BIAS_ROW_BYTES a row: 16 relative weights (bf16),
+ * the mask weight (column 16: 0, or FT_TT_OP_ATTENTION_MASK_VALUE for a position the query must
+ * not see), 15 zeros. It sits in the constants operand right after the standard tiles. Cache
+ * position j of a descriptor reads row `bias_row0 + j`, so the host lays a table out by
+ * distance and points `bias_row0` at the row of position 0's distance:
+ * ft_tt_op_ikattn_build_table() + ft_tt_op_ikattn_bias_row0().
+ *
+ * THE AUX OPERAND (Q's coordinate): tile 0 the sinks (row 0, column h = head h), tiles 1..
+ * the relative queries (row 0, head h's 16 values at flat columns 16h..16h+15). Inkling's
+ * `attn_sink_proj` and `attn_rel` matvec outputs, 1 + n_head * 16 / 32 tiles.
+ *
+ * @status New 2026-12-18. Off-hardware: the words and the table (test_ikattn_ops). On the card:
+ *   tests/test_ikattn_card.c against the CPU reference.
+ * @issues None
+ * @todo None
+ */
+#ifndef FT_TT_OP_IKATTN_H
+#define FT_TT_OP_IKATTN_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+#include "ft_tt_launch.h"
+#include "ft_tt_op_attention.h"
+#include "ft_tt_op_dispatch.h"
+
+typedef enum ft_tt_op_ikattn_field {
+    FT_TT_OP_IKATTN_HEADS = 0,     /**< q_rows | query_row << 8 | q_first << 16 */
+    FT_TT_OP_IKATTN_TILES = 1,     /**< dim_tiles | block_tiles << 8 */
+    FT_TT_OP_IKATTN_KV_POSITIONS = 2,
+    FT_TT_OP_IKATTN_CAPACITY_TILES = 3,
+    FT_TT_OP_IKATTN_BIAS_ROW0 = 4,
+    FT_TT_OP_IKATTN_AUX_BASE = 5,
+    FT_TT_OP_IKATTN_Q_COORD = 6,
+    FT_TT_OP_IKATTN_Q_BASE = 7,
+    FT_TT_OP_IKATTN_K_COORD = 8,
+    FT_TT_OP_IKATTN_K_BASE = 9,
+    FT_TT_OP_IKATTN_V_COORD = 10,
+    FT_TT_OP_IKATTN_V_BASE = 11,
+    FT_TT_OP_IKATTN_CONST_COORD = 12,
+    FT_TT_OP_IKATTN_CONST_BASE = 13,
+    FT_TT_OP_IKATTN_OUT_COORD = 14,
+    FT_TT_OP_IKATTN_OUT_BASE = 15,
+    FT_TT_OP_IKATTN_WORDS = 16
+} ft_tt_op_ikattn_field;
+
+#define FT_TT_OP_IKATTN_BIAS_ROW_BYTES 64u
+#define FT_TT_OP_IKATTN_BIAS_ROW_VALUES 32u
+#define FT_TT_OP_IKATTN_REL_DIM 16u
+#define FT_TT_OP_IKATTN_MASK_COLUMN 16u
+#define FT_TT_OP_IKATTN_SEED_PAGES 3u
+
+/* CB indices (the compile-time args the triad is built with): the plain op's sixteen, then
+ * the relative query, the bias block, the seed tiles and the bias staging. */
+#define FT_TT_OP_IKATTN_CB_R      17u
+#define FT_TT_OP_IKATTN_CB_B      18u
+#define FT_TT_OP_IKATTN_CB_SEED   19u
+#define FT_TT_OP_IKATTN_CB_BSTAGE 15u
+#define FT_TT_OP_IKATTN_CB_COUNT  20u
+
+/** The plain residency (q_rows, dim_tiles, block_tiles, tile_bytes 2048): bf16 KV only. */
+typedef ft_tt_op_attention_residency ft_tt_op_ikattn_residency;
+
+size_t ft_tt_op_ikattn_l1_bytes(const ft_tt_op_ikattn_residency *residency);
+uint32_t ft_tt_op_ikattn_max_block_tiles(uint32_t q_rows, uint32_t dim_tiles);
+
+/**
+ * Place the triad's twenty circular buffers. The plain op's sixteen with its page counts
+ * (QSTAGE at least the aux tiles a group spans, 1 + 16 for 32 heads), then R 1 page, B
+ * 2 * block_tiles, SEED 3, BSTAGE block_tiles.
+ *
+ * @return FT_TT_OK; FT_TT_EINVAL; FT_TT_ENOMEM if it does not fit the arena
+ */
+int ft_tt_op_ikattn_place_cbs(const ft_tt_op_ikattn_residency *residency,
+                              ft_tt_launch_cb_entry out_entries[FT_TT_OP_IKATTN_CB_COUNT],
+                              void *buffer, size_t buffer_bytes, uint64_t *out_mask);
+
+typedef struct ft_tt_op_ikattn_request {
+    uint32_t q_rows;         /**< Q heads in the group */
+    uint32_t q_first;        /**< the group's first Q head (its index in the aux operand) */
+    uint32_t dim_tiles;
+    uint32_t block_tiles;    /**< the residency's */
+    uint32_t kv_positions;   /**< live cache positions from the K / V base */
+    uint32_t capacity_tiles; /**< position tiles the region holds from the K / V base */
+    uint32_t query_row;      /**< the query's row in its tiles */
+    uint32_t bias_row0;      /**< the bias table's row for cache position 0 */
+    ft_tt_op_operand query;  /**< the group's first Q tile */
+    uint32_t aux_address;    /**< the aux operand, on query's coordinate */
+    ft_tt_op_operand keys, values;
+    ft_tt_op_operand constants; /**< the standard tiles, then the bias table */
+    ft_tt_op_operand output;
+} ft_tt_op_ikattn_request;
+
+/**
+ * Encode `request` into the sixteen words. Pure.
+ *
+ * @return FT_TT_OK; FT_TT_EINVAL on what ft_tt_op_attention_parameters() refuses for a decode
+ *         descriptor, a group past head 31, or a field past its byte. The aux operand has no
+ *         coordinate of its own: it must be on query's.
+ */
+int ft_tt_op_ikattn_parameters(const ft_tt_op_ikattn_request *request,
+                               uint32_t out_words[FT_TT_OP_IKATTN_WORDS]);
+
+/**
+ * Build one layer's bias table: `rows` rows, row w for distance `d_at_row0 - w`. A distance in
+ * [0, rel_rows) takes rel_bias[d * 16 .. d * 16 + 15] (fp32, rounded to bf16 nearest-even) and
+ * mask 0; a distance >= `window` (0: no window) takes zero weights and the mask; any other
+ * (negative, or past rel_rows inside the window) zero weights and mask 0.
+ *
+ * @param out  rows * FT_TT_OP_IKATTN_BIAS_ROW_VALUES bf16 values
+ */
+void ft_tt_op_ikattn_build_table(const float *rel_bias, uint32_t rel_rows, uint32_t window,
+                                 int64_t d_at_row0, uint32_t rows, uint16_t *out);
+
+/** The bias_row0 for a descriptor whose cache position 0 holds absolute position `first` when
+ *  the query sits at absolute position `pos`, over a table whose row 0 is distance
+ *  `d_at_row0`: the row of distance pos - first. */
+uint32_t ft_tt_op_ikattn_bias_row0(int64_t d_at_row0, uint32_t pos, uint32_t first);
+
+#endif /* FT_TT_OP_IKATTN_H */

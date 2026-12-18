@@ -1,0 +1,56 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 David (Corey) Herrera
+# Makefile.ikattn — the biased, sinked flash-decode attention (ft_tt_op_ikattn.h):
+#   make -f Makefile.ikattn all              -> build-ikattn/test_ikattn_ops (off-hardware: the words, the table)
+#   make -f Makefile.ikattn PHASE1B=1 card   -> build-ikattn-card/test_ikattn_card (on the card)
+CC      ?= cc
+SRC_DIR := ..
+include hardware_session_sources.mk
+CONVERT := ../convert
+BUILD   := build-ikattn
+CARD_BUILD := build-ikattn-card
+WARNINGS := -Wall -Wextra -Werror -pedantic \
+            -Wshadow -Wconversion -Wstrict-prototypes -Wformat=2 \
+            -fstack-protector-strong
+CFLAGS  := -std=c99 -O1 -g $(WARNINGS) -I$(SRC_DIR)
+LDLIBS  := -lm
+ifneq ($(filter card,$(MAKECMDGOALS)),)
+ifndef PHASE1B
+$(error the on-card acceptance drives the card: build with PHASE1B=1)
+endif
+CFLAGS += -DFT_TT_PHASE1B_NOC_ENABLED
+endif
+DEPFLAGS := -MMD -MP
+BACKEND := $(SRC_DIR)/ft_tt_kmd.c $(SRC_DIR)/ft_tt_arch.c $(SRC_DIR)/ft_tt_arch_blackhole.c \
+           $(SRC_DIR)/ft_tt_device.c $(SRC_DIR)/ft_tt_tlb.c $(SRC_DIR)/ft_tt_arc_telemetry.c \
+           $(SRC_DIR)/ft_tt_coord.c $(SRC_DIR)/ft_tt_noc.c $(SRC_DIR)/ft_tt_buffer.c \
+           $(SRC_DIR)/ft_tt_elf.c $(SRC_DIR)/ft_tt_kernel_blob.c $(SRC_DIR)/ft_tt_udrv_claim.c \
+           $(SRC_DIR)/ft_tt_tensix_claim.c $(SRC_DIR)/ft_tt_launch.c $(SRC_DIR)/ft_tt_tilize.c \
+           $(SRC_DIR)/ft_tt_op_dispatch.c $(SRC_DIR)/ft_tt_op_attention.c \
+           $(SRC_DIR)/ft_tt_op_ikattn.c $(SRC_DIR)/ft_tt_op_memory.c $(SRC_DIR)/ft_tt_queue.c \
+           $(SRC_DIR)/ft_tt_group.c $(SRC_DIR)/ft_tt_watchdog.c
+CONVERT_SRC := $(CONVERT)/ft_float_convert.c
+SUPPORT := ft_tt_test_report.c ft_tt_attention_reference.c
+CARD_SUPPORT := $(filter-out $(SRC_DIR)/ft_tt_udrv_claim.c,$(HARDWARE_SESSION_SOURCES)) \
+                ft_tt_program_directory.c
+TARGET      := $(BUILD)/test_ikattn_ops
+CARD_TARGET := $(CARD_BUILD)/test_ikattn_card
+
+.PHONY: all card clean
+all: $(TARGET)
+	./$(TARGET)
+card: $(CARD_TARGET)
+
+$(BUILD) $(CARD_BUILD):
+	mkdir -p $@
+
+$(TARGET): test_ikattn_ops.c $(BACKEND) $(CONVERT_SRC) $(SUPPORT) | $(BUILD)
+	$(CC) $(CFLAGS) $(DEPFLAGS) -o $@ $< $(BACKEND) $(CONVERT_SRC) $(SUPPORT) $(LDLIBS)
+
+$(CARD_TARGET): test_ikattn_card.c $(BACKEND) $(CONVERT_SRC) $(SUPPORT) $(CARD_SUPPORT) | $(CARD_BUILD)
+	$(CC) $(CFLAGS) $(DEPFLAGS) -o $@ $< $(BACKEND) $(CONVERT_SRC) $(SUPPORT) $(CARD_SUPPORT) $(LDLIBS)
+
+clean:
+	rm -rf $(BUILD) $(CARD_BUILD)
+
+-include $(wildcard $(BUILD)/*.d) $(wildcard $(CARD_BUILD)/*.d)
