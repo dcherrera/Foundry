@@ -44,6 +44,10 @@ typedef struct fc_mk_op {
 #define FC_MK_BAR_FLAGS 1     /* a flag word per block; block 0 gathers, one release word */
 #define FC_MK_BAR_VARIANTS 2
 
+/* A launch's base epoch argument meaning "read it from the sync words at entry" (a replay inside
+ * a captured graph, whose arguments are fixed at capture). */
+#define FC_MK_BASE_DEVICE 0xffffffffu
+
 /* Per-die sync words in device memory. Barrier k of a launch releases at epoch base + k
  * (base from the host, which advances it by the table's barrier count every launch), so
  * nothing is reset between launches; after an abort the host zeroes arrive and abort. */

@@ -113,7 +113,10 @@ typedef enum ft_tt_op_vector_function {
     FT_TT_OP_VECTOR_FN_ADD = 3,      /**< y = a + b            binary */
     FT_TT_OP_VECTOR_FN_MUL = 4,      /**< y = a * b            binary */
     FT_TT_OP_VECTOR_FN_SUB = 5,      /**< y = a - b            binary */
-    FT_TT_OP_VECTOR_FN_SILU_MUL = 6  /**< y = silu(a) * b      binary, the SwiGLU gate */
+    FT_TT_OP_VECTOR_FN_SILU_MUL = 6, /**< y = silu(a) * b      binary, the SwiGLU gate */
+    FT_TT_OP_VECTOR_FN_MUL_RNE = 7,  /**< y = bf16_rne(a * b)  binary, the host's rounding exactly */
+    FT_TT_OP_VECTOR_FN_TANH_MUL = 8, /**< y = tanh(a) * b      binary, fp32 on the SFPU (Inkling's loop gates) */
+    FT_TT_OP_VECTOR_FN_ONE_MINUS_TANH_MUL = 9 /**< y = b - tanh(a) * b  binary, fp32 on the SFPU */
 } ft_tt_op_vector_function;
 
 /**

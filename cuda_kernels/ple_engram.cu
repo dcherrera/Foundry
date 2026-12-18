@@ -356,13 +356,11 @@ __device__ float fc_ple_gate_one(const float *K, const float *X, const float *gk
  * also finishes its stream: C from the ring, X += Gv + C, ring[ring_pos] = N.
  * conv_w is f32 [hcd][4] (the GGUF BF16 taps widened once at upload; row c = taps of c).
  */
-/* FC_MK_REG(fc_ple_mix, SYNC, const float *kv, int kv_stride, float *X, const float *gk,
- *           const float *gq, const float *gc, const float *conv_w, float *ring, int ring_pos,
- *           float *gate, float *N, int hc, int e, float eps, int fuse) */
-__global__ void fc_ple_mix(const float *kv, int kv_stride, float *X, const float *gk,
-                           const float *gq, const float *gc, const float *conv_w, float *ring,
-                           int ring_pos, float *gate, float *N, int hc, int e, float eps,
-                           int fuse) {
+__device__ __forceinline__ void fc_ple_mix_run(const float *kv, int kv_stride, float *X,
+                                               const float *gk, const float *gq, const float *gc,
+                                               const float *conv_w, float *ring, int ring_pos,
+                                               float *gate, float *N, int hc, int e, float eps,
+                                               int fuse) {
     __shared__ float sh[33];
     const int s = blockIdx.x, t = blockIdx.y, hcd = hc * e;
     const float *K = kv + (size_t)t * kv_stride + (size_t)s * e;
@@ -396,6 +394,29 @@ __global__ void fc_ple_mix(const float *kv, int kv_stride, float *X, const float
         Xs[i] += gv + fc_ple_silu(acc);
         ring[(size_t)b9 * hcd + c] = nv;
     }
+}
+
+/* FC_MK_REG(fc_ple_mix, SYNC, const float *kv, int kv_stride, float *X, const float *gk,
+ *           const float *gq, const float *gc, const float *conv_w, float *ring, int ring_pos,
+ *           float *gate, float *N, int hc, int e, float eps, int fuse) */
+__global__ void fc_ple_mix(const float *kv, int kv_stride, float *X, const float *gk,
+                           const float *gq, const float *gc, const float *conv_w, float *ring,
+                           int ring_pos, float *gate, float *N, int hc, int e, float eps,
+                           int fuse) {
+    fc_ple_mix_run(kv, kv_stride, X, gk, gq, gc, conv_w, ring, ring_pos, gate, N, hc, e, eps, fuse);
+}
+
+/* fc_ple_mix fused (one token), its ring slot pos[0] % FC_PLE_HIST read on the device: a decode
+ * step whose position is a device value takes no host argument, so a captured segment can cover
+ * the PLE layer.
+ * FC_MK_REG(fc_ple_mix_dpos, SYNC, const float *kv, int kv_stride, float *X, const float *gk,
+ *           const float *gq, const float *gc, const float *conv_w, float *ring, const int *pos,
+ *           float *gate, float *N, int hc, int e, float eps) */
+__global__ void fc_ple_mix_dpos(const float *kv, int kv_stride, float *X, const float *gk,
+                                const float *gq, const float *gc, const float *conv_w, float *ring,
+                                const int *pos, float *gate, float *N, int hc, int e, float eps) {
+    fc_ple_mix_run(kv, kv_stride, X, gk, gq, gc, conv_w, ring, pos[0] % FC_PLE_HIST, gate, N, hc, e,
+                   eps, 1);
 }
 
 /*

@@ -18,6 +18,9 @@
  * including the ring after the last chunk. Sharding errors (a head with two owners,
  * a head with none) must raise the combine flag.
  *
+ * layer_dpos: the device-position entry (fc_ple_apply_dpos_ctx) against fc_ple_apply_ctx at the
+ * same position, 20 decode tokens, BIT-EXACT outputs and rings; the position one ahead must differ.
+ *
  * Red proof: rebuild the PTX with -DFC_PLE_POISON=1..4 (cuda_kernels/ple_engram.cu)
  * and this test must FAIL for each one.
  *
@@ -502,6 +505,70 @@ static float layer_worst(const char *name, const ple_shape *sh, int n_shards)
     return worst;
 }
 
+/* The device-position entry: 20 decode tokens, each through fc_ple_apply_ctx (host ring_pos)
+ * and fc_ple_apply_dpos_ctx (pos[0] = the token index on the device) on two copies of one ring,
+ * the same engram vector and input: every output and the final rings byte for byte. Red: the
+ * device position one ahead must differ. Returns differing tokens (+ rings), or -1. */
+static int run_layer_dpos(const ple_shape *sh, int off)
+{
+    enum { T = 20 };
+    const int e = sh->n_embd, hcd = sh->hc * e;
+    uint8_t *table = make_table(sh);
+    ple_ref m = { 0 };
+    dev_layer dl = { 0 };
+    dev_engram d = { 0 };
+    uint64_t rows[PLE_MAX_HEADS];
+    const size_t xb = sizeof(float) * (size_t)hcd, rb = 9 * xb;
+    float *x = malloc(xb), *ya = malloc(xb), *yb = malloc(xb), *ra = malloc(rb), *rbuf = malloc(rb);
+    fc_buffer *xb2 = NULL, *ring2 = NULL, *pos = NULL;
+    int bad = -1;
+    if (!table || !x || !ya || !yb || !ra || !rbuf || layer_init(sh, &m, &dl, 1) != 0 ||
+        dev_engram_init_split(&d, sh, table, 1, 1) != 0 ||
+        !(xb2 = fc_buffer_alloc_ctx(g_ctx, xb)) || !(ring2 = fc_buffer_alloc_ctx(g_ctx, rb)) ||
+        !(pos = fc_buffer_alloc_ctx(g_ctx, sizeof(int))) || !fc_ple_dpos_available_ctx(g_ctx))
+        goto out;
+    fc_buffer_copy_d2d_ctx(g_ctx, ring2, 0, dl.ring, 0, rb);
+    bad = 0;
+    for (int t = 0; t < T; t++) {
+        random_rows(sh, rows, 1);
+        for (int i = 0; i < hcd; i++)
+            x[i] = rndf(-1.0f, 1.0f);
+        const int p = t + off;
+        fc_buffer_from_cpu_n(dl.x, x, xb);
+        fc_buffer_from_cpu_n(xb2, x, xb);
+        fc_buffer_from_cpu_n(pos, &p, sizeof(int));
+        if (dev_engram_run(&d, rows, 1) != 0 ||
+            fc_ple_apply_ctx(g_ctx, &dl.w, d.e, dl.x, dl.ring, t % FC_PLE_RING_TOKENS, dl.scratch,
+                             1) != 0 ||
+            fc_ple_apply_dpos_ctx(g_ctx, &dl.w, d.e, xb2, ring2, pos, dl.scratch) != 0) {
+            bad = -1;
+            goto out;
+        }
+        fc_sync_ctx(g_ctx);
+        fc_buffer_to_cpu_n(dl.x, ya, xb);
+        fc_buffer_to_cpu_n(xb2, yb, xb);
+        bad += memcmp(ya, yb, xb) != 0;
+    }
+    fc_buffer_to_cpu_n(dl.ring, ra, rb);
+    fc_buffer_to_cpu_n(ring2, rbuf, rb);
+    bad += memcmp(ra, rbuf, rb) != 0;
+out:
+    fc_buffer_free(xb2); fc_buffer_free(ring2); fc_buffer_free(pos);
+    dev_engram_free(&d);
+    layer_free(&m, &dl);
+    free(table); free(x); free(ya); free(yb); free(ra); free(rbuf);
+    return bad;
+}
+
+static void test_layer_dpos(void)
+{
+    const int same = run_layer_dpos(&REAL, 0), red = run_layer_dpos(&REAL, 1);
+    printf("    dpos: %d of 21 differ (want 0); position one ahead: %d differ (want > 0)\n", same,
+           red);
+    ASSERT_TRUE(same == 0);
+    ASSERT_TRUE(red > 0);
+}
+
 static void test_layer_tiny_2_shards(void) { ASSERT_TRUE(layer_worst("tiny", &TINY, 2) <= PLE_TOL); }
 static void test_layer_real_2_shards(void) { ASSERT_TRUE(layer_worst("real", &REAL, 2) <= PLE_TOL); }
 static void test_layer_real_3_shards(void) { ASSERT_TRUE(layer_worst("real", &REAL, 3) <= PLE_TOL); }
@@ -522,6 +589,7 @@ int main(void)
     RUN_TEST(layer_tiny_2_shards);
     RUN_TEST(layer_real_2_shards);
     RUN_TEST(layer_real_3_shards);
+    RUN_TEST(layer_dpos);
     TEST_REPORT();
     fc_cuda_ctx_free(g_ctx);
     return __ft_failed > 0 ? 1 : 0;

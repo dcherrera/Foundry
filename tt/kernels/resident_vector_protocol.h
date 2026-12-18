@@ -152,6 +152,9 @@ enum { kVecFnSub = 5 };      // y = a - b                               binary
  *  costs an L1 round trip through a scratch CB. It is NOT fused to save dispatch; there is
  *  no dispatch to save. */
 enum { kVecFnSiluMul = 6 };
+/** y = a * b rounded to bf16 nearest-even by the SFPU before the pack (the packer's own rounding differs from it
+ *  on ties): the exact host bf16(a * b) of two bf16 operands. */
+enum { kVecFnMulRne = 7 };
 
 /** Whether `function` takes a second input stream. THE ONLY definition of arity; see the
  *  header note. */

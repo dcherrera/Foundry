@@ -593,6 +593,7 @@ struct fc_cuda_ctx {
     CUfunction kern_q80r_check;
     CUfunction kern_ple_combine;
     CUfunction kern_ple_mix;
+    CUfunction kern_ple_mix_dpos;       /* optional: the ring slot from a device position */
     CUfunction kern_ple_conv;
     CUfunction kern_qsa_idx_key_append; /* from mod_qsa (qsa_decode.ptx) */
     CUfunction kern_qsa_idx_score;
@@ -1434,6 +1435,9 @@ static void fc_ctx_load_kernels(fc_cuda_ctx *ctx)
                                ple_names, ple_funcs, 4) != 0)
             fprintf(stderr, "[fc_cuda] PLE engram PTX load failed "
                     "(kernels unavailable)\n");
+        if (ctx->mod_ple && p_cuModuleGetFunction(&ctx->kern_ple_mix_dpos, ctx->mod_ple,
+                                                  "fc_ple_mix_dpos") != CUDA_SUCCESS)
+            ctx->kern_ple_mix_dpos = NULL;
         if (ctx->mod_ple &&
             (p_cuModuleGetFunction(&ctx->kern_ple_gather_q80r, ctx->mod_ple,
                                    "fc_ple_gather_q80r") != CUDA_SUCCESS ||
@@ -1629,6 +1633,27 @@ cleanup:
         fc_ctx_leave();
     fc_cuda_ctx_free(ctx);
     return NULL;
+}
+
+int fc_cuda_profiler(int start)
+{
+    typedef CUresult (*pfn_profiler)(void);
+    pfn_profiler fn = _fc_libcuda ? (pfn_profiler)dlsym(_fc_libcuda, start ? "cuProfilerStart"
+                                                                         : "cuProfilerStop")
+                                  : NULL;
+    if (!fn)
+        return -1;
+    int n = 0, bad = 0;
+    for (int i = 0; i < _fc_live_ctx_n; i++) {   /* a start / stop is per current context */
+        if (fc_ctx_enter(_fc_live_ctx[i]) != 0) {
+            bad = 1;
+            continue;
+        }
+        bad |= fn() != CUDA_SUCCESS;
+        fc_ctx_leave();
+        n++;
+    }
+    return bad ? -1 : n;
 }
 
 static void fc_topk_graphs_drop(fc_cuda_ctx *ctx);
@@ -8492,6 +8517,42 @@ int fc_ple_apply_ctx(fc_cuda_ctx *ctx, const fc_ple_weights *w, fc_buffer *e, fc
     fc_ctx_leave();
     if (err != CUDA_SUCCESS) {
         fprintf(stderr, "[fc_cuda] ple_apply launch failed: %d\n", err);
+        return -1;
+    }
+    return 0;
+}
+
+int fc_ple_dpos_available_ctx(fc_cuda_ctx *ctx)
+{
+    return fc_cuda_ctx_available(ctx) && ctx->kern_ple_mix_dpos != NULL;
+}
+
+int fc_ple_apply_dpos_ctx(fc_cuda_ctx *ctx, const fc_ple_weights *w, fc_buffer *e, fc_buffer *x,
+                          fc_buffer *ring, const fc_buffer *pos, fc_buffer *scratch)
+{
+    if (!fc_ple_dpos_available_ctx(ctx) || !w || !w->kv || !w->norm_key || !w->norm_query ||
+        !w->norm_conv || !w->conv || !e || !x || !ring || !pos || pos->size < sizeof(int) ||
+        !scratch || scratch->size < fc_ple_scratch_bytes(w->hc, w->n_embd, 1))
+        return -1;
+    int hc = w->hc, ne = w->n_embd, hcd = hc * ne, kv_rows = hcd + ne;
+    const int row_stride = (int)fc_repack_row_bytes(8, ne);
+    if (row_stride <= 0)
+        return -1;
+    fc_buffer kv = fc_buffer_view(scratch, 0, sizeof(float) * (size_t)kv_rows);
+    fc_buffer nb = fc_buffer_view(scratch, kv.size, sizeof(float) * (size_t)hcd);
+    fc_buffer gate = fc_buffer_view(scratch, kv.size + nb.size, sizeof(float) * (size_t)hc);
+    fc_matvec_q80_ctx(ctx, w->kv, e, &kv, kv_rows, ne, row_stride);
+    float eps = w->eps;
+    if (fc_ctx_enter(ctx) != 0)
+        return -1;
+    void *margs[] = { &kv.dptr, &kv_rows, &x->dptr, &w->norm_key->dptr,
+                      &w->norm_query->dptr, &w->norm_conv->dptr, &w->conv->dptr, &ring->dptr,
+                      (void *)&pos->dptr, &gate.dptr, &nb.dptr, &hc, &ne, &eps };
+    CUresult err = fcw_cuLaunchKernel(ctx->kern_ple_mix_dpos, (unsigned int)hc, 1, 1, 256, 1, 1,
+                                      0, ctx->stream, margs, NULL);
+    fc_ctx_leave();
+    if (err != CUDA_SUCCESS) {
+        fprintf(stderr, "[fc_cuda] ple_apply_dpos launch failed: %d\n", err);
         return -1;
     }
     return 0;

@@ -91,6 +91,14 @@ fc_cuda_ctx* fc_cuda_init_device_flags(int device_id, int flags);
  * cuBLAS handle, stream and context. Safe to call with NULL. */
 void fc_cuda_ctx_free(fc_cuda_ctx *ctx);
 
+/* cuProfilerStart (start = 1) or cuProfilerStop (0) with every live context current in turn
+ * (a profiler's start / stop applies to the current context; foundry's are not left current),
+ * for `nvprof --profile-from-start off`. The number of contexts, or -1 (no driver, or a call
+ * failed).
+ *
+ * Thread-safe: no. Reentrant: no */
+int fc_cuda_profiler(int start);
+
 /* Returns true if the context is initialized and ready. */
 bool fc_cuda_ctx_available(const fc_cuda_ctx *ctx);
 
@@ -2069,6 +2077,15 @@ size_t fc_ple_scratch_bytes(int hc, int n_embd, int n);
  * n > 1 is 3. */
 int fc_ple_apply_ctx(fc_cuda_ctx *ctx, const fc_ple_weights *w, fc_buffer *e, fc_buffer *x,
                      fc_buffer *ring, int ring_pos, fc_buffer *scratch, int n);
+
+/* fc_ple_apply_ctx for one token with ring_pos = pos[0] % FC_PLE_RING_TOKENS read on the device
+ * (pos: an int32 device buffer holding the token's position, as the device-position QSA
+ * kernels read): same bits as fc_ple_apply_ctx(.., pos[0] % FC_PLE_RING_TOKENS, .., 1), and no
+ * host value, so a captured graph or a megakernel recording can cover it. -1 when the PTX has
+ * no fc_ple_mix_dpos (fc_ple_dpos_available_ctx). */
+int fc_ple_apply_dpos_ctx(fc_cuda_ctx *ctx, const fc_ple_weights *w, fc_buffer *e, fc_buffer *x,
+                          fc_buffer *ring, const fc_buffer *pos, fc_buffer *scratch);
+int fc_ple_dpos_available_ctx(fc_cuda_ctx *ctx);
 
 /* ================================================================
  * Qwen4 sparse attention (QSA), decode (qsa_decode.cu)
