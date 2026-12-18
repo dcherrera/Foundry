@@ -56,7 +56,7 @@
 /** NOT group 0: a Q or aux offset that ignored the group would read head 0 and still look
  *  plausible. Group 5 = heads 15..17, whose relative queries straddle two aux tiles. */
 #define TEST_GROUP 5u
-#define MAX_KV       256u
+#define MAX_KV       1024u /* >= the padded read window (2 x block 8 x 32) */
 #define MAX_KV_TILES (MAX_KV / TILE_DIM)
 #define TABLE_ROWS   (MAX_KV + 2048u)
 
@@ -419,7 +419,7 @@ static void run_sequence(const ft_tt_hardware_session *session, const char *labe
     const size_t region_bytes = (size_t)g_cache.capacity_tiles * g_cache.dim_tiles * TILE_BYTES;
     const uint32_t pre_offset = (uint32_t)(((size_t)FT_TT_OP_ATTENTION_CONST_TILES * TILE_BYTES +
                                             (size_t)TABLE_ROWS * FT_TT_OP_IKATTN_BIAS_ROW_BYTES + 63u) & ~(size_t)63u);
-    size_t rows_bad = 0, ring_bad = 0, red_rows_bad = 0;
+    size_t rows_bad = 0, ring_bad = 0, red_rows_bad = 0, compared = 0;
     double worst_pcc = 1.0, worst_abs = 0.0;
     char text[200];
     int rc;
@@ -465,6 +465,7 @@ static void run_sequence(const ft_tt_hardware_session *session, const char *labe
         ft_tt_test_check_fmt(text, rc == FT_TT_OK, "rc=%d", rc);
         if (rc != FT_TT_OK)
             break;
+        compared++;
         model_step(pos, global, tau, qk_clip, rel_clip, eps, 1);
         memcpy(g_model_k[MAX_KV - 1], g_model_k[pos], sizeof(g_model_k[0])); /* the red rows, aside */
         model_step(pos, global, tau, qk_clip, rel_clip, eps, 0);
@@ -498,13 +499,13 @@ static void run_sequence(const ft_tt_hardware_session *session, const char *labe
         }
     }
     snprintf(text, sizeof text, "%s: the card's K / V rows equal the host model's, byte for byte", label);
-    ft_tt_test_check_fmt(text, rows_bad == 0u, "%zu of %u rows differ", rows_bad, 2u * STEPS);
+    ft_tt_test_check_fmt(text, compared == STEPS && rows_bad == 0u, "%zu of %zu rows differ", rows_bad, 2u * compared);
     snprintf(text, sizeof text, "%s: the history ring equals the model's", label);
-    ft_tt_test_check_fmt(text, ring_bad == 0u, "%zu of %u rows differ", ring_bad, 2u * STEPS);
+    ft_tt_test_check_fmt(text, compared == STEPS && ring_bad == 0u, "%zu of %zu rows differ", ring_bad, 2u * compared);
     snprintf(text, sizeof text, "%s: red, the model with one conv weight off disagrees", label);
     ft_tt_test_check_fmt(text, red_rows_bad > 0u, "%zu of %u K rows differ", red_rows_bad, STEPS);
     snprintf(text, sizeof text, "%s: attention PCC >= 0.999, max-abs < 0.03 vs fp64 over the model's values", label);
-    ft_tt_test_check_fmt(text, worst_pcc >= 0.999 && worst_abs < 0.03, "worst pcc %.9f max-abs %.6f", worst_pcc,
+    ft_tt_test_check_fmt(text, compared == STEPS && worst_pcc >= 0.999 && worst_abs < 0.03, "worst pcc %.9f max-abs %.6f", worst_pcc,
                          worst_abs);
     printf("      %-30s worst pcc %.9f max-abs %.6f\n", label, worst_pcc, worst_abs);
 }
