@@ -55,6 +55,9 @@
 #if defined(__SSE2__)
 #include <emmintrin.h>
 #endif
+#if defined(__SSE4_1__)
+#include <smmintrin.h>
+#endif
 
 /* ================================================================
  * Copy shape
@@ -224,6 +227,30 @@ static inline void ft_tt_noc_copy_blocked(unsigned char *dst, const unsigned cha
         done += FT_TT_NOC_COPY_UNIT_BYTES;
     }
     FT_TT_NOC_COPY_BARRIER();
+}
+
+/**
+ * A bulk READ by SSE4.1 streaming loads (`movntdqa`), for `ft_tt_udrv_noc_transfer()` when
+ * FT_TT_STREAM_READS=1. Through a write-combined mapping a `movdqu` load is one PCIe read of
+ * 16 B, so a 64 B chunk is four serial round trips; a streaming load fetches the whole 64 B line
+ * in one read and serves the other three loads from the streaming-load buffer. The `mfence`
+ * first orders the loads after every earlier load and store (the completion poll).
+ * `src` 16 B aligned, `bytes` a multiple of 16. Without SSE4.1 it is the blocked copy.
+ */
+static inline void ft_tt_noc_copy_read_stream(unsigned char *dst, const unsigned char *src,
+                                              size_t bytes)
+{
+#if defined(__SSE4_1__)
+    size_t done;
+
+    _mm_mfence();
+    for (done = 0; done < bytes; done += FT_TT_NOC_COPY_UNIT_BYTES)
+        _mm_storeu_si128((__m128i *)(void *)(dst + done),
+                         _mm_stream_load_si128((__m128i *)(uintptr_t)(src + done)));
+    FT_TT_NOC_COPY_BARRIER();
+#else
+    ft_tt_noc_copy_blocked(dst, src, bytes);
+#endif
 }
 
 /**

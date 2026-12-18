@@ -504,6 +504,19 @@ static int aim_if_needed(ft_tt_udrv_noc_path *path, uint16_t x, uint16_t y, uint
     return FT_TT_UDRV_OK;
 }
 
+/** FT_TT_STREAM_READS=1: bulk reads by streaming loads (ft_tt_noc_copy_read_stream). Read once. */
+static bool stream_reads(void)
+{
+    static int on = -1;
+
+    if (on < 0) {
+        const char *value = getenv("FT_TT_STREAM_READS");
+
+        on = value && strcmp(value, "1") == 0;
+    }
+    return on == 1;
+}
+
 int ft_tt_udrv_noc_transfer(ft_tt_udrv_noc_path *path, uint16_t x, uint16_t y, uint64_t address,
                             void *host, size_t bytes, bool is_read,
                             ft_tt_noc_transfer_width width)
@@ -542,8 +555,15 @@ int ft_tt_udrv_noc_transfer(ft_tt_udrv_noc_path *path, uint16_t x, uint16_t y, u
             return rc;
 
         aperture = (volatile unsigned char *)path->aperture;
-        ft_tt_noc_copy_slice(aperture + slice.offset_in_window, host_bytes, slice.bytes, is_read,
-                             width);
+        if (is_read && width == FT_TT_NOC_WIDTH_BLOCK16 && stream_reads() &&
+            ((uintptr_t)(aperture + slice.offset_in_window) % FT_TT_NOC_COPY_UNIT_BYTES) == 0u)
+            ft_tt_noc_copy_read_stream(host_bytes,
+                                       (const unsigned char *)(uintptr_t)(aperture +
+                                                                          slice.offset_in_window),
+                                       slice.bytes);
+        else
+            ft_tt_noc_copy_slice(aperture + slice.offset_in_window, host_bytes, slice.bytes,
+                                 is_read, width);
 
         /* Retire the write-combining buffers before the caller — or the next
          * slice's re-aim — can observe anything. See this file's header note. */
