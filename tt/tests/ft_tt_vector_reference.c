@@ -142,6 +142,9 @@ void ft_tt_vector_reference_eltwise(ft_tt_op_vector_function function, const flo
         case FT_TT_OP_VECTOR_FN_SILU_MUL:
             out[index] = (x * sigmoid_of(x)) * y;
             break;
+        case FT_TT_OP_VECTOR_FN_MUL_RNE:
+            out[index] = through_bf16(x * y);
+            break;
         default:
             out[index] = 0.0f;
             break;
@@ -281,6 +284,9 @@ void ft_tt_vector_model_eltwise(ft_tt_op_vector_function function, const float *
                  * numerical price of the fusion, and it is why the fused arm scores
                  * slightly below a hypothetical single-DST one. */
                 result = through_bf16(x * sigmoid_of(x)) * y;
+                break;
+            case FT_TT_OP_VECTOR_FN_MUL_RNE: /* the SFPU rounds nearest-even before the pack */
+                result = through_bf16(x * y);
                 break;
             default:
                 result = 0.0f;

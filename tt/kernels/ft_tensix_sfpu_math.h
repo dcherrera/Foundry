@@ -286,6 +286,27 @@ static FT_BH_INLINE void ft_sfpu_calculate_sigmoid_row0(void)
     }
 }
 
+/** One face of Dst tile 0 = bf16_rne(tile 0 x tile 1): the SFPU's fp32 multiply (exact for bf16 operands), then
+ *  nearest-even to bf16 in integer bit work, bits = ((bits + 0x7fff + lsb) >> 16) << 16 with lsb = bit 16, so no
+ *  hardware rounding ever touches the value: the FPU multiply, the packer and SFPSTOCHRND's round-even mode all
+ *  round ties away from zero on the card (measured, j-8784 / j-8790). Finite values only. Tile 1 is SFPU-view
+ *  register 32. */
+static FT_BH_INLINE void ft_sfpu_calculate_mul_rne(void)
+{
+    int iteration;
+#pragma GCC unroll 8
+    for (iteration = 0; iteration < 8; iteration++) {
+        const ft_sfpu_vector product = ft_sfpu_float_mul(FT_SFPU_DST_LOAD_FLOAT(0), FT_SFPU_DST_LOAD_FLOAT(32));
+        const ft_sfpu_vector high = FT_SFPU_SHIFT_RIGHT_LOGICAL(product, 16);
+        const ft_sfpu_vector lsb =
+            ft_sfpu_int_sub(high, FT_SFPU_SHIFT_LEFT_LOGICAL(FT_SFPU_SHIFT_RIGHT_LOGICAL(high, 1), 1));
+        const ft_sfpu_vector biased = ft_sfpu_int_add(ft_sfpu_int_add(product, ft_sfpu_uint_constant(0x7fffu)), lsb);
+
+        FT_SFPU_DST_STORE_FLOAT(0, FT_SFPU_SHIFT_LEFT_LOGICAL(FT_SFPU_SHIFT_RIGHT_LOGICAL(biased, 16), 16));
+        ft_sfpu_dst_advance(1);
+    }
+}
+
 /** x * sigmoid(x). */
 static FT_BH_INLINE void ft_sfpu_calculate_silu(void)
 {

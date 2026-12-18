@@ -229,6 +229,10 @@ static FT_BH_INLINE ft_sfpu_vector ft_sfpu_int_sub(ft_sfpu_vector a, ft_sfpu_vec
     __builtin_rvtt_sfpshft_i(FT_SFPU_INSTRUCTION_BUFFER, (a), (unsigned)(-(amount)), 0, 0,      \
                              FT_SFPU_SHIFT_LOGICAL)
 
+#define FT_SFPU_SHIFT_LEFT_LOGICAL(a, amount)                                                  \
+    __builtin_rvtt_sfpshft_i(FT_SFPU_INSTRUCTION_BUFFER, (a), (unsigned)(amount), 0, 0,         \
+                             FT_SFPU_SHIFT_LOGICAL)
+
 /* ===== Exponent, sign and conversion ===================================================== */
 
 static FT_BH_INLINE ft_sfpu_vector ft_sfpu_extract_exponent(ft_sfpu_vector v)

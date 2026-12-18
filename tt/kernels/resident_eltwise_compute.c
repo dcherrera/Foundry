@@ -153,6 +153,20 @@ static FT_BH_INLINE void eltwise_addsub_apply(uint32_t a, uint32_t b)
     FT_TENSIX_MATH(ft_tensix_math_eltwise_binary_addsub(dst_register));
 }
 
+/** y = bf16_rne(a * b) for one tile, all on the SFPU: a and b copied into Dst tiles 0 and 1 (exact for bf16),
+ *  multiplied and rounded nearest-even there, tile 0 packed. The FPU multiply rounds ties away from zero (measured),
+ *  so it is not used. Both inits per tile: each reconfigures the math unit for the other. */
+static void apply_mul_rne(void)
+{
+    eltwise_copy_init(cb_in0);
+    FT_TENSIX_UNPACK(ft_tensix_unpack_a(cb_in0, 0));
+    FT_TENSIX_MATH(ft_tensix_math_datacopy(0));
+    FT_TENSIX_UNPACK(ft_tensix_unpack_a(cb_in1, 0));
+    FT_TENSIX_MATH(ft_tensix_math_datacopy(1));
+    FT_TENSIX_MATH(ft_tensix_math_mul_rne_tile_init());
+    FT_TENSIX_MATH(ft_tensix_math_mul_rne_tile());
+}
+
 /* ===== Per-descriptor steps ============================================================= */
 
 /** Configure the units for `function` once per descriptor. */
@@ -210,6 +224,9 @@ static void apply_to_dst(uint32_t function, bool row0)
         break;
     case kVecFnSub:
         eltwise_addsub_apply(cb_in0, cb_in1);
+        break;
+    case kVecFnMulRne:
+        apply_mul_rne();
         break;
     default:
         break;
