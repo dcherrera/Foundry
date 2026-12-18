@@ -59,6 +59,8 @@ const char *ft_tt_op_vector_function_name(ft_tt_op_vector_function function)
         return "SUB";
     case FT_TT_OP_VECTOR_FN_SILU_MUL:
         return "SILU_MUL";
+    case FT_TT_OP_VECTOR_FN_MUL_RNE:
+        return "MUL_RNE";
     default:
         return "unknown";
     }
@@ -69,7 +71,7 @@ const char *ft_tt_op_vector_function_name(ft_tt_op_vector_function function)
  *  looks like data. */
 static bool function_is_known(ft_tt_op_vector_function function)
 {
-    return function >= FT_TT_OP_VECTOR_FN_SILU && function <= FT_TT_OP_VECTOR_FN_SILU_MUL;
+    return function >= FT_TT_OP_VECTOR_FN_SILU && function <= FT_TT_OP_VECTOR_FN_MUL_RNE;
 }
 
 /** An operand is usable when it names a tile size. The COORDINATE is not checked here:

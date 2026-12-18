@@ -177,6 +177,19 @@ static FT_BH_INLINE void ft_tensix_math_sigmoid_tile_row0(uint32_t dst_index)
     ft_tensix_math_sfpu_done();
 }
 
+static FT_BH_INLINE void ft_tensix_math_mul_rne_tile_init(void)
+{
+    ft_tensix_math_sfpu_generic_init();
+}
+
+/** Dst tile 0 = bf16_rne(Dst tile 0 x Dst tile 1) (ft_sfpu_calculate_mul_rne). */
+static FT_BH_INLINE void ft_tensix_math_mul_rne_tile(void)
+{
+    ft_tensix_math_sfpu_start(0);
+    FT_TENSIX_MATH_SFPU_APPLY_VECTOR_MODE_RC(ft_sfpu_calculate_mul_rne());
+    ft_tensix_math_sfpu_done();
+}
+
 static FT_BH_INLINE void ft_tensix_math_silu_tile_init(void)
 {
     ft_tensix_math_sfpu_generic_init();
