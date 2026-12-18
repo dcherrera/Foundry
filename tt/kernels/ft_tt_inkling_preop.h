@@ -8,7 +8,7 @@
  *   K L2 clip, the V RMS norm, the q and relative-query clips with their per-channel scales, and tau on a global
  *   layer. Compiled by the data-movement kernel (soft-float: every op is libgcc's correctly rounded one) and by the
  *   host test, which holds it against the reference bit for bit. Pure: no I/O, no globals.
- * @status New 2026-12-18 (Inkling p150 plan 5.3: the pre-ops on the card).
+ * @status New 2026-12-18 (Inkling 2's attention pre-ops on the card).
  * @issues None
  * @todo None
  */

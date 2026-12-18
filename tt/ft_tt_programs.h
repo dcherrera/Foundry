@@ -108900,7 +108900,7 @@ static const ft_tt_program_blob_image ft_tt_program_eltwise_kernels[] = {
      "input kernels/ft_tensix_kernel_args.h f5d94fd9e05d8b6c4985ccf3657e724e\n"
      "input kernels/ft_tensix_math_eltwise_sfpu.h 5724636b6eabde358fe20bcc0b976582\n"
      "input kernels/ft_tensix_sfpu.h be0f2a6d4906e648d33d4b8fca4bfc49\n"
-     "input kernels/ft_tensix_sfpu_inkling_ctrl.h c4c8ced281ec0683aadf76865171e783\n"
+     "input kernels/ft_tensix_sfpu_inkling_ctrl.h 1e9a619ff6905aeb0bb324e7621e002d\n"
      "input kernels/ft_tensix_sfpu_inkling_swiglu.h fd2a43687041ceb1100ef2468ed18c05\n"
      "input kernels/ft_tensix_sfpu_math.h 040076b5f4e016a25db4e2313297030d\n"
      "input kernels/ft_tt_inkling_swiglu_constants.h f1cfffbfb67d47fb8cc4d1b4f782b68f\n"
@@ -108909,7 +108909,7 @@ static const ft_tt_program_blob_image ft_tt_program_eltwise_kernels[] = {
      "input kernels/resident_vector_protocol.h 046a3f5b81267d8d1841e6049d2d16da\n"
      "input tools/build/progs/eltwise/ft_tensix_cb_formats.h 481dd5f52a0dbb1366b6e51cc0c03c27\n"
      "input tools/emit_tensix_cb_formats.py b3860e1b7b553c379bdbc555aa28ebae\n"
-     "build_id 5fdc3db3af5dbb93c7c1d1dc3fe3e154\n"
+     "build_id 800286a025d46549e55dbd16cb2d2a4d\n"
     },
     {"resident_eltwise_compute.c", FT_TT_PROC_MATH2, ft_tt_program_image_k_1a5a0742a970, sizeof(ft_tt_program_image_k_1a5a0742a970), 0xaf45c0618fa313e3ull,
      "ft-tt-prov 1\n"
@@ -109030,7 +109030,7 @@ static const ft_tt_program_blob_image ft_tt_program_gate_narrow_kernels[] = {
      "input kernels/ft_tensix_kernel_args.h f5d94fd9e05d8b6c4985ccf3657e724e\n"
      "input kernels/ft_tensix_math_eltwise_sfpu.h 5724636b6eabde358fe20bcc0b976582\n"
      "input kernels/ft_tensix_sfpu.h be0f2a6d4906e648d33d4b8fca4bfc49\n"
-     "input kernels/ft_tensix_sfpu_inkling_ctrl.h c4c8ced281ec0683aadf76865171e783\n"
+     "input kernels/ft_tensix_sfpu_inkling_ctrl.h 1e9a619ff6905aeb0bb324e7621e002d\n"
      "input kernels/ft_tensix_sfpu_inkling_swiglu.h fd2a43687041ceb1100ef2468ed18c05\n"
      "input kernels/ft_tensix_sfpu_math.h 040076b5f4e016a25db4e2313297030d\n"
      "input kernels/ft_tt_inkling_swiglu_constants.h f1cfffbfb67d47fb8cc4d1b4f782b68f\n"
@@ -109039,7 +109039,7 @@ static const ft_tt_program_blob_image ft_tt_program_gate_narrow_kernels[] = {
      "input kernels/resident_vector_protocol.h 046a3f5b81267d8d1841e6049d2d16da\n"
      "input tools/build/progs/gate_narrow/ft_tensix_cb_formats.h e1eea6f528a6b1b4539e9dec7babf5a5\n"
      "input tools/emit_tensix_cb_formats.py b3860e1b7b553c379bdbc555aa28ebae\n"
-     "build_id 7a966f09c9d6cb0b07d433671503bdc0\n"
+     "build_id 39d38866bd23034c2d88385dff5e9b0c\n"
     },
     {"resident_eltwise_compute.c", FT_TT_PROC_MATH2, ft_tt_program_image_k_1a5a0742a970, sizeof(ft_tt_program_image_k_1a5a0742a970), 0xaf45c0618fa313e3ull,
      "ft-tt-prov 1\n"
@@ -109577,14 +109577,14 @@ static const ft_tt_program_blob_image ft_tt_program_ikattn_pre_kernels[] = {
      "input kernels/ft_tensix_kernel_args.h f5d94fd9e05d8b6c4985ccf3657e724e\n"
      "input kernels/ft_tensix_noc.h fc9bdfb593c0c9a524ea39010a5b841d\n"
      "input kernels/ft_tensix_transfer_guard.h 02168d1a6730f6e988338fea79b74fdd\n"
-     "input kernels/ft_tt_inkling_preop.h 878bd827c160ea7edb016627ad9bf3c4\n"
+     "input kernels/ft_tt_inkling_preop.h 72d8a7bee373f0f7ea03a8a53f809fd4\n"
      "input kernels/resident_attention_protocol.h 8e4f48a8427e82f4498b887dd662e313\n"
      "input kernels/resident_ikattn_protocol.h 20484c423f6000a76502d8125344855d\n"
      "input kernels/resident_ikattn_reader.c 84aa1abdbd0c8a728351ccc6055ef1ed\n"
      "input kernels/resident_precondition.h e7df18115bbecbb2d973f7d36a6feac1\n"
      "input kernels/resident_precondition_protocol.h bc261dbb7c1a08d72d1c1b5e87f9e2e0\n"
      "input kernels/resident_queue_protocol.h 33c8e8eec1daabb9821c7d69bd40b390\n"
-     "build_id 9cdf10b2f22292876c526a6075c0d3e6\n"
+     "build_id 5bbd756677005438160cd6aada7ae3a7\n"
     },
     {"resident_ikattn_writer.c", FT_TT_PROC_DM1, ft_tt_program_image_k_2d61e642cbc8, sizeof(ft_tt_program_image_k_2d61e642cbc8), 0xaeb73ad9016eb218ull,
      "ft-tt-prov 1\n"
@@ -111093,7 +111093,7 @@ static const ft_tt_program_blob_image ft_tt_program_render_narrow_kernels[] = {
      "input kernels/ft_tensix_kernel_args.h f5d94fd9e05d8b6c4985ccf3657e724e\n"
      "input kernels/ft_tensix_math_eltwise_sfpu.h 5724636b6eabde358fe20bcc0b976582\n"
      "input kernels/ft_tensix_sfpu.h be0f2a6d4906e648d33d4b8fca4bfc49\n"
-     "input kernels/ft_tensix_sfpu_inkling_ctrl.h c4c8ced281ec0683aadf76865171e783\n"
+     "input kernels/ft_tensix_sfpu_inkling_ctrl.h 1e9a619ff6905aeb0bb324e7621e002d\n"
      "input kernels/ft_tensix_sfpu_inkling_swiglu.h fd2a43687041ceb1100ef2468ed18c05\n"
      "input kernels/ft_tensix_sfpu_math.h 040076b5f4e016a25db4e2313297030d\n"
      "input kernels/ft_tt_inkling_swiglu_constants.h f1cfffbfb67d47fb8cc4d1b4f782b68f\n"
@@ -111102,7 +111102,7 @@ static const ft_tt_program_blob_image ft_tt_program_render_narrow_kernels[] = {
      "input kernels/resident_vector_protocol.h 046a3f5b81267d8d1841e6049d2d16da\n"
      "input tools/build/progs/render_narrow/ft_tensix_cb_formats.h 57c0d6f3a837b8bed4e6f53dbaa93f56\n"
      "input tools/emit_tensix_cb_formats.py b3860e1b7b553c379bdbc555aa28ebae\n"
-     "build_id 3bf3db3e1ef777c622db1869639fad32\n"
+     "build_id 49d0b649ddfa3edbb5ce8b942ea37c32\n"
     },
     {"resident_eltwise_compute.c", FT_TT_PROC_MATH2, ft_tt_program_image_k_1a5a0742a970, sizeof(ft_tt_program_image_k_1a5a0742a970), 0xaf45c0618fa313e3ull,
      "ft-tt-prov 1\n"
@@ -111223,7 +111223,7 @@ static const ft_tt_program_blob_image ft_tt_program_render_widen_kernels[] = {
      "input kernels/ft_tensix_kernel_args.h f5d94fd9e05d8b6c4985ccf3657e724e\n"
      "input kernels/ft_tensix_math_eltwise_sfpu.h 5724636b6eabde358fe20bcc0b976582\n"
      "input kernels/ft_tensix_sfpu.h be0f2a6d4906e648d33d4b8fca4bfc49\n"
-     "input kernels/ft_tensix_sfpu_inkling_ctrl.h c4c8ced281ec0683aadf76865171e783\n"
+     "input kernels/ft_tensix_sfpu_inkling_ctrl.h 1e9a619ff6905aeb0bb324e7621e002d\n"
      "input kernels/ft_tensix_sfpu_inkling_swiglu.h fd2a43687041ceb1100ef2468ed18c05\n"
      "input kernels/ft_tensix_sfpu_math.h 040076b5f4e016a25db4e2313297030d\n"
      "input kernels/ft_tt_inkling_swiglu_constants.h f1cfffbfb67d47fb8cc4d1b4f782b68f\n"
@@ -111232,7 +111232,7 @@ static const ft_tt_program_blob_image ft_tt_program_render_widen_kernels[] = {
      "input kernels/resident_vector_protocol.h 046a3f5b81267d8d1841e6049d2d16da\n"
      "input tools/build/progs/render_widen/ft_tensix_cb_formats.h 83d1a793000e76fc4dea9a5572a60359\n"
      "input tools/emit_tensix_cb_formats.py b3860e1b7b553c379bdbc555aa28ebae\n"
-     "build_id 3db7823cf29d2af922ab55d027991fba\n"
+     "build_id 0a14f0b5aa34250a92fbb553db1ce9d3\n"
     },
     {"resident_eltwise_compute.c", FT_TT_PROC_MATH2, ft_tt_program_image_k_28e6fbb5a895, sizeof(ft_tt_program_image_k_28e6fbb5a895), 0x138a105194df61cdull,
      "ft-tt-prov 1\n"

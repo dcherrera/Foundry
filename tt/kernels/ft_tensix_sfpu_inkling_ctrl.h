@@ -6,7 +6,7 @@
  *   a in tile 0 and b in tile 1 (SFPU-view register 32), in fp32. The tanh is ft_tensix_sfpu_inkling_swiglu.h's
  *   (cap 1): pure multiplies and pure adds, IEEE on the card, so the host can model it op for op. Then
  *   p = M(t, b, 0) and, for one_minus, y = M(M(p, -1, 0), 1, b) = b - p. The packer rounds to bf16.
- * @status New 2026-12-18 (Inkling p150 plan 5.3, the controllers on the card).
+ * @status New 2026-12-18 (Inkling 2's loop controllers on the card).
  * @issues None
  * @todo None
  */
