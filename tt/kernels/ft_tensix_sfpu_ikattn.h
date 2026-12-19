@@ -4,6 +4,9 @@
  * @file ft_tensix_sfpu_ikattn.h
  * @brief The SFPU half of the ikattn running state (resident_ikattn_compute.c): fp32 arithmetic on Dst tiles 0-3,
  *   and the hi / lo split that carries an fp32 value between flash-decode steps as two bf16 tiles.
+ * @status New 2026-12-19 (Inkling p150 build 10: the attention's running state off bf16).
+ * @issues None
+ * @todo None
  *
  * THE CARRY. The compute kernel's buffers are bf16 (it has no 32-bit unpack). A running value x leaves Dst as
  * hi = bf16_rne(x) and lo = x - hi (exact in fp32: hi is x with its low 16 bits rounded off); the packer then rounds
@@ -16,10 +19,6 @@
  *
  * Tile t is SFPU-view register 32t. Each body is one face (8 registers); the wrappers run four faces from tile 0.
  * Needs the generic SFPU init (addrmods) first; no constant registers.
- *
- * @status New 2026-12-19 (Inkling p150 build 10: the attention's running state off bf16).
- * @issues None
- * @todo None
  */
 #ifndef FT_TENSIX_SFPU_IKATTN_H
 #define FT_TENSIX_SFPU_IKATTN_H
