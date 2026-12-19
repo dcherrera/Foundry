@@ -4,8 +4,8 @@
  * @file test_ikattn_ops.c
  * @brief Off-hardware: the ikattn words the host encodes are the ones the kernels decode
  *   (kernels/resident_ikattn_protocol.h compiled here), the refusals, the CB placement, and the
- *   bias table (row of a distance, the window mask, bias_row0).
- * @status New 2026-12-18.
+ *   bias table (row of a distance, the window mask, bias_row0), the fused gate's flag and extension words.
+ * @status New 2026-12-18; the gate 2026-12-19.
  * @issues None
  * @todo None
  */
@@ -91,9 +91,37 @@ static void test_words(void)
     r = request();
     r.keys.tile_bytes = FT_TT_OP_TILE_BYTES_BFP8_B;
     ft_tt_test_check("a block-float cache (bf16 only)", ft_tt_op_ikattn_parameters(&r, words) == FT_TT_EINVAL, "");
-    words[kIkHeads] |= 1u << 24;
+    words[kIkHeads] |= 2u << 24;
     shape = fik_decode(words);
-    ft_tt_test_check("the device refuses a flag", !fik_shape_is_valid(&shape), "");
+    ft_tt_test_check("the device refuses an unknown flag", !fik_shape_is_valid(&shape), "");
+}
+
+static void test_gate(void)
+{
+    ft_tt_op_ikattn_request r = request();
+    ft_tt_op_operand gate;
+    uint32_t words[FT_TT_OP_IKATTN_WORDS], ext[FT_TT_OP_IKATTN_WORDS];
+    fik_shape shape;
+
+    ft_tt_test_step("the fused gate");
+    ft_tt_test_check("ungated words decode ungated", ft_tt_op_ikattn_parameters(&r, words) == FT_TT_OK &&
+                                                       (shape = fik_decode(words), !shape.gated), "");
+    r.gated = 1u;
+    ft_tt_test_check("gated words decode gated and valid", ft_tt_op_ikattn_parameters(&r, words) == FT_TT_OK &&
+                                                             (shape = fik_decode(words), shape.gated) &&
+                                                             fik_shape_is_valid(&shape) && shape.q_first == 15u &&
+                                                             shape.base.q_rows == 3u,
+                     "");
+    operand(&gate, 17u, 12u, 0x7000u);
+    memset(ext, 0, sizeof(ext));
+    ext[kIkxFlags] = (uint32_t)kIkFlagGlobal;
+    ft_tt_test_check("the gate's coordinate and base, the PRE flags kept",
+                     ft_tt_op_ikattn_gate_extension(&gate, ext) == FT_TT_OK && fik_gate_x(ext[kIkxFlags]) == 17u &&
+                         fik_gate_y(ext[kIkxFlags]) == 12u && ext[kIkxGateBase] == 0x7000u &&
+                         (ext[kIkxFlags] & 0xFFFFu) == (uint32_t)kIkFlagGlobal,
+                     "");
+    gate.x = 256u;
+    ft_tt_test_check("a coordinate past 255 refused", ft_tt_op_ikattn_gate_extension(&gate, ext) == FT_TT_EINVAL, "");
 }
 
 static void test_cbs(void)
@@ -147,6 +175,7 @@ static void test_table(void)
 int main(void)
 {
     test_words();
+    test_gate();
     test_cbs();
     test_table();
     return ft_tt_test_finish();

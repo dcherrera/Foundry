@@ -4,10 +4,11 @@
  * @brief Reader third of the BIASED, SINKED flash-decode attention triad (`ikattn`,
  *   resident_ikattn_protocol.h): the plain decode reader's packed Q, constants and K / V blocks
  *   (resident_attention_reader.c), plus the packed relative query R, the three seed tiles (the
- *   sinks as the first running max, 1 as the first sum, a zero output), and per block the bias
- *   table's rows for that block's positions, staged with one read and scattered into face
- *   layout.
- * @status New 2026-12-18 (Inkling p150 attention on the card; PRE mode the same day).
+ *   sinks as the first running max, a ONES tile, a zero tile), with kIkFlagGate the group's gate
+ *   tiles packed as Q's after them in CB_Q, and per block the bias table's rows for that block's
+ *   positions, staged with one read and scattered into face layout.
+ * @status New 2026-12-18 (Inkling p150 attention on the card; PRE mode the same day); the ONES seed
+ *   and the fused gate's tiles 2026-12-19.
  * @issues None
  * @todo None
  *
@@ -68,6 +69,7 @@ static bool descriptor_is_executable(ftq_context *ctx, const fik_shape *shape)
     const uint32_t b_pages = ft_tensix_cb(CB_B)->fifo_num_pages;
     const uint32_t tile_count = b->padded_tiles * b->dim_tiles;
     uint32_t stage_needed = b->q_rows * b->dim_tiles;
+    const uint32_t q_pages = (shape->gated ? 2u : 1u) * b->dim_tiles;
 
     if (!fik_shape_is_valid(shape) || TILE_BYTES == 0u || depth == 0u) {
         ctx->error = kErrBadParameters;
@@ -75,7 +77,7 @@ static bool descriptor_is_executable(ftq_context *ctx, const fik_shape *shape)
     }
     if (stage_needed < 1u + aux_rel_tiles(shape))
         stage_needed = 1u + aux_rel_tiles(shape);
-    if (k_pages == 0u || v_pages == 0u || ft_tensix_cb(CB_Q)->fifo_num_pages < b->dim_tiles ||
+    if (k_pages == 0u || v_pages == 0u || ft_tensix_cb(CB_Q)->fifo_num_pages < q_pages ||
         ft_tensix_cb(CB_CONST)->fifo_num_pages < kAttnCbConstPages ||
         ft_tensix_cb(CB_QSTAGE)->fifo_num_pages < stage_needed ||
         ft_tensix_cb(CB_R)->fifo_num_pages != 1u ||
@@ -142,7 +144,8 @@ static bool read_constants(ftq_context *ctx, const fik_shape *shape, uint32_t x,
     return true;
 }
 
-/** The packed Q: row h of tile dt is head q_first + h's dim tile dt (the plain decode pack). */
+/** The packed Q: row h of tile dt is head q_first + h's dim tile dt (the plain decode pack). With
+ *  the gate strip's address, the gate's tiles the same way (CB_Q's next dim_tiles pages). */
 static bool read_and_pack_q(ftq_context *ctx, const fik_shape *shape, uint32_t x, uint32_t y,
                             uint32_t base)
 {
@@ -180,6 +183,15 @@ static void zero_words(uint32_t address, uint32_t bytes)
         p[i] = 0u;
 }
 
+/** A tile of bf16 1.0. */
+static void ones_tile(uint32_t address)
+{
+    volatile uint32_t *p = (volatile uint32_t *)(uintptr_t)address;
+
+    for (uint32_t i = 0; i < TILE_BYTES / 4u; i++)
+        p[i] = BF16_ONE | (BF16_ONE << 16);
+}
+
 static void put_bf16(uint32_t tile, uint32_t row, uint32_t col, uint32_t value)
 {
     *(volatile uint16_t *)(uintptr_t)(tile + fik_element_offset(row, col, TILE_BYTES)) =
@@ -195,7 +207,7 @@ static uint32_t get_bf16(uint32_t tile, uint32_t row, uint32_t col)
  * R and the seed tiles, from the aux operand (resident_ikattn_protocol.h §2): the sink tile and
  * the relative-query tiles the group spans, staged in CB_QSTAGE (the Q pack is done with it).
  * R row h = head q_first + h's 16 relative values, then 1.0 in the mask column. Seed: the sinks
- * in column 0 of the max tile, 1.0 in column 0 of the sum tile, a zero tile.
+ * in column 0 of the max tile, a ONES tile, a zero tile.
  */
 static bool read_aux(ftq_context *ctx, const fik_shape *shape, uint32_t x, uint32_t y, uint32_t base)
 {
@@ -216,6 +228,7 @@ static bool read_aux(ftq_context *ctx, const fik_shape *shape, uint32_t x, uint3
     if (!ctx->aborting) {
         zero_words(r, TILE_BYTES);
         zero_words(seed, kIkSeedPages * TILE_BYTES);
+        ones_tile(seed + kIkSeedOnes * TILE_BYTES);
         for (uint32_t h = 0; h < shape->base.q_rows; h++) {
             const uint32_t head = shape->q_first + h;
             /* staged tile 0 is the sink tile, staged tile 1 is aux tile rel_first */
@@ -226,7 +239,6 @@ static bool read_aux(ftq_context *ctx, const fik_shape *shape, uint32_t x, uint3
                            (const uint32_t *)(uintptr_t)from, fta_chunk_bytes(TILE_BYTES) / 4u);
             put_bf16(r, h, kIkMaskColumn, BF16_ONE);
             put_bf16(seed + kIkSeedMax * TILE_BYTES, h, 0u, get_bf16(stage, 0u, head));
-            put_bf16(seed + kIkSeedSum * TILE_BYTES, h, 0u, BF16_ONE);
         }
     }
     ft_tensix_cb_push_back(CB_R, 1);
@@ -431,6 +443,7 @@ static bool pre_ops(ftq_context *ctx, const fik_shape *shape, volatile FTQ_L1_PT
     cs = ft_tensix_cb_write_pointer(CB_SEED);
     zero_words(cr, TILE_BYTES);
     zero_words(cs, kIkSeedPages * TILE_BYTES);
+    ones_tile(cs + kIkSeedOnes * TILE_BYTES);
     for (uint32_t h = 0; h < rows; h++) {
         for (uint32_t i = 0; i < hd; i++)
             put_bf16(cq + (i / kAttnTileRows) * TILE_BYTES, h, i % kAttnTileRows, ftp_to_bf16(q[h * hd + i]));
@@ -438,7 +451,6 @@ static bool pre_ops(ftq_context *ctx, const fik_shape *shape, volatile FTQ_L1_PT
             put_bf16(cr, h, i, ftp_to_bf16(r[h * kIkRelDim + i]));
         put_bf16(cr, h, kIkMaskColumn, BF16_ONE);
         put_bf16(cs + kIkSeedMax * TILE_BYTES, h, 0u, get_bf16(t_sink, 0u, shape->q_first + h));
-        put_bf16(cs + kIkSeedSum * TILE_BYTES, h, 0u, BF16_ONE);
     }
     ft_tensix_cb_push_back(CB_Q, D);
     ft_tensix_cb_push_back(CB_R, 1);
@@ -475,6 +487,13 @@ static bool read_one_attention(ftq_context *ctx, volatile FTQ_L1_PTR uint32_t *p
         !read_constants(ctx, &shape, c_x, c_y, parameters[kIkConstBase]))
         return false;
 #endif
+    if (shape.gated) { /* the gate strip's group tiles, after Q's (CB_QSTAGE is free again) */
+        volatile FTQ_L1_PTR uint32_t *ext = parameters + kIkWords;
+
+        if (!read_and_pack_q(ctx, &shape, fik_gate_x(ext[kIkxFlags]), fik_gate_y(ext[kIkxFlags]),
+                             ext[kIkxGateBase] + shape.q_first * shape.base.dim_tiles * TILE_BYTES))
+            return false;
+    }
     for (uint32_t block = 0; block < shape.base.blocks; block++) {
         if (!read_block(ctx, CB_K, k_x, k_y, parameters[kIkKBase], block * depth, depth) ||
             !read_bias_block(ctx, &shape, c_x, c_y, table,

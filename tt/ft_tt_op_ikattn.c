@@ -4,7 +4,7 @@
  * @file ft_tt_op_ikattn.c
  * @brief The biased, sinked flash-decode attention's host driver (see ft_tt_op_ikattn.h). Pure:
  *   no device access, no allocation.
- * @status New 2026-12-18.
+ * @status New 2026-12-18; the fp32 carry's pages and the fused gate 2026-12-19.
  * @issues None
  * @todo None
  */
@@ -44,7 +44,7 @@ static void page_counts(const ft_tt_op_ikattn_residency *r, uint32_t pages[FT_TT
     unsigned n = 0;
 
 #define IKATTN_CB(i, p) (index[n] = (i), pages[n++] = (p))
-    IKATTN_CB(FT_TT_OP_ATTENTION_CB_Q, r->dim_tiles);
+    IKATTN_CB(FT_TT_OP_ATTENTION_CB_Q, 2u * r->dim_tiles); /* Q, then a fused gate's tiles */
     IKATTN_CB(FT_TT_OP_ATTENTION_CB_QS, r->dim_tiles);
     IKATTN_CB(FT_TT_OP_ATTENTION_CB_K, IKATTN_KV_BLOCKS * depth);
     IKATTN_CB(FT_TT_OP_ATTENTION_CB_V, IKATTN_KV_BLOCKS * depth);
@@ -53,11 +53,13 @@ static void page_counts(const ft_tt_op_ikattn_residency *r, uint32_t pages[FT_TT
     IKATTN_CB(FT_TT_OP_ATTENTION_CB_SCRATCH, 1u);
     IKATTN_CB(FT_TT_OP_ATTENTION_CB_M_A, 1u);
     IKATTN_CB(FT_TT_OP_ATTENTION_CB_M_B, 1u);
+    /* the carried state (resident_ikattn_compute.c): c's lo, an unused page, c's hi, then the output tiles and
+     * the sum as acc hi / lo */
     IKATTN_CB(FT_TT_OP_ATTENTION_CB_L, 1u);
     IKATTN_CB(FT_TT_OP_ATTENTION_CB_LSUM, 1u);
     IKATTN_CB(FT_TT_OP_ATTENTION_CB_C, 1u);
-    IKATTN_CB(FT_TT_OP_ATTENTION_CB_O, r->dim_tiles);
-    IKATTN_CB(FT_TT_OP_ATTENTION_CB_PV, r->dim_tiles);
+    IKATTN_CB(FT_TT_OP_ATTENTION_CB_O, r->dim_tiles + 1u);
+    IKATTN_CB(FT_TT_OP_ATTENTION_CB_PV, r->dim_tiles + 1u);
     IKATTN_CB(FT_TT_OP_ATTENTION_CB_QSTAGE, stage);
     IKATTN_CB(FT_TT_OP_ATTENTION_CB_OUT, 2u * r->dim_tiles);
     IKATTN_CB(FT_TT_OP_IKATTN_CB_R, 1u);
@@ -141,7 +143,8 @@ int ft_tt_op_ikattn_parameters(const ft_tt_op_ikattn_request *request,
         return FT_TT_EINVAL;
 
     memset(out_words, 0, FT_TT_OP_IKATTN_WORDS * sizeof(out_words[0]));
-    out_words[FT_TT_OP_IKATTN_HEADS] = request->q_rows | (request->query_row << 8) | (request->q_first << 16);
+    out_words[FT_TT_OP_IKATTN_HEADS] = request->q_rows | (request->query_row << 8) | (request->q_first << 16) |
+                                       (request->gated ? FT_TT_OP_IKATTN_FLAG_GATE << 24 : 0u);
     out_words[FT_TT_OP_IKATTN_TILES] = request->dim_tiles | (request->block_tiles << 8);
     out_words[FT_TT_OP_IKATTN_KV_POSITIONS] = request->kv_positions;
     out_words[FT_TT_OP_IKATTN_CAPACITY_TILES] = request->capacity_tiles;
@@ -207,6 +210,16 @@ int ft_tt_op_ikattn_pre_extension(const ft_tt_op_ikattn_pre *pre, uint32_t out_w
     out_words[12] = tau.u;
     out_words[13] = pre->position;
     out_words[14] = pre->global ? 1u : 0u;
+    return FT_TT_OK;
+}
+
+int ft_tt_op_ikattn_gate_extension(const ft_tt_op_operand *gate, uint32_t words[FT_TT_OP_IKATTN_WORDS])
+{
+    if (!gate || !words || gate->x > 0xFFu || gate->y > 0xFFu || gate->address == 0u ||
+        gate->tile_bytes != FT_TT_OP_TILE_BYTES_BF16)
+        return FT_TT_EINVAL;
+    words[14] = (words[14] & 0xFFFFu) | ((uint32_t)gate->x << 16) | ((uint32_t)gate->y << 24);
+    words[15] = gate->address;
     return FT_TT_OK;
 }
 
