@@ -65,6 +65,8 @@ typedef enum ft_tt_op_ikattn_field {
 #define FT_TT_OP_IKATTN_REL_DIM 16u
 #define FT_TT_OP_IKATTN_MASK_COLUMN 16u
 #define FT_TT_OP_IKATTN_SEED_PAGES 3u
+/** Byte 3 of the heads word: the output gate fused (resident_ikattn_protocol.h kIkFlagGate). */
+#define FT_TT_OP_IKATTN_FLAG_GATE 1u
 
 /* CB indices (the compile-time args the triad is built with): the plain op's sixteen, then
  * the relative query, the bias block, the seed tiles and the bias staging. */
@@ -82,8 +84,9 @@ uint32_t ft_tt_op_ikattn_max_block_tiles(uint32_t q_rows, uint32_t dim_tiles);
 
 /**
  * Place the triad's twenty circular buffers. The plain op's sixteen with its page counts
- * (QSTAGE at least the aux tiles a group spans, 1 + 16 for 32 heads), then R 1 page, B
- * 2 * block_tiles, SEED 3, BSTAGE block_tiles.
+ * (QSTAGE at least the aux tiles a group spans, 1 + 16 for 32 heads) except Q 2 * dim_tiles (Q,
+ * then a fused gate's tiles) and the carried state's O / PV at dim_tiles + 1 (the output tiles
+ * and the sum, hi and lo), then R 1 page, B 2 * block_tiles, SEED 3, BSTAGE block_tiles.
  *
  * @return FT_TT_OK; FT_TT_EINVAL; FT_TT_ENOMEM if it does not fit the arena
  */
@@ -105,6 +108,8 @@ typedef struct ft_tt_op_ikattn_request {
     ft_tt_op_operand keys, values;
     ft_tt_op_operand constants; /**< the standard tiles, then the bias table */
     ft_tt_op_operand output;
+    uint32_t gated;          /**< 1: out = sigmoid(gate) x attention in fp32 (the gate's address in the extension,
+                              *   ft_tt_op_ikattn_gate_extension()); 0: the attention alone */
 } ft_tt_op_ikattn_request;
 
 /**
@@ -154,6 +159,14 @@ typedef struct ft_tt_op_ikattn_pre {
 #define FT_TT_OP_IKATTN_CONV 4u
 
 int ft_tt_op_ikattn_pre_extension(const ft_tt_op_ikattn_pre *pre, uint32_t out_words[FT_TT_OP_IKATTN_WORDS]);
+
+/**
+ * The fused gate's operand into an extension block (words 14 bits 16-31 and 15; word 14's low half, the PRE flags,
+ * is kept): the gate strip's tile 0, in Q's layout (head h's dims at flat columns h * head_dim ..). A gated
+ * descriptor carries the extension in either mode: after ft_tt_op_ikattn_pre_extension(), or on zeroed words.
+ * @return FT_TT_OK; FT_TT_EINVAL for a coordinate past 255, a zero address or a non-bf16 tile
+ */
+int ft_tt_op_ikattn_gate_extension(const ft_tt_op_operand *gate, uint32_t words[FT_TT_OP_IKATTN_WORDS]);
 
 /** Bytes of one layer's PRE constants (header, k_conv, v_conv, q_clip, rel_clip), a multiple of 64. */
 size_t ft_tt_op_ikattn_pre_bytes(uint32_t kd, uint32_t qd, uint32_t n_head);

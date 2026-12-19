@@ -2,25 +2,33 @@
 /**
  * @file resident_ikattn_compute.c
  * @brief Compute third of the BIASED, SINKED flash-decode attention triad (`ikattn`,
- *   resident_ikattn_protocol.h). resident_attention_compute.c's online softmax, bf16 KV, with two
- *   changes:
- * @status New 2026-12-18 (Inkling p150 attention on the card).
+ *   resident_ikattn_protocol.h). resident_attention_compute.c's online softmax, bf16 KV, with:
+ * @status New 2026-12-18 (Inkling p150 attention on the card); 2026-12-19 the running state in fp32
+ *   (an fp32 carry, ft_tensix_sfpu_ikattn.h) and the output gate fused.
  * @issues None
  * @todo None
  *
  *     S      = Qs . K_block^T + R . B_block^T     the bias: one more matmul into the score tile
  *     m, l, O start at (sink, 1, 0)               the sink: every block takes the merge path
  *
- *   Per block: S (+ the tail / dead mask), m_new = max(m_old, rowmax(S)), P = exp(S - m_new),
- *   s = rowsum(P), c = exp(m_old - m_new), l = c*l + s, O = c*O + P.V; finally out = O * (1/l).
- *   fp32 DST accumulation (the cb table); every intermediate packed Float16_b, as the plain op.
+ *   Per block: S (+ the tail / dead mask), m_new = max(m_old, rowmax(S)), P = exp(S - m_new) (bf16),
+ *   c = exp(m_old - m_new), then for each output tile t and the sum (t = dim_tiles, V replaced by a
+ *   ONES tile, so the row sum is one more column of P . V): acc_t = c * acc_t + P . V_t; finally
+ *   out = O / l [* sigmoid(gate)], rounded to bf16 nearest-even.
+ *   The scores, m and P are packed Float16_b as in the plain op. c, l and O are fp32 in Dst and
+ *   cross steps as an fp32 carry: hi = bf16_rne(x) and lo = x - hi in two bf16 tiles (2^-17
+ *   relative); P . V and P . ONES accumulate in Dst onto nothing, then x = (hi + lo) * c + that in
+ *   pure SFPU adds / multiplies (IEEE fp32). With kIkFlagGate the output is multiplied by
+ *   sigmoid(gate) in fp32 before its one rounding: the reader packs the gate's tiles as Q's, into
+ *   cb_q after Q's own (indices dim_tiles ..; cb_q cycles 2 * dim_tiles pages a descriptor either way).
+ *   Dst: four fp32 tiles a section (half sync, 32-bit accumulation), never more.
  *
  *   Compiled three times (FT_TRISC_UNPACK / MATH / PACK); every hardware statement sits in one
  *   FT_TENSIX_<thread>(...) wrapper. Control flow, waits and the queue protocol run on all.
  *
  * Compile-time args: 0 cb_q, 1 cb_k, 2 cb_v, 3 cb_const, 4 cb_s, 5 cb_scratch, 6 cb_m_a, 7 cb_m_b,
- *   8 cb_l, 9 cb_lsum, 10 cb_c, 11 cb_o, 12 cb_pv, 13 cb_out, 14 cb_qs, 15 wait_mode, 16 cb_r,
- *   17 cb_b, 18 cb_seed.
+ *   8 cb_c_lo, 9 unused, 10 cb_c_hi, 11 cb_acc_hi, 12 cb_acc_lo, 13 cb_out, 14 cb_qs, 15 wait_mode,
+ *   16 cb_r, 17 cb_b, 18 cb_seed.
  *
  * Build:
  *   CTARGS=0,1,2,3,4,5,6,7,8,9,10,11,12,16,14,1,17,18,19 \
@@ -43,6 +51,7 @@
 #include "ft_tensix_compute_math.h"
 #include "ft_tensix_compute_sfpu.h"
 #include "ft_tensix_math_eltwise_sfpu.h"
+#include "ft_tensix_sfpu_ikattn.h"
 #endif
 #ifdef FT_TRISC_UNPACK
 #include "ft_tensix_compute_sfpu.h"
@@ -67,11 +76,10 @@ FTQ_STATIC_ASSERT(FT_CB_ANY_32BIT_UNPACK == 0,
 #define cb_scratch ft_tensix_compile_time_arg(5)
 #define cb_m_a ft_tensix_compile_time_arg(6)
 #define cb_m_b ft_tensix_compile_time_arg(7)
-#define cb_l ft_tensix_compile_time_arg(8)
-#define cb_lsum ft_tensix_compile_time_arg(9)
-#define cb_c ft_tensix_compile_time_arg(10)
-#define cb_o ft_tensix_compile_time_arg(11)
-#define cb_pv ft_tensix_compile_time_arg(12)
+#define cb_c_lo ft_tensix_compile_time_arg(8)
+#define cb_c_hi ft_tensix_compile_time_arg(10)
+#define cb_acc_hi ft_tensix_compile_time_arg(11)
+#define cb_acc_lo ft_tensix_compile_time_arg(12)
 #define cb_out ft_tensix_compile_time_arg(13)
 #define cb_qs ft_tensix_compile_time_arg(14)
 #define wait_mode ft_tensix_compile_time_arg(15)
@@ -79,7 +87,7 @@ FTQ_STATIC_ASSERT(FT_CB_ANY_32BIT_UNPACK == 0,
 #define cb_b ft_tensix_compile_time_arg(17)
 #define cb_seed ft_tensix_compile_time_arg(18)
 
-enum { dst_register = 0, dst_previous = 1 };
+enum { dst_register = 0, dst_previous = 1, dst_values = 3 };
 
 #ifdef FT_TRISC_MATH
 #define MATMUL_HIGH_FIDELITY (FT_CB_MATH_FIDELITY != 0)
@@ -137,6 +145,19 @@ static FT_BH_INLINE void attention_matmul_apply(uint32_t in0, uint32_t in1, uint
     (void)index1;
     FT_TENSIX_UNPACK(ft_tensix_unpack_ab_matmul(in0, in1, index0, index1, 1 /* ct_dim */));
     FT_TENSIX_MATH(ft_tensix_math_matmul(dst_register));
+}
+
+/** Accumulate in0[index0] . in1[index1] into Dst tile `dst`. */
+static FT_BH_INLINE void attention_matmul_apply_to(uint32_t in0, uint32_t in1, uint32_t index0,
+                                                   uint32_t index1, uint32_t dst)
+{
+    (void)in0;
+    (void)in1;
+    (void)index0;
+    (void)index1;
+    (void)dst;
+    FT_TENSIX_UNPACK(ft_tensix_unpack_ab_matmul(in0, in1, index0, index1, 1 /* ct_dim */));
+    FT_TENSIX_MATH(ft_tensix_math_matmul(dst));
 }
 
 static FT_BH_INLINE void attention_mul_init(uint32_t a)
@@ -223,6 +244,21 @@ static FT_BH_INLINE void attention_mul_bcast_col_apply(uint32_t a, uint32_t b)
         (uint32_t)ft_cb_unpack_num_face_cols[a], (uint32_t)ft_cb_unpack_tile_face_rows[a]));
 }
 
+/** Dst tile `dst` = a[index_a] x column 0 of b[index_b] broadcast across the columns. */
+static FT_BH_INLINE void attention_mul_bcast_col_to(uint32_t a, uint32_t b, uint32_t index_a,
+                                                    uint32_t index_b, uint32_t dst)
+{
+    (void)a;
+    (void)b;
+    (void)index_a;
+    (void)index_b;
+    (void)dst;
+    FT_TENSIX_UNPACK(ft_tensix_unpack_ab(a, b, index_a, index_b));
+    FT_TENSIX_MATH(ft_tensix_math_eltwise_binary_mul_broadcast_col(
+        dst, FT_CB_MATH_FIDELITY, (uint32_t)ft_cb_unpack_num_face_rows[a],
+        (uint32_t)ft_cb_unpack_num_face_cols[a], (uint32_t)ft_cb_unpack_tile_face_rows[a]));
+}
+
 static FT_BH_INLINE void attention_copy_init(uint32_t cb)
 {
     (void)cb;
@@ -273,6 +309,36 @@ static void commit_dst_in_place(ftq_context *ctx, uint32_t cb)
     FT_TENSIX_PACK(ft_tensix_compute_cb_push_back(cb, 1));
 }
 
+/** Dst tiles 0 and 1 to the backs of `hi` and `lo` (a carried value's two halves). */
+static void commit_pair_to(ftq_context *ctx, uint32_t hi, uint32_t lo)
+{
+    FT_TENSIX_MATH(ft_tensix_math_dest_section_done());
+    (void)attention_reserve_back(ctx, hi, 1);
+    (void)attention_reserve_back(ctx, lo, 1);
+    FT_TENSIX_PACK(ft_tensix_packer_wait_for_math_done());
+    FT_TENSIX_PACK(ft_tensix_pack_tile(0, hi));
+    FT_TENSIX_PACK(ft_tensix_pack_tile(1, lo));
+    FT_TENSIX_PACK(ft_tensix_pack_dest_section_done(FT_CB_DST_ACCUM_FP32));
+    FT_TENSIX_PACK(ft_tensix_compute_cb_push_back(hi, 1));
+    FT_TENSIX_PACK(ft_tensix_compute_cb_push_back(lo, 1));
+}
+
+/** As commit_pair_to, the pair's front tiles popped first (an in-place update of a rotating pair). */
+static void commit_pair_in_place(ftq_context *ctx, uint32_t hi, uint32_t lo)
+{
+    FT_TENSIX_MATH(ft_tensix_math_dest_section_done());
+    FT_TENSIX_UNPACK(ft_tensix_compute_cb_pop_front(hi, 1));
+    FT_TENSIX_UNPACK(ft_tensix_compute_cb_pop_front(lo, 1));
+    (void)attention_reserve_back(ctx, hi, 1);
+    (void)attention_reserve_back(ctx, lo, 1);
+    FT_TENSIX_PACK(ft_tensix_packer_wait_for_math_done());
+    FT_TENSIX_PACK(ft_tensix_pack_tile(0, hi));
+    FT_TENSIX_PACK(ft_tensix_pack_tile(1, lo));
+    FT_TENSIX_PACK(ft_tensix_pack_dest_section_done(FT_CB_DST_ACCUM_FP32));
+    FT_TENSIX_PACK(ft_tensix_compute_cb_push_back(hi, 1));
+    FT_TENSIX_PACK(ft_tensix_compute_cb_push_back(lo, 1));
+}
+
 /* ===== Steps ============================================================================ */
 
 static void scale_query(ftq_context *ctx, const fta_shape *shape)
@@ -288,28 +354,26 @@ static void scale_query(ftq_context *ctx, const fta_shape *shape)
     (void)attention_wait_front(ctx, cb_qs, shape->dim_tiles);
 }
 
-/** The first running max, sum and output: the seed tiles (the sinks, 1, zero). */
+/** The first running max (the sinks), and the carried output and sum at (0, 1): acc tiles 0 ..
+ *  dim_tiles - 1 zero, tile dim_tiles ONES, every lo zero. The seed CB stays (ONES is used again). */
 static void seed_from_sinks(ftq_context *ctx, const fta_shape *shape, uint32_t previous)
 {
-    uint32_t dt;
+    uint32_t t;
 
     (void)attention_wait_front(ctx, cb_seed, kIkSeedPages);
     attention_copy_init(cb_seed);
     FT_TENSIX_MATH(ft_tensix_math_wait_for_dest_available());
     attention_copy_apply(cb_seed, kIkSeedMax, dst_register);
     commit_dst_to(ctx, previous);
-    FT_TENSIX_MATH(ft_tensix_math_wait_for_dest_available());
-    attention_copy_apply(cb_seed, kIkSeedSum, dst_register);
-    commit_dst_to(ctx, cb_l);
-    for (dt = 0; dt < shape->dim_tiles; dt++) {
+    for (t = 0; t <= shape->dim_tiles; t++) {
         FT_TENSIX_MATH(ft_tensix_math_wait_for_dest_available());
-        attention_copy_apply(cb_seed, kIkSeedZero, dst_register);
-        commit_dst_to(ctx, cb_o);
+        attention_copy_apply(cb_seed, t < shape->dim_tiles ? kIkSeedZero : kIkSeedOnes, 0);
+        attention_copy_apply(cb_seed, kIkSeedZero, 1);
+        commit_pair_to(ctx, cb_acc_hi, cb_acc_lo);
     }
-    FT_TENSIX_UNPACK(ft_tensix_compute_cb_pop_front(cb_seed, kIkSeedPages));
     (void)attention_wait_front(ctx, previous, 1);
-    (void)attention_wait_front(ctx, cb_l, 1);
-    (void)attention_wait_front(ctx, cb_o, shape->dim_tiles);
+    (void)attention_wait_front(ctx, cb_acc_hi, shape->dim_tiles + 1u);
+    (void)attention_wait_front(ctx, cb_acc_lo, shape->dim_tiles + 1u);
 }
 
 /** cb_s <- Qs . K_block^T + R . B_block^T (+ mask where the position tile is not entirely live). */
@@ -388,128 +452,91 @@ static void exponentiate_block(ftq_context *ctx, const fta_shape *shape, uint32_
     (void)attention_wait_front(ctx, cb_s, shape->block_tiles);
 }
 
-/** cb_lsum <- rowsum(P). */
-static void block_row_sum(ftq_context *ctx, const fta_shape *shape)
+/** c = exp(m_old - m_new) on every column (ONES x each max broadcast, exact), carried in c_hi / c_lo. */
+static void rescale_factor(ftq_context *ctx, uint32_t maximum, uint32_t previous)
 {
-    uint32_t pt;
-
-    FT_TENSIX_UNPACK(
-        ft_tensix_unpack_ab_reduce_row_init((uint32_t)ft_cb_unpack_tile_num_faces[cb_s]));
-    FT_TENSIX_MATH(
-        ft_tensix_math_reduce_row_init(FT_CB_MATH_FIDELITY != 0 ? 1u : 0u, FT_CB_MATH_FIDELITY));
-    FT_TENSIX_PACK(
-        ft_tensix_pack_reduce_row_mask_config((uint32_t)ft_cb_pack_tile_face_rows[cb_lsum]));
+    attention_mul_bcast_col_init(cb_seed);
     FT_TENSIX_MATH(ft_tensix_math_wait_for_dest_available());
-    for (pt = 0; pt < shape->block_tiles; pt++) {
-        FT_TENSIX_MATH(ft_tensix_math_reduce_row(dst_register));
-        FT_TENSIX_UNPACK(ft_tensix_unpack_ab_reduce_row(cb_s, cb_const, pt, kAttnCbConstScaler));
-    }
-    attention_reduce_uninit();
-    commit_dst_to(ctx, cb_lsum);
-    (void)attention_wait_front(ctx, cb_lsum, 1);
+    attention_mul_bcast_col_to(cb_seed, previous, kIkSeedOnes, 0, 0);
+    attention_mul_bcast_col_to(cb_seed, maximum, kIkSeedOnes, 0, 1);
+    FT_TENSIX_MATH(ft_tensix_math_ikx_init());
+    FT_TENSIX_MATH(ft_tensix_math_ikx_rescale_split());
+    commit_pair_to(ctx, cb_c_hi, cb_c_lo);
+    (void)attention_wait_front(ctx, cb_c_hi, 1);
+    (void)attention_wait_front(ctx, cb_c_lo, 1);
 }
 
-/** cb_pv <- P . V_block, dim_tiles tiles. */
-static void multiply_by_values(ftq_context *ctx, const fta_shape *shape)
+/** acc_t = c * acc_t + P . V_t for t < dim_tiles, and the sum (t = dim_tiles, P . ONES), in fp32:
+ *  Dst 3 the block's product, 0 / 1 the carried acc_t, 2 the carried c. */
+static void accumulate_block(ftq_context *ctx, const fta_shape *shape)
 {
-    uint32_t dt;
+    uint32_t t;
     uint32_t pt;
 
-    for (dt = 0; dt < shape->dim_tiles; dt++) {
-        attention_matmul_init(cb_s, cb_v, 0u);
+    for (t = 0; t <= shape->dim_tiles; t++) {
+        const uint32_t values = t < shape->dim_tiles ? cb_v : cb_seed;
+
+        attention_matmul_init(cb_s, values, 0u);
         FT_TENSIX_MATH(ft_tensix_math_wait_for_dest_available());
         for (pt = 0; pt < shape->block_tiles; pt++)
-            attention_matmul_apply(cb_s, cb_v, pt, pt * shape->dim_tiles + dt);
-        commit_dst_to(ctx, cb_pv);
+            attention_matmul_apply_to(cb_s, values, pt,
+                                      t < shape->dim_tiles ? pt * shape->dim_tiles + t : kIkSeedOnes,
+                                      dst_values);
+        attention_copy_init(cb_acc_hi);
+        attention_copy_apply(cb_acc_hi, 0, 0);
+        attention_copy_apply(cb_acc_lo, 0, 1);
+        attention_copy_apply(cb_c_hi, 0, 2);
+        FT_TENSIX_MATH(ft_tensix_math_ikx_init());
+        FT_TENSIX_MATH(ft_tensix_math_ikx_add_1_to_0());
+        attention_copy_init(cb_c_lo);
+        attention_copy_apply(cb_c_lo, 0, 1);
+        FT_TENSIX_MATH(ft_tensix_math_ikx_init());
+        FT_TENSIX_MATH(ft_tensix_math_ikx_add_1_to_2());
+        FT_TENSIX_MATH(ft_tensix_math_ikx_merge_split());
+        commit_pair_in_place(ctx, cb_acc_hi, cb_acc_lo);
     }
-    (void)attention_wait_front(ctx, cb_pv, shape->dim_tiles);
+    (void)attention_wait_front(ctx, cb_acc_hi, shape->dim_tiles + 1u);
+    (void)attention_wait_front(ctx, cb_acc_lo, shape->dim_tiles + 1u);
+    FT_TENSIX_UNPACK(ft_tensix_compute_cb_pop_front(cb_c_hi, 1));
+    FT_TENSIX_UNPACK(ft_tensix_compute_cb_pop_front(cb_c_lo, 1));
 }
 
-/** c = exp(m_old - m_new); l = c*l + s; O = c*O + P.V. */
-static void merge_block(ftq_context *ctx, const fta_shape *shape, uint32_t maximum,
-                        uint32_t previous)
+/** out_t = bf16_rne(O_t / l [x sigmoid(gate_t)]), then release every per-descriptor CB. Dst 0 O_t,
+ *  2 l, 1 the gate. */
+static void normalise_and_emit(ftq_context *ctx, const fta_shape *shape, uint32_t maximum, bool gated)
 {
-    uint32_t dt;
+    const uint32_t sum = shape->dim_tiles;
+    uint32_t t;
 
-    attention_addsub_init(ATTENTION_SUB_WORD, previous);
-    FT_TENSIX_MATH(ft_tensix_math_wait_for_dest_available());
-    attention_addsub_apply(previous, maximum, 0, 0);
-    FT_TENSIX_MATH(ft_tensix_math_exp_tile_init());
-    FT_TENSIX_MATH(ft_tensix_math_exp_tile(dst_register));
-    commit_dst_to(ctx, cb_c);
-    (void)attention_wait_front(ctx, cb_c, 1);
-
-    attention_mul_init(cb_l);
-    FT_TENSIX_MATH(ft_tensix_math_wait_for_dest_available());
-    attention_mul_apply(cb_l, cb_c, 0, 0);
-    commit_dst_in_place(ctx, cb_l);
-    (void)attention_wait_front(ctx, cb_l, 1);
-
-    attention_addsub_init(ATTENTION_ADD_WORD, cb_l);
-    FT_TENSIX_MATH(ft_tensix_math_wait_for_dest_available());
-    attention_addsub_apply(cb_l, cb_lsum, 0, 0);
-    commit_dst_in_place(ctx, cb_l);
-    (void)attention_wait_front(ctx, cb_l, 1);
-    FT_TENSIX_UNPACK(ft_tensix_compute_cb_pop_front(cb_lsum, 1));
-
-    for (dt = 0; dt < shape->dim_tiles; dt++) {
-        attention_mul_bcast_col_init(cb_o);
+    (void)attention_wait_front(ctx, cb_q, 2u * shape->dim_tiles); /* Q, then the gate or an empty half */
+    for (t = 0; t < shape->dim_tiles; t++) {
+        attention_copy_init(cb_acc_hi);
         FT_TENSIX_MATH(ft_tensix_math_wait_for_dest_available());
-        attention_mul_bcast_col_apply(cb_o, cb_c);
-        commit_dst_in_place(ctx, cb_o);
+        attention_copy_apply(cb_acc_hi, t, 0);
+        attention_copy_apply(cb_acc_lo, t, 1);
+        FT_TENSIX_MATH(ft_tensix_math_ikx_init());
+        FT_TENSIX_MATH(ft_tensix_math_ikx_add_1_to_0());
+        attention_copy_init(cb_acc_hi);
+        attention_copy_apply(cb_acc_hi, sum, 2);
+        attention_copy_apply(cb_acc_lo, sum, 1);
+        FT_TENSIX_MATH(ft_tensix_math_ikx_init());
+        FT_TENSIX_MATH(ft_tensix_math_ikx_add_1_to_2());
+        if (gated) {
+            attention_copy_init(cb_q);
+            attention_copy_apply(cb_q, shape->dim_tiles + t, 1);
+            FT_TENSIX_MATH(ft_tensix_math_ikx_init());
+        }
+        FT_TENSIX_MATH(ft_tensix_math_ikx_normalise(gated ? 1 : 0));
+        commit_dst_to(ctx, cb_out);
     }
-    (void)attention_wait_front(ctx, cb_o, shape->dim_tiles);
-
-    for (dt = 0; dt < shape->dim_tiles; dt++) {
-        attention_addsub_init(ATTENTION_ADD_WORD, cb_o);
-        FT_TENSIX_MATH(ft_tensix_math_wait_for_dest_available());
-        attention_addsub_apply(cb_o, cb_pv, 0, 0);
-        /* Written out rather than commit_dst_in_place: this commit pops two CBs. */
-        FT_TENSIX_MATH(ft_tensix_math_dest_section_done());
-        FT_TENSIX_UNPACK(ft_tensix_compute_cb_pop_front(cb_o, 1));
-        FT_TENSIX_UNPACK(ft_tensix_compute_cb_pop_front(cb_pv, 1));
-        (void)attention_reserve_back(ctx, cb_o, 1);
-        FT_TENSIX_PACK(ft_tensix_packer_wait_for_math_done());
-        FT_TENSIX_PACK(ft_tensix_pack_tile(dst_register, cb_o));
-        FT_TENSIX_PACK(ft_tensix_pack_dest_section_done(FT_CB_DST_ACCUM_FP32));
-        FT_TENSIX_PACK(ft_tensix_compute_cb_push_back(cb_o, 1));
-    }
-    (void)attention_wait_front(ctx, cb_o, shape->dim_tiles);
-    FT_TENSIX_UNPACK(ft_tensix_compute_cb_pop_front(cb_c, 1));
-}
-
-/** out <- O * (1/l), then release every per-descriptor CB. */
-static void normalise_and_emit(ftq_context *ctx, const fta_shape *shape, uint32_t maximum)
-{
-    uint32_t dt;
-
-    attention_copy_init(cb_l);
-    FT_TENSIX_MATH(ft_tensix_math_wait_for_dest_available());
-    attention_copy_apply(cb_l, 0, dst_register);
-    FT_TENSIX_MATH(ft_tensix_math_recip_tile_init());
-    FT_TENSIX_MATH(ft_tensix_math_recip_tile(dst_register));
-    commit_dst_to(ctx, cb_c);
-    (void)attention_wait_front(ctx, cb_c, 1);
-
-    for (dt = 0; dt < shape->dim_tiles; dt++) {
-        attention_mul_bcast_col_init(cb_o);
-        FT_TENSIX_MATH(ft_tensix_math_wait_for_dest_available());
-        attention_mul_bcast_col_apply(cb_o, cb_c);
-        FT_TENSIX_MATH(ft_tensix_math_dest_section_done());
-        FT_TENSIX_UNPACK(ft_tensix_compute_cb_pop_front(cb_o, 1));
-        (void)attention_reserve_back(ctx, cb_out, 1);
-        FT_TENSIX_PACK(ft_tensix_packer_wait_for_math_done());
-        FT_TENSIX_PACK(ft_tensix_pack_tile(dst_register, cb_out));
-        FT_TENSIX_PACK(ft_tensix_pack_dest_section_done(FT_CB_DST_ACCUM_FP32));
-        FT_TENSIX_PACK(ft_tensix_compute_cb_push_back(cb_out, 1));
-    }
-    FT_TENSIX_UNPACK(ft_tensix_compute_cb_pop_front(cb_c, 1));
-    FT_TENSIX_UNPACK(ft_tensix_compute_cb_pop_front(cb_l, 1));
+    FT_TENSIX_UNPACK(ft_tensix_compute_cb_pop_front(cb_acc_hi, sum + 1u));
+    FT_TENSIX_UNPACK(ft_tensix_compute_cb_pop_front(cb_acc_lo, sum + 1u));
     FT_TENSIX_UNPACK(ft_tensix_compute_cb_pop_front(maximum, 1));
     FT_TENSIX_UNPACK(ft_tensix_compute_cb_pop_front(cb_qs, shape->dim_tiles));
-    FT_TENSIX_UNPACK(ft_tensix_compute_cb_pop_front(cb_q, shape->dim_tiles));
+    FT_TENSIX_UNPACK(ft_tensix_compute_cb_pop_front(cb_q, 2u * shape->dim_tiles));
     FT_TENSIX_UNPACK(ft_tensix_compute_cb_pop_front(cb_r, 1));
     FT_TENSIX_UNPACK(ft_tensix_compute_cb_pop_front(cb_const, kAttnCbConstPages));
+    FT_TENSIX_UNPACK(ft_tensix_compute_cb_pop_front(cb_seed, kIkSeedPages));
 }
 
 /** Run one descriptor; the two max CBs ping-pong between blocks, cb_m_b holding the sinks first. */
@@ -543,18 +570,17 @@ static bool compute_one_attention(ftq_context *ctx, volatile FTQ_L1_PTR uint32_t
         (void)attention_wait_front(ctx, cb_s, shape->block_tiles);
         running_max(ctx, shape, maximum, previous);
         exponentiate_block(ctx, shape, maximum);
-        block_row_sum(ctx, shape);
+        rescale_factor(ctx, maximum, previous);
         (void)attention_wait_front(ctx, cb_v, depth);
-        multiply_by_values(ctx, shape);
+        accumulate_block(ctx, shape);
         FT_TENSIX_UNPACK(ft_tensix_compute_cb_pop_front(cb_v, depth));
         FT_TENSIX_UNPACK(ft_tensix_compute_cb_pop_front(cb_s, shape->block_tiles));
-        merge_block(ctx, shape, maximum, previous);
         FT_TENSIX_UNPACK(ft_tensix_compute_cb_pop_front(previous, 1));
         maximum = previous;
         previous = swap;
     }
     /* After the loop the final max is in `previous`. */
-    normalise_and_emit(ctx, shape, previous);
+    normalise_and_emit(ctx, shape, previous, ik.gated);
     return !ctx->aborting;
 }
 
