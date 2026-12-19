@@ -69,7 +69,7 @@ static bool descriptor_is_executable(ftq_context *ctx, const fik_shape *shape)
     const uint32_t b_pages = ft_tensix_cb(CB_B)->fifo_num_pages;
     const uint32_t tile_count = b->padded_tiles * b->dim_tiles;
     uint32_t stage_needed = b->q_rows * b->dim_tiles;
-    const uint32_t q_pages = (shape->gated ? 2u : 1u) * b->dim_tiles;
+    const uint32_t q_pages = 2u * b->dim_tiles;
 
     if (!fik_shape_is_valid(shape) || TILE_BYTES == 0u || depth == 0u) {
         ctx->error = kErrBadParameters;
@@ -487,12 +487,19 @@ static bool read_one_attention(ftq_context *ctx, volatile FTQ_L1_PTR uint32_t *p
         !read_constants(ctx, &shape, c_x, c_y, parameters[kIkConstBase]))
         return false;
 #endif
-    if (shape.gated) { /* the gate strip's group tiles, after Q's (CB_QSTAGE is free again) */
+    /* CB_Q cycles 2 * dim_tiles pages a descriptor, gated or not, so Q always starts the ring and the compute's
+     * indexed read of the gate never runs past its end: the gate strip's group tiles after Q's (CB_QSTAGE is
+     * free again), or an empty push. */
+    if (shape.gated) {
         volatile FTQ_L1_PTR uint32_t *ext = parameters + kIkWords;
 
         if (!read_and_pack_q(ctx, &shape, fik_gate_x(ext[kIkxFlags]), fik_gate_y(ext[kIkxFlags]),
                              ext[kIkxGateBase] + shape.q_first * shape.base.dim_tiles * TILE_BYTES))
             return false;
+    } else {
+        if (!ftq_cb_reserve_back_stoppable(ctx, (int32_t)CB_Q, (int32_t)shape.base.dim_tiles, WAIT_MODE))
+            return false;
+        ft_tensix_cb_push_back(CB_Q, shape.base.dim_tiles);
     }
     for (uint32_t block = 0; block < shape.base.blocks; block++) {
         if (!read_block(ctx, CB_K, k_x, k_y, parameters[kIkKBase], block * depth, depth) ||

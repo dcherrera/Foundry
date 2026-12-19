@@ -20,7 +20,7 @@
  *   relative); P . V and P . ONES accumulate in Dst onto nothing, then x = (hi + lo) * c + that in
  *   pure SFPU adds / multiplies (IEEE fp32). With kIkFlagGate the output is multiplied by
  *   sigmoid(gate) in fp32 before its one rounding: the reader packs the gate's tiles as Q's, into
- *   cb_q after Q's own (indices dim_tiles ..).
+ *   cb_q after Q's own (indices dim_tiles ..; cb_q cycles 2 * dim_tiles pages a descriptor either way).
  *   Dst: four fp32 tiles a section (half sync, 32-bit accumulation), never more.
  *
  *   Compiled three times (FT_TRISC_UNPACK / MATH / PACK); every hardware statement sits in one
@@ -508,8 +508,7 @@ static void normalise_and_emit(ftq_context *ctx, const fta_shape *shape, uint32_
     const uint32_t sum = shape->dim_tiles;
     uint32_t t;
 
-    if (gated)
-        (void)attention_wait_front(ctx, cb_q, 2u * shape->dim_tiles);
+    (void)attention_wait_front(ctx, cb_q, 2u * shape->dim_tiles); /* Q, then the gate or an empty half */
     for (t = 0; t < shape->dim_tiles; t++) {
         attention_copy_init(cb_acc_hi);
         FT_TENSIX_MATH(ft_tensix_math_wait_for_dest_available());
@@ -534,7 +533,7 @@ static void normalise_and_emit(ftq_context *ctx, const fta_shape *shape, uint32_
     FT_TENSIX_UNPACK(ft_tensix_compute_cb_pop_front(cb_acc_lo, sum + 1u));
     FT_TENSIX_UNPACK(ft_tensix_compute_cb_pop_front(maximum, 1));
     FT_TENSIX_UNPACK(ft_tensix_compute_cb_pop_front(cb_qs, shape->dim_tiles));
-    FT_TENSIX_UNPACK(ft_tensix_compute_cb_pop_front(cb_q, (gated ? 2u : 1u) * shape->dim_tiles));
+    FT_TENSIX_UNPACK(ft_tensix_compute_cb_pop_front(cb_q, 2u * shape->dim_tiles));
     FT_TENSIX_UNPACK(ft_tensix_compute_cb_pop_front(cb_r, 1));
     FT_TENSIX_UNPACK(ft_tensix_compute_cb_pop_front(cb_const, kAttnCbConstPages));
     FT_TENSIX_UNPACK(ft_tensix_compute_cb_pop_front(cb_seed, kIkSeedPages));

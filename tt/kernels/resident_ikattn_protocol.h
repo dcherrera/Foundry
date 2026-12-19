@@ -59,7 +59,8 @@ enum { kIkHeads = 0 };
 /** Flag: the output gate fused. out = sigmoid(gate) x attention in fp32 before the one rounding;
  *  the gate's strip (Q's layout: head h's dims at flat columns h * head_dim ..) is at the
  *  extension block's kIkxGateCoord / kIkxGateBase (§4's block, written in either mode), and the
- *  reader packs the group's gate tiles as Q's, into CB_Q after Q's (2 * dim_tiles pages). */
+ *  reader packs the group's gate tiles as Q's (row query_row), into CB_Q after Q's. CB_Q cycles
+ *  2 * dim_tiles pages a descriptor, gated or not (an ungated one pushes an empty half). */
 enum { kIkFlagGate = 1 };
 /** byte 0 dim_tiles, byte 1 block_tiles. */
 enum { kIkTiles = 1 };
