@@ -212,6 +212,8 @@ __global__ void fc_ssm_conv1d_silu(const float *qkv, const float *weight,
  * Grid:  (n_v_heads, 1, 1)  one block per head.
  * Block: 256 threads (or S if smaller). Shared mem: blockDim.x * sizeof(float).
  */
+/* FC_MK_REG(fc_ssm_gated_norm, SYNC, const float *y, const float *weight, const float *z,
+ *           float *gated, int state_size, float eps) */
 __global__ void fc_ssm_gated_norm(const float *y, const float *weight,
                                   const float *z, float *gated,
                                   int state_size, float eps) {
@@ -840,6 +842,8 @@ __global__ void fc_ssm_recurrence_seq_warp(float *s, const float *q,
 /* Causal conv1d + SiLU, one step per slot. Grid (ceil(conv_dim/block), K);
  * per (slot, channel) the math is fc_ssm_conv1d_silu verbatim on that
  * slot's state slice. */
+/* FC_MK_REG(fc_ssm_conv1d_silu_slots, NOSYNC, const float *qkv, const float *weight,
+ *           float *conv_state, float *out, int conv_dim, int conv_kernel, const int *rows) */
 __global__ void fc_ssm_conv1d_silu_slots(const float *qkv, const float *weight,
                                          float *conv_state, float *out,
                                          int conv_dim, int conv_kernel,
@@ -1228,6 +1232,10 @@ __global__ void fc_ssm_recurrence_seq_warp8(float *s, const float *q,
 /* fc_ssm_gdn_step_slots_warp in the 8-lane layout: the per-slot gates are
  * computed once per thread for its column instead of once per 32 lanes.
  * Grid (state_size / FC_SSM_W8_COLS, n_v_heads, nslots), block 128. */
+/* FC_MK_REG(fc_ssm_gdn_step_slots_warp8, NOSYNC, float *s, const float *q, const float *k,
+ *           const float *v, const float *alpha, const float *ssm_dt, const float *ssm_a,
+ *           const float *beta_raw, float *y, int state_size, int n_v_heads, float scale,
+ *           const int *rows) */
 __global__ void fc_ssm_gdn_step_slots_warp8(float *s, const float *q,
                                             const float *k, const float *v,
                                             const float *alpha,

@@ -81,11 +81,14 @@ extern "C" {
               -(float)((1u << (23 - (p))) + (bias)))
 /* An AND the compiler cannot re-associate, so the hoisted exponent OR stays
  * hoisted (in C the compiler folds (w | E) & (m | E) back to (w & m) | E). */
+#ifndef FC_AND_OPAQUE_DEFINED   /* also in the other kernel files: one copy in the megakernel */
+#define FC_AND_OPAQUE_DEFINED
 __device__ __forceinline__ unsigned int fc_and_opaque(unsigned int a, unsigned int b) {
     unsigned int r;
     asm("and.b32 %0, %1, %2;" : "=r"(r) : "r"(a), "r"(b));
     return r;
 }
+#endif
 /* Magic decode of a word whose exponent bits were OR'd in ONCE (we = w | 0x4B000000):
  * we & (0x4B000000 | field mask) is the same bits as 0x4B000000 | (w & field mask) while the
  * field stays below bit 24, so each element saves the OR. */
@@ -199,6 +202,8 @@ __device__ __forceinline__ void fc_q3k_sb_lane_dot2(const unsigned char *blk0,
  * cols:       inner dimension (must be a multiple of 256)
  * row_stride: bytes per weight row = (cols / 256) * 152
  */
+/* FC_MK_REG(fc_matvec_q3k, SYNC, const unsigned char *w, const float *x, float *out, int rows,
+ *           int cols, int row_stride) */
 __global__ void fc_matvec_q3k(const unsigned char *w, const float *x,
                               float *out, int rows, int cols, int row_stride) {
     extern __shared__ float sh_x[];        /* [min(cols, 2048)] staged x */
@@ -607,6 +612,8 @@ __global__ void fc_matvec_q3k_ps_r1p8(const unsigned char *w, const float *x,
     fc_matvec_q3k_ps_body<1, 8>(w, x, out, rows, cols, row_stride);
 }
 
+/* FC_MK_REG(fc_matvec_q3k_nx, SYNC, const unsigned char *w, const float *x, float *out,
+ *           int rows, int cols, int row_stride, int n) */
 __global__ void fc_matvec_q3k_nx(const unsigned char *w, const float *x,
                                  float *out, int rows, int cols,
                                  int row_stride, int n) {
@@ -618,6 +625,8 @@ __global__ void fc_matvec_q3k_nx(const unsigned char *w, const float *x,
  * four FMA chains per element and stages 4*FC_NX_CHUNK floats -- measured
  * 0.78x TWO single-column launches at 4096x2048 on sm_37, i.e. the "batch"
  * was a net loss at K=2. Bit-exact per column like every other width. */
+/* FC_MK_REG(fc_matvec_q3k_nx2, SYNC, const unsigned char *w, const float *x, float *out,
+ *           int rows, int cols, int row_stride, int n) */
 __global__ void fc_matvec_q3k_nx2(const unsigned char *w, const float *x,
                                   float *out, int rows, int cols,
                                   int row_stride, int n) {

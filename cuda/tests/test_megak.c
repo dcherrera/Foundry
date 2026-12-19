@@ -21,7 +21,8 @@
  *                with the host epoch baked in, two chained matvecs must differ (red)
  *   refusals     a grid above residency is refused; a sync or a host copy inside a recording
  *                makes it unreplayable
- *   body_*       every Qwen4 decode kernel with a body, through the engine's ctx calls at
+ *   body_*       every Qwen4 decode kernel with a body (body_q36: the Qwen3.6 norms, RoPE, slot
+ *                conv, gated norm and shared-expert combine), through the engine's ctx calls at
  *                1-4 rows: record + replay = launched, every byte of every buffer, at grids
  *                13 / 65 / resident and with bodies off (all replayed as launches)
  *   launch_items a kernel without a body inside a recording replays as a launch between two
@@ -852,6 +853,51 @@ static void test_body_misc(void)
     }
 }
 
+/* Qwen3.6 decode set at 1-4 rows: RMSNorm over rows, per-head q/k norm, RoPE at per-row
+ * device positions, the GDN slot conv + gated norm, the shared-expert gate + combine. */
+static void issue_q36(void *p)
+{
+    kcase *k = p;
+    fc_buffer **x = k->x;
+    const int n = k->i[0], e = 2048, nh = 16, hd = 256, conv = 8192, nv = 32, S = 128;
+    fc_rms_norm_nx_ctx(g_ctx, x[0], x[1], x[2], e, 1e-6f, n);
+    fc_qk_rms_norm_ctx(g_ctx, x[3], x[4], nh * n, hd, 1e-6f);
+    fc_rope_neox_partial_pos_ctx(g_ctx, x[3], nh, hd, 64, x[5], 1e7f, n);
+    fc_ssm_conv1d_silu_slots_ctx(g_ctx, x[6], x[7], x[8], x[9], conv, 4, n, NULL);
+    fc_ssm_gated_norm_ctx(g_ctx, x[9], x[10], x[11], x[12], nv * n, S, 1e-6f);
+    fc_moe_shexp_gate_combine_nx_ctx(g_ctx, x[13], x[2], x[14], x[15], x[0], x[1], e, n);
+}
+
+static void test_body_q36(void)
+{
+    for (int n = 1; n <= 4; n += 3) {
+        kcase k = { 0 };
+        const int e = 2048, nh = 16, hd = 256, conv = 8192, nv = 32, S = 128;
+        k.i[0] = n;
+        k.x[0] = kb_f32(&k.s, e * n, 1);
+        k.x[1] = kb_f32(&k.s, e * n, 1);
+        k.x[2] = kb_f32(&k.s, e * n, 0);
+        k.x[3] = kb_f32(&k.s, nh * hd * n, 1);
+        k.x[4] = kb_f32(&k.s, hd, 1);
+        int pos[4] = { 4095, 17, 300, 9000 };
+        k.x[5] = kb_i32(&k.s, pos, 4);
+        k.x[6] = kb_f32(&k.s, conv * n, 1);
+        k.x[7] = kb_f32(&k.s, conv * 4, 1);
+        k.x[8] = kb_f32(&k.s, conv * 3 * n, 1);
+        k.x[9] = kb_f32(&k.s, conv * n, 0);
+        k.x[10] = kb_f32(&k.s, S, 1);
+        k.x[11] = kb_f32(&k.s, conv * n, 1);
+        k.x[12] = kb_f32(&k.s, nv * S * n, 0);
+        k.x[13] = kb_f32(&k.s, e, 1);
+        k.x[14] = kb_f32(&k.s, e * n, 1);
+        k.x[15] = kb_f32(&k.s, e * n, 1);
+        char nm[48];
+        snprintf(nm, sizeof(nm), "q36 norm/rope/conv/gate (%d rows)", n);
+        ASSERT_TRUE(body_case(nm, &k.s, issue_q36, &k, 0) == 0);
+        kb_free(&k.s);
+    }
+}
+
 /* A kernel with no body (fc_silu) between two bodies: recorded as a launch between two
  * megakernel runs, and the replay is exact. */
 static void issue_mixed(void *p)
@@ -1182,6 +1228,7 @@ int main(int argc, char **argv)
     RUN_TEST(body_gdn_nx);
     RUN_TEST(body_matvecs);
     RUN_TEST(body_misc);
+    RUN_TEST(body_q36);
     RUN_TEST(red_group);
     RUN_TEST(pair_xchg);
     fc_free();

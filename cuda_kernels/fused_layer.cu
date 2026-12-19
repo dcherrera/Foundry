@@ -875,6 +875,7 @@ extern "C" {
  * ceil(rows/16), 16 rows per block; kind 1: rows), block = 256, shared =
  * max over segments (kind 0/2: min(cols,2048)*4; kind 1: 1024).
  */
+/* FC_MK_REG(fc_fused_multi, SYNC, const fc_fused_seg_dev *segs, int nseg, const float *x) */
 __global__ void fc_fused_multi(const fc_fused_seg_dev *segs, int nseg,
                                const float *x) {
     extern __shared__ __align__(16) float sh[];

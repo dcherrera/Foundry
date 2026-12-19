@@ -32,7 +32,10 @@
 
 #include "megak_prelude.cuh"
 #include "elementwise.cu"
+#include "normalization.cu"
+#include "rope.cu"
 #include "matvec_kquants.cu"
+#include "matvec_q3k.cu"
 #include "ssm_gated_delta.cu"
 #include "hyper_conn.cu"
 #include "moe_routing.cu"
