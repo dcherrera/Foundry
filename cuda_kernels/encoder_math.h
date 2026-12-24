@@ -1,8 +1,9 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
 /* Copyright (C) 2026 David (Corey) Herrera */
 /*
- * encoder_math.h — deterministic exp, erf, erfc and GELU(erf), shared by the audio encoder
- * kernels (audio_encoder.cu) and their C references (cuda/fc_encoder_ref.c)
+ * encoder_math.h — deterministic exp, erf, erfc, GELU(erf) and tanh, shared by the audio
+ * encoder kernels (audio_encoder.cu), the DiT kernels (dit_ops.cu) and their C references
+ * (cuda/fc_encoder_ref.c, cuda/fc_dit_ref.c)
  *
  * Library expf/erff differ between the CUDA math library and libm, so a kernel that calls
  * them cannot be bit-exact against a C reference. These functions use only IEEE add, mul,
@@ -17,8 +18,10 @@
  *   fc_em_erfc(z)   z >= 2: continued fraction (FC_EM_ERFC_DEPTH levels) times exp(-z^2).
  *   fc_em_gelu_erf(x)  0.5 x (1 + erf(x / sqrt 2)), through erfc for x/sqrt 2 <= -2 so the
  *                      tail keeps its relative precision.
- * Accuracy against libm double (cuda/tests/test_encoder_math.c): exp and erf within a few
- * double ulps; gelu rounds to the nearest float or one float ulp from it.
+ *   fc_em_tanh(x)   double tanh: expm1 series (FC_EM_EXPM1_TERMS terms) below |x| = 0.5,
+ *                   exp above.
+ * Accuracy against libm double (cuda/tests/test_encoder_math.c): exp, erf and tanh within a few
+ * double ulps; gelu and tanhf round to the nearest float or one float ulp from it.
  */
 #ifndef FC_ENCODER_MATH_H
 #define FC_ENCODER_MATH_H
@@ -58,6 +61,9 @@ static inline double fc_em_bits_to_double(uint64_t u) { double d; memcpy(&d, &u,
 #endif
 #ifndef FC_EM_ERFC_DEPTH
 #define FC_EM_ERFC_DEPTH 60
+#endif
+#ifndef FC_EM_EXPM1_TERMS
+#define FC_EM_EXPM1_TERMS 20
 #endif
 
 /* 2^k as a double for -1022 <= k <= 1023. */
@@ -153,6 +159,50 @@ FC_EM_FN float fc_em_gelu_erf(float xf)
 FC_EM_FN float fc_em_expf(float x)
 {
     return (float)fc_em_exp((double)x);
+}
+
+/* expm1(y) for |y| <= 1: Horner over 1/n!, n = FC_EM_EXPM1_TERMS .. 1 (constants folded by
+ * the compiler, IEEE on both sides; the loop unrolls to immediates on the device). */
+FC_EM_FN double fc_em_expm1_small(double y)
+{
+    const double inv_fact[21] = {
+        1.0, 1.0, 1.0 / 2.0, 1.0 / 6.0, 1.0 / 24.0, 1.0 / 120.0, 1.0 / 720.0, 1.0 / 5040.0,
+        1.0 / 40320.0, 1.0 / 362880.0, 1.0 / 3628800.0, 1.0 / 39916800.0, 1.0 / 479001600.0,
+        1.0 / 6227020800.0, 1.0 / 87178291200.0, 1.0 / 1307674368000.0,
+        1.0 / 20922789888000.0, 1.0 / 355687428096000.0, 1.0 / 6402373705728000.0,
+        1.0 / 121645100408832000.0, 1.0 / 2432902008176640000.0,
+    };
+    double p = inv_fact[FC_EM_EXPM1_TERMS];
+#if defined(__CUDACC__) || defined(__CUDA__)
+#pragma unroll
+#endif
+    for (int n = FC_EM_EXPM1_TERMS - 1; n >= 1; n--)
+        p = FC_EM_DFMA(p, y, inv_fact[n]);
+    return FC_EM_DMUL(p, y);
+}
+
+/* tanh in double: |x| < 0.5 through e / (e + 2), e = expm1(2|x|) (no cancellation near 0);
+ * else (1 - e) / (1 + e), e = exp(-2|x|); |x| >= 20 is +-1 (tanh(20) rounds to 1). */
+FC_EM_FN double fc_em_tanh(double x)
+{
+    double ax = x < 0.0 ? -x : x;
+    double r;
+    if (ax >= 20.0) {
+        r = 1.0;
+    } else if (ax < 0.5) {
+        double e = fc_em_expm1_small(FC_EM_DMUL(2.0, ax));
+        r = FC_EM_DDIV(e, FC_EM_DADD(e, 2.0));
+    } else {
+        double e = fc_em_exp(FC_EM_DMUL(-2.0, ax));
+        r = FC_EM_DDIV(FC_EM_DSUB(1.0, e), FC_EM_DADD(1.0, e));
+    }
+    return x < 0.0 ? -r : r;
+}
+
+/* tanh of a float, rounded once to float (DiT gates). */
+FC_EM_FN float fc_em_tanhf(float x)
+{
+    return (float)fc_em_tanh((double)x);
 }
 
 #endif /* FC_ENCODER_MATH_H */

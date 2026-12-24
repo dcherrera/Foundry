@@ -15,10 +15,12 @@ static void fc_encoder_load_kernels(fc_cuda_ctx *ctx)
 {
 #ifdef FC_PTX_HAVE_AUDIO_ENCODER
     const char *names[] = { "fc_layer_norm_bias", "fc_gelu_erf", "fc_bias_add_nx",
-                            "fc_bias_gelu_erf_nx", "fc_im2col_3x3s2", "fc_attn_window_bidir" };
+                            "fc_bias_gelu_erf_nx", "fc_im2col_3x3", "fc_attn_bidir_d64",
+                            "fc_attn_bidir_d128", "fc_attn_bidir_d512" };
     CUfunction *funcs[] = { &ctx->kern_enc_ln_bias, &ctx->kern_enc_gelu, &ctx->kern_enc_bias_add,
                             &ctx->kern_enc_bias_gelu, &ctx->kern_enc_im2col,
-                            &ctx->kern_enc_attn_win };
+                            &ctx->kern_enc_attn_win, &ctx->kern_enc_attn_d128,
+                            &ctx->kern_enc_attn_d512 };
     int n = (int)(sizeof(funcs) / sizeof(funcs[0]));
     if (fc_load_ptx_module(FC_PTX_AUDIO_ENCODER, &ctx->mod_enc, names, funcs, n) != 0) {
         fprintf(stderr, "[fc_cuda] audio encoder PTX load failed (kernels unavailable)\n");
@@ -34,7 +36,7 @@ int fc_encoder_available_ctx(fc_cuda_ctx *ctx)
 {
     return fc_cuda_ctx_available(ctx) && ctx->kern_enc_ln_bias && ctx->kern_enc_gelu &&
            ctx->kern_enc_bias_add && ctx->kern_enc_bias_gelu && ctx->kern_enc_im2col &&
-           ctx->kern_enc_attn_win;
+           ctx->kern_enc_attn_win && ctx->kern_enc_attn_d128 && ctx->kern_enc_attn_d512;
 }
 
 /* One launch on ctx's stream; 0 when it went in. */
@@ -117,23 +119,75 @@ int fc_bias_gelu_erf_nx_ctx(fc_cuda_ctx *ctx, fc_buffer *x, fc_buffer *bias, int
                                   x, bias, rows, cols, bias_rows);
 }
 
-int fc_im2col_3x3s2_ctx(fc_cuda_ctx *ctx, fc_buffer *x, fc_buffer *col,
-                        const fc_im2col_shape *s)
+/* One im2col launch over output rows [ho0, ho0 + n_ho) of an ho_n x wo_n grid. */
+static int fc_encoder_im2col_launch(fc_cuda_ctx *ctx, fc_buffer *x, fc_buffer *col,
+                                    const fc_im2col_shape *s, int stride, int pad_t, int pad_l,
+                                    int ho0, int n_ho, int wo_n, const char *what)
 {
-    if (!fc_encoder_available_ctx(ctx) || !x || !col || !s || s->B <= 0 || s->C <= 0 ||
-        s->H <= 0 || s->W <= 0 || (s->order != 0 && s->order != 1))
-        return fc_encoder_refuse("im2col_3x3s2");
-    size_t ho = (size_t)(s->H - 1) / 2 + 1, wo = (size_t)(s->W - 1) / 2 + 1;
-    size_t total = (size_t)s->B * ho * wo * (size_t)s->C * 9;
+    size_t total = (size_t)s->B * n_ho * wo_n * (size_t)s->C * 9;
     size_t last = (size_t)(s->B - 1) * s->sb + (size_t)(s->C - 1) * s->sc +
                   (size_t)(s->H - 1) * s->sh + (size_t)(s->W - 1) * s->sw;
     if (col->size < total * 4 || x->size < (last + 1) * 4 || total > 0xFFFFFFFFull * 256)
-        return fc_encoder_refuse("im2col_3x3s2");
+        return fc_encoder_refuse(what);
     int B = s->B, C = s->C, H = s->H, W = s->W, sb = s->sb, sc = s->sc, sh = s->sh, sw = s->sw;
     int order = s->order;
-    void *args[] = { &x->dptr, &col->dptr, &B, &C, &H, &W, &sb, &sc, &sh, &sw, &order };
-    return fc_encoder_launch(ctx, ctx->kern_enc_im2col, "im2col_3x3s2", fc_encoder_blocks(total),
-                             1, FC_ENC_EW_THREADS, args);
+    void *args[] = { &x->dptr, &col->dptr, &B, &C, &H, &W, &sb, &sc, &sh, &sw, &order,
+                     &stride, &pad_t, &pad_l, &ho0, &n_ho, &wo_n };
+    return fc_encoder_launch(ctx, ctx->kern_enc_im2col, what, fc_encoder_blocks(total), 1,
+                             FC_ENC_EW_THREADS, args);
+}
+
+static int fc_encoder_im2col_base_ok(fc_cuda_ctx *ctx, fc_buffer *x, fc_buffer *col,
+                                     const fc_im2col_shape *s)
+{
+    return fc_encoder_available_ctx(ctx) && x && col && s && s->B > 0 && s->C > 0 &&
+           s->H > 0 && s->W > 0 && (s->order == 0 || s->order == 1);
+}
+
+int fc_im2col_3x3s2_ctx(fc_cuda_ctx *ctx, fc_buffer *x, fc_buffer *col,
+                        const fc_im2col_shape *s)
+{
+    if (!fc_encoder_im2col_base_ok(ctx, x, col, s))
+        return fc_encoder_refuse("im2col_3x3s2");
+    int ho = (s->H - 1) / 2 + 1, wo = (s->W - 1) / 2 + 1;
+    return fc_encoder_im2col_launch(ctx, x, col, s, 2, 1, 1, 0, ho, wo, "im2col_3x3s2");
+}
+
+int fc_im2col_3x3_ctx(fc_cuda_ctx *ctx, fc_buffer *x, fc_buffer *col,
+                      const fc_im2col_ex_shape *e)
+{
+    const fc_im2col_shape *s = e ? &e->in : NULL;
+    if (!fc_encoder_im2col_base_ok(ctx, x, col, s) || (e->stride != 1 && e->stride != 2) ||
+        e->pad_t < 0 || e->pad_b < 0 || e->pad_l < 0 || e->pad_r < 0 ||
+        s->H + e->pad_t + e->pad_b < 3 || s->W + e->pad_l + e->pad_r < 3)
+        return fc_encoder_refuse("im2col_3x3");
+    int ho = (s->H + e->pad_t + e->pad_b - 3) / e->stride + 1;
+    int wo = (s->W + e->pad_l + e->pad_r - 3) / e->stride + 1;
+    int n_ho = e->n_ho ? e->n_ho : ho - e->ho0;
+    if (e->ho0 < 0 || n_ho <= 0 || e->ho0 + n_ho > ho)
+        return fc_encoder_refuse("im2col_3x3");
+    return fc_encoder_im2col_launch(ctx, x, col, s, e->stride, e->pad_t, e->pad_l, e->ho0, n_ho,
+                                    wo, "im2col_3x3");
+}
+
+/* The launch of fc_attn_bidir_d<head_dim>: grid (n_win * tiles, n_heads). */
+static int fc_encoder_attn_launch(fc_cuda_ctx *ctx, fc_buffer *q, fc_buffer *k, fc_buffer *v,
+                                  fc_buffer *out, const fc_attn_bidir_shape *s,
+                                  CUdeviceptr kmask, CUdeviceptr cu_q, CUdeviceptr cu_k,
+                                  int n_win, int tiles_per_win)
+{
+    CUfunction f = s->head_dim == 64    ? ctx->kern_enc_attn_win
+                   : s->head_dim == 128 ? ctx->kern_enc_attn_d128
+                                        : ctx->kern_enc_attn_d512;
+    int ld_q = s->ld_q, ld_k = s->ld_k, ld_v = s->ld_v, ld_out = s->ld_out;
+    int n_q = s->n_q, n_k = s->n_k, radius = s->radius;
+    int heads_per_kv = s->n_heads / s->n_kv_heads;
+    float scale = s->scale;
+    void *args[] = { &q->dptr, &k->dptr, &v->dptr, &out->dptr, &ld_q, &ld_k, &ld_v, &ld_out,
+                     &n_q, &n_k, &cu_q, &cu_k, &tiles_per_win, &heads_per_kv, &radius, &kmask,
+                     &scale };
+    return fc_encoder_launch(ctx, f, "attn_bidir", (unsigned)(n_win * tiles_per_win),
+                             (unsigned)s->n_heads, FC_ENC_AW_THREADS, args);
 }
 
 int fc_attn_window_bidir_ctx(fc_cuda_ctx *ctx, fc_buffer *q, fc_buffer *k, fc_buffer *v,
@@ -145,10 +199,37 @@ int fc_attn_window_bidir_ctx(fc_cuda_ctx *ctx, fc_buffer *q, fc_buffer *k, fc_bu
         ld_out < n_heads * FC_ENC_AW_HEAD_DIM ||
         cu_seqlens->size < (size_t)(n_win + 1) * sizeof(int))
         return fc_encoder_refuse("attn_window_bidir");
-    void *args[] = { &q->dptr, &k->dptr, &v->dptr, &out->dptr, &ld_qkv, &ld_out,
-                     &cu_seqlens->dptr, &scale };
-    return fc_encoder_launch(ctx, ctx->kern_enc_attn_win, "attn_window_bidir", (unsigned)n_win,
-                             (unsigned)n_heads, FC_ENC_AW_THREADS, args);
+    /* one block per window walking all its query tiles, as before; rows bounded by cu */
+    fc_attn_bidir_shape s = { n_heads, n_heads, FC_ENC_AW_HEAD_DIM, 0, 0, ld_qkv, ld_qkv,
+                              ld_qkv, ld_out, 0, 0, scale };
+    return fc_encoder_attn_launch(ctx, q, k, v, out, &s, 0, cu_seqlens->dptr, cu_seqlens->dptr,
+                                  n_win, 1);
+}
+
+int fc_attn_bidir_ctx(fc_cuda_ctx *ctx, fc_buffer *q, fc_buffer *k, fc_buffer *v,
+                      fc_buffer *out, const fc_attn_bidir_shape *s, fc_buffer *key_mask,
+                      fc_buffer *cu_q, fc_buffer *cu_k, int n_win)
+{
+    int D = s ? s->head_dim : 0;
+    if (!fc_encoder_available_ctx(ctx) || !q || !k || !v || !out || !s ||
+        (D != 64 && D != 128 && D != 512) || s->n_heads <= 0 || s->n_kv_heads <= 0 ||
+        s->n_heads % s->n_kv_heads || s->n_q <= 0 || s->n_k <= 0 || s->radius < 0 ||
+        s->max_q_win < 0 || n_win <= 0 || (!cu_q != !cu_k) || (!cu_q && n_win != 1) ||
+        s->ld_q < s->n_heads * D || s->ld_out < s->n_heads * D ||
+        s->ld_k < s->n_kv_heads * D || s->ld_v < s->n_kv_heads * D ||
+        q->size < ((size_t)(s->n_q - 1) * s->ld_q + (size_t)s->n_heads * D) * 4 ||
+        out->size < ((size_t)(s->n_q - 1) * s->ld_out + (size_t)s->n_heads * D) * 4 ||
+        k->size < ((size_t)(s->n_k - 1) * s->ld_k + (size_t)s->n_kv_heads * D) * 4 ||
+        v->size < ((size_t)(s->n_k - 1) * s->ld_v + (size_t)s->n_kv_heads * D) * 4 ||
+        (key_mask && key_mask->size < (size_t)s->n_k) ||
+        (cu_q && (cu_q->size < (size_t)(n_win + 1) * sizeof(int) ||
+                  cu_k->size < (size_t)(n_win + 1) * sizeof(int))))
+        return fc_encoder_refuse("attn_bidir");
+    int qpb = FC_ENC_AW_THREADS / (D / FC_ENC_AW_HEAD_DIM);
+    int rows = s->max_q_win ? s->max_q_win : s->n_q;
+    int tiles = (rows + qpb - 1) / qpb;
+    return fc_encoder_attn_launch(ctx, q, k, v, out, s, key_mask ? key_mask->dptr : 0,
+                                  cu_q ? cu_q->dptr : 0, cu_k ? cu_k->dptr : 0, n_win, tiles);
 }
 
 int fc_sgemm_nt_ctx(fc_cuda_ctx *ctx, fc_buffer *A, fc_buffer *W, fc_buffer *C,
