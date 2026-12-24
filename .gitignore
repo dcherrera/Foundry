@@ -94,6 +94,10 @@ cuda/tests/test_dit_ref
 cuda/tests/test_dit_ops
 cuda/tests/test_dit_gemm
 cuda/tests/test_dit_attn
+cuda/tests/test_vocoder_math
+cuda/tests/test_vocoder_ref
+cuda/tests/test_vocoder_ops
+cuda/tests/test_vocoder_seq
 cuda/tests/test_topk_logits
 cuda/tests/test_ple_engram
 cuda/tests/test_qsa_prefill
