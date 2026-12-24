@@ -1,0 +1,313 @@
+/* SPDX-License-Identifier: AGPL-3.0-or-later */
+/**
+ * @file resident_ikres_reader.c
+ * @brief Reader of the Inkling residual-stream program (`ikres`, resident_ikres_protocol.h): every DRAM read AND write
+ *   of a descriptor, so the next descriptor's reads (on this processor, in order) always see this one's writes.
+ *   CONV: the constants, x gathered from its row-0 strip into the dense layout (and written over the oldest history
+ *   row), the history, the taps, cur; then the output vector's pieces back to the pool. ADD: cur, v, the output. MIX:
+ *   the constants, the rows assembled row-stacked at hi / lo (row r of tile t = dense row t % 32 of tile t / 32 of row
+ *   r's vector), the queries, gamma one strip tile at a time (norm), and each output tile's rows j < nq into row 0 of
+ *   output strip j.
+ * @status New 2026-12-24 (Inkling p150: the residual stream on the card).
+ * @issues None
+ * @todo None
+ *
+ * Compile-time args: 0 CB_CONST  1 CB_X  2 CB_H  3 CB_W  4 CB_CUR  5 CB_A  6 CB_Q  7 CB_G  8 CB_OUT  9 tile bytes (2048)
+ *   10 wait mode  11 CB_STAGE (reader-private: the MIX rows' pieces)
+ * Runtime args: the ten of resident_queue_protocol.h, identical on all five processors
+ *
+ * Build (BRISC, NoC 0): CTARGS=0,1,2,3,4,5,6,7,16,2048,1,15 with resident_ikres_compute.c / _writer.c.
+ */
+
+#include <stdbool.h>
+#include <stdint.h>
+
+#include "ft_tensix_dataflow.h"
+#include "resident_queue_protocol.h"
+#include "resident_precondition.h"
+#include "resident_attention_protocol.h"
+#include "resident_ikres_protocol.h"
+
+#define CB_CONST ft_tensix_compile_time_arg(0)
+#define CB_X ft_tensix_compile_time_arg(1)
+#define CB_H ft_tensix_compile_time_arg(2)
+#define CB_W ft_tensix_compile_time_arg(3)
+#define CB_CUR ft_tensix_compile_time_arg(4)
+#define CB_A ft_tensix_compile_time_arg(5)
+#define CB_Q ft_tensix_compile_time_arg(6)
+#define CB_G ft_tensix_compile_time_arg(7)
+#define CB_OUT ft_tensix_compile_time_arg(8)
+#define TILE_BYTES ft_tensix_compile_time_arg(9)
+#define WAIT_MODE ft_tensix_compile_time_arg(10)
+#define CB_STAGE ft_tensix_compile_time_arg(11)
+
+#define HALF_ROW 32u /* bytes of one row's half (16 bf16) */
+
+static uint64_t at(uint32_t coord, uint32_t address)
+{
+    return ft_tensix_noc_address(fta_coord_x(coord), fta_coord_y(coord), address);
+}
+
+static void zero_words(uint32_t address, uint32_t bytes)
+{
+    volatile uint32_t *p = (volatile uint32_t *)(uintptr_t)address;
+
+    for (uint32_t i = 0; i < bytes / 4u; i++)
+        p[i] = 0u;
+}
+
+/** `pages` pages of `cb` from `count` contiguous tiles at (coord, address); one read each 32 tiles. */
+static bool read_pages(ftq_context *ctx, uint32_t cb, uint32_t coord, uint32_t address, uint32_t pages)
+{
+    uint32_t done = 0;
+
+    if (!ftq_cb_reserve_back_stoppable(ctx, (int32_t)cb, (int32_t)pages, WAIT_MODE))
+        return false;
+    while (done < pages && !ctx->aborting) {
+        const uint32_t n = pages - done < 32u ? pages - done : 32u;
+
+        ft_tensix_noc_read(at(coord, address + done * TILE_BYTES), ft_tensix_cb_write_pointer(cb) + done * TILE_BYTES,
+                           n * TILE_BYTES);
+        done += n;
+    }
+    ft_tensix_noc_read_barrier();
+    ft_tensix_cb_push_back(cb, (int32_t)pages);
+    return true;
+}
+
+/** The constants operand's tiles `first` .. `first + n - 1` onto the back of CB_CONST. */
+static bool read_consts(ftq_context *ctx, volatile FTQ_L1_PTR uint32_t *w, uint32_t first, uint32_t n)
+{
+    return read_pages(ctx, CB_CONST, w[kIrConstCoord], w[kIrConstBase] + first * TILE_BYTES, n);
+}
+
+/** Row 0 of the strip's tiles gathered into `dense` dense tiles at L1 `to` (rows past the strip zero). */
+static void gather_dense(const fir_shape *s, uint32_t coord, uint32_t strip, uint32_t to)
+{
+    zero_words(to, s->dense_tiles * TILE_BYTES);
+    for (uint32_t t = 0; t < s->strip_tiles; t++)
+        for (uint32_t half = 0; half < 2u; half++)
+            ft_tensix_noc_read(at(coord, strip + t * TILE_BYTES + fir_row_offset(0u, half)),
+                               to + (t / 32u) * TILE_BYTES + fir_row_offset(t % 32u, half), HALF_ROW);
+    ft_tensix_noc_read_barrier();
+}
+
+/** The pool vector `v`'s byte address. */
+static uint32_t pool_vector(volatile FTQ_L1_PTR uint32_t *w, const fir_shape *s, uint32_t v)
+{
+    return w[kIrPoolBase] + v * kIrVectorTiles(s->dense_tiles) * TILE_BYTES;
+}
+
+/** The output vector's pieces: per dense tile d its h, m, l pages from CB_OUT into pool tiles p * dense + d. */
+static bool write_vector(ftq_context *ctx, volatile FTQ_L1_PTR uint32_t *w, const fir_shape *s, uint32_t v)
+{
+    const uint32_t base = pool_vector(w, s, v);
+
+    for (uint32_t d = 0; d < s->dense_tiles; d++) {
+        if (!ftq_cb_wait_front_stoppable(ctx, (int32_t)CB_OUT, 3, WAIT_MODE))
+            return false;
+        for (uint32_t p = 0; p < 3u; p++)
+            ft_tensix_noc_write(ft_tensix_cb_read_pointer(CB_OUT) + p * TILE_BYTES,
+                                at(w[kIrPoolCoord], base + (p * s->dense_tiles + d) * TILE_BYTES), TILE_BYTES);
+        ft_tensix_noc_write_barrier();
+        ft_tensix_cb_pop_front(CB_OUT, 3);
+    }
+    return true;
+}
+
+/** CONV / ADD (resident_ikres_protocol.h §2). CB_CONST: ZERO, then CONV's conv_scale (h, m, l). */
+static bool read_stream(ftq_context *ctx, volatile FTQ_L1_PTR uint32_t *w, const fir_shape *s)
+{
+    const uint32_t vt = kIrVectorTiles(s->dense_tiles), cur = w[kIrRows] & 0xFFu, out = (w[kIrRows] >> 8) & 0xFFu;
+    const bool conv = s->mode == kIrModeConv;
+
+    if (!read_consts(ctx, w, kIrConstZero, 1u) ||
+        (conv && !read_consts(ctx, w, kIrConstScalarTile(kIrScalarConv), 3u)))
+        return false;
+    if (conv) {
+        const uint32_t dt = s->dense_tiles, hist = w[kIrCBase];
+
+        /* the history first: x then overwrites its oldest row */
+        if (!ftq_cb_reserve_back_stoppable(ctx, (int32_t)CB_H, (int32_t)(3u * dt), WAIT_MODE))
+            return false;
+        for (uint32_t k = 0; k < 3u; k++)
+            ft_tensix_noc_read(at(w[kIrCCoord], hist + fta_byte(w[kIrOrder], k) * dt * TILE_BYTES),
+                               ft_tensix_cb_write_pointer(CB_H) + k * dt * TILE_BYTES, dt * TILE_BYTES);
+        ft_tensix_noc_read_barrier();
+        ft_tensix_cb_push_back(CB_H, (int32_t)(3u * dt));
+        if (!ftq_cb_reserve_back_stoppable(ctx, (int32_t)CB_X, (int32_t)dt, WAIT_MODE))
+            return false;
+        gather_dense(s, w[kIrACoord], w[kIrABase], ft_tensix_cb_write_pointer(CB_X));
+        ft_tensix_noc_write(ft_tensix_cb_write_pointer(CB_X),
+                            at(w[kIrCCoord], hist + fta_byte(w[kIrOrder], 0) * dt * TILE_BYTES), dt * TILE_BYTES);
+        ft_tensix_noc_write_barrier();
+        ft_tensix_cb_push_back(CB_X, (int32_t)dt);
+        if (!read_pages(ctx, CB_W, w[kIrBCoord], w[kIrBBase], 12u * dt))
+            return false;
+    } else if (!read_pages(ctx, CB_W, w[kIrACoord], w[kIrABase], vt)) {
+        return false;
+    }
+    if ((!conv || (s->flags & kIrFlagResidual)) && !read_pages(ctx, CB_CUR, w[kIrPoolCoord], pool_vector(w, s, cur), vt))
+        return false;
+    return write_vector(ctx, w, s, out);
+}
+
+/** CB_A: the rows row-stacked, hi tiles then lo (the vectors' h and m pieces): each row's two pieces read whole into
+ *  CB_STAGE (64-byte aligned DRAM reads), then every dense line copied L1 to L1 into its row. */
+static bool assemble_rows(ftq_context *ctx, volatile FTQ_L1_PTR uint32_t *w, const fir_shape *s)
+{
+    const uint32_t T = s->strip_tiles, dt = s->dense_tiles;
+    uint32_t stage;
+
+    if (!ftq_cb_reserve_back_stoppable(ctx, (int32_t)CB_STAGE, (int32_t)(2u * dt * s->nr), WAIT_MODE) ||
+        !ftq_cb_reserve_back_stoppable(ctx, (int32_t)CB_A, (int32_t)(2u * T), WAIT_MODE))
+        return false;
+    stage = ft_tensix_cb_write_pointer(CB_STAGE);
+    for (uint32_t r = 0; r < s->nr; r++)
+        ft_tensix_noc_read(at(w[kIrPoolCoord], pool_vector(w, s, fir_row(w, r))), stage + r * 2u * dt * TILE_BYTES,
+                           2u * dt * TILE_BYTES);
+    ft_tensix_noc_read_barrier();
+    if (s->red & kIrRedNoLo)
+        for (uint32_t r = 0; r < s->nr; r++)
+            zero_words(stage + (r * 2u + 1u) * dt * TILE_BYTES, dt * TILE_BYTES);
+    for (uint32_t p = 0; p < 2u; p++)
+        for (uint32_t r = 0; r < s->nr; r++) {
+            const uint32_t v = stage + (r * 2u + p) * dt * TILE_BYTES;
+
+            for (uint32_t t = 0; t < T; t++)
+                for (uint32_t half = 0; half < 2u; half++)
+                    ft_tensix_noc_read(ft_tensix_noc_address(s->self_x, s->self_y,
+                                                             v + (t / 32u) * TILE_BYTES + fir_row_offset(t % 32u, half)),
+                                       ft_tensix_cb_write_pointer(CB_A) + (p * T + t) * TILE_BYTES +
+                                           fir_row_offset(r, half),
+                                       HALF_ROW);
+        }
+    ft_tensix_noc_read_barrier();
+    ft_tensix_cb_push_back(CB_A, (int32_t)(2u * T));
+    return true;
+}
+
+/** MIX (resident_ikres_protocol.h §2). CB_CONST: ONES, ZERO, IDENT, MASK_nr, 1/E, 1/sqrt(E), eps_mix (h, m, l each),
+ *  and with the norm eps_norm. */
+static bool read_mix(ftq_context *ctx, volatile FTQ_L1_PTR uint32_t *w, const fir_shape *s)
+{
+    const uint32_t T = s->strip_tiles;
+    const bool norm = (s->flags & kIrFlagNorm) != 0u;
+
+    if (!read_consts(ctx, w, kIrConstOnes, 3u) || !read_consts(ctx, w, kIrConstMask + s->nr - 1u, 1u) ||
+        !read_consts(ctx, w, kIrConstScalarTile(kIrScalarInvE), 9u) ||
+        (norm && !read_consts(ctx, w, kIrConstScalarTile(kIrScalarEpsNorm), 3u)))
+        return false;
+    if (!assemble_rows(ctx, w, s) || !read_pages(ctx, CB_Q, w[kIrACoord], w[kIrABase], 2u * T))
+        return false;
+    for (uint32_t t = 0; t < T; t++) {
+        if (norm) {
+            if (!ftq_cb_reserve_back_stoppable(ctx, (int32_t)CB_G, 3, WAIT_MODE))
+                return false;
+            for (uint32_t p = 0; p < 3u; p++)
+                ft_tensix_noc_read(at(w[kIrBCoord], w[kIrBBase] + (p * T + t) * TILE_BYTES),
+                                   ft_tensix_cb_write_pointer(CB_G) + p * TILE_BYTES, TILE_BYTES);
+            ft_tensix_noc_read_barrier();
+            ft_tensix_cb_push_back(CB_G, 3);
+        }
+        if (!ftq_cb_wait_front_stoppable(ctx, (int32_t)CB_OUT, 1, WAIT_MODE))
+            return false;
+        for (uint32_t j = 0; j < s->nq; j++)
+            for (uint32_t half = 0; half < 2u; half++)
+                ft_tensix_noc_write(ft_tensix_cb_read_pointer(CB_OUT) + fir_row_offset(j, half),
+                                    at(w[kIrCCoord], w[kIrCBase] + j * w[kIrOrder] + t * TILE_BYTES +
+                                                         fir_row_offset(0u, half)),
+                                    HALF_ROW);
+        ft_tensix_noc_write_barrier();
+        ft_tensix_cb_pop_front(CB_OUT, 1);
+    }
+    return true;
+}
+
+static bool read_one(ftq_context *ctx, volatile FTQ_L1_PTR uint32_t *w)
+{
+    const fir_shape s = fir_decode(w);
+
+    if (!fir_shape_is_valid(&s) || TILE_BYTES != 2048u) {
+        ftq_abort(ctx, kErrBadParameters);
+        return false;
+    }
+    if (s.mode == kIrModeMix ? !read_mix(ctx, w, &s) : !read_stream(ctx, w, &s))
+        return false;
+    return !ctx->aborting;
+}
+
+void kernel_main(void)
+{
+    ftq_context ctx;
+    bool running = true;
+
+    ftq_context_init(&ctx);
+    ftq_status_set(&ctx, kStateBoot);
+    ctx.control[kFieldState] = kStateBoot;
+
+    if (!ftq_check_control(&ctx)) {
+        ctx.control[kFieldError] = ctx.error;
+        ctx.control[kFieldState] = kStateExit;
+        ftq_status_set(&ctx, kStateExit);
+        return;
+    }
+    if (ctx.control[kFieldTail] != ctx.control[kFieldCompletedCount]) {
+        ctx.error = kErrBadParameters;
+        ctx.control[kFieldError] = ctx.error;
+        ctx.control[kFieldState] = kStateExit;
+        ftq_status_set(&ctx, kStateExit);
+        return;
+    }
+    /* Rows past a descriptor's nr keep an earlier descriptor's (finite) values, or these zeros: every page of CB_A is
+     * rewritten at the same place each descriptor (it pushes and pops all of them). */
+    zero_words(ft_tensix_cb(CB_A)->fifo_limit - ft_tensix_cb(CB_A)->fifo_size, ft_tensix_cb(CB_A)->fifo_size);
+    ctx.cursor = ctx.control[kFieldCompletedCount];
+
+    while (running) {
+        if (!ftq_wait_for_work(&ctx, kFieldHead))
+            break;
+
+        ctx.aborting = false;
+        ftq_status_set(&ctx, kStateExec);
+        if (!ftq_precondition_wait(&ctx)) {
+            running = false;
+            continue;
+        }
+
+        volatile FTQ_L1_PTR uint32_t *descriptor = ftq_descriptor(&ctx);
+        const uint32_t opcode = descriptor[kDescOpcode];
+        bool done;
+
+        ctx.control[kFieldLastOpcode] = opcode;
+        ftq_status_opcode(&ctx, opcode);
+
+        if (opcode == kOpAttention) {
+            ftq_status_set(&ctx, kStateCbReserveBack);
+            done = read_one(&ctx, ftq_parameters(descriptor));
+            ftq_status_set(&ctx, kStateExec);
+            if (!done)
+                running = false;
+        } else if (opcode == kOpNop) {
+            done = true;
+        } else if (opcode == kOpStop) {
+            done = true;
+            running = false;
+        } else {
+            ctx.error = kErrBadOpcode;
+            done = false;
+            running = false;
+        }
+
+        if (done) {
+            ctx.cursor++;
+            ctx.control[kFieldTail] = ctx.cursor;
+        }
+    }
+
+    ft_tensix_noc_read_barrier();
+    ft_tensix_noc_write_barrier();
+    ctx.control[kFieldError] = ctx.error;
+    ctx.control[kFieldState] = kStateExit;
+    ftq_status_set(&ctx, kStateExit);
+}

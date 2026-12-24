@@ -1,0 +1,566 @@
+/* SPDX-License-Identifier: AGPL-3.0-or-later */
+/**
+ * @file resident_ikres_compute.c
+ * @brief Compute third of the Inkling residual-stream program (`ikres`, resident_ikres_protocol.h).
+ * @status New 2026-12-24 (Inkling p150: the residual stream on the card).
+ * @issues None
+ * @todo None
+ *
+ * CONV / ADD, per dense tile: every operand into Dst (bf16 -> fp32 exactly; a three-piece value summed back to its fp32
+ * exactly), the CPU's steps one IEEE multiply or add each (ft_tensix_sfpu_ikres.h), the result split into its three
+ * pieces: the host's fp32 bit for bit.
+ * MIX: A the rows row-stacked (hi tiles 0 .. T-1, lo T .. 2T-1), Q the queries the same way, C one tile:
+ *   1. G = A . A^T and D = Q . A^T over the T strip tiles (hh + hl + lh each), in fp32 Dst; G's diagonal kept (x IDENT)
+ *   2. inv = rsqrt(ONES . diag / E + eps_mix): column r of every row holds row r's (the diagonal broadcast down)
+ *   3. S = D inv / sqrt(E) + MASK_nr, hi / lo        4. m = rowmax(S hi) (column 0)
+ *   5. P = exp((S hi - m) + S lo), hi / lo           6. C = P inv / (P . ONES), hi / lo (P . ONES >= 1: exp(0) is in it)
+ *   7. per strip tile t: O_t = C . A_t (ch.ah + ch.al + cl.ah); without the norm out_t = bf16(O_t)
+ *   with the norm, O_t at hi / lo, then 8. Z = sum_t O_t^2 (SFPU, fp32), 9. inv_j = rsqrt(Z . ONES / E + eps_norm),
+ *   10. out_t = bf16((O_t inv) gamma_t).
+ *   Dst: four fp32 tiles a section (half sync, 32-bit accumulation), never more.
+ *
+ *   Compiled three times (FT_TRISC_UNPACK / MATH / PACK); every hardware statement sits in one FT_TENSIX_<thread>(...)
+ *   wrapper. Control flow, waits and the queue protocol run on all.
+ *
+ * Compile-time args: 0 cb_const 1 cb_x 2 cb_h 3 cb_w 4 cb_cur 5 cb_a 6 cb_q 7 cb_g 8 cb_out 9 wait_mode 10 cb_t0
+ *   11 cb_t1 12 cb_t2 13 cb_t3 14 cb_inv (hi, lo) 15 cb_c0 16 cb_c1 17 cb_max 18 cb_o0 19 cb_o1.
+ *
+ * Build:
+ *   CTARGS=0,1,2,3,4,5,6,7,16,1,8,9,10,11,12,14,17,18,19,20 CB_TABLE=kernels/cb_tables/ikres_float16b.cbtable \
+ *       bash foundry/tt/build_tensix_kernel.sh foundry/tt/kernels/resident_ikres_compute.c out/ttk_ikres
+ */
+#include <stdbool.h>
+#include <stdint.h>
+
+#include "ft_tensix_cb_formats.h"
+#include "ft_tensix_compute.h"
+#include "ft_tensix_compute_broadcast.h"
+#include "ft_tensix_compute_cb.h"
+#include "ft_tensix_compute_matmul.h"
+#include "ft_tensix_compute_reduce.h"
+#include "ft_tensix_kernel_args.h"
+#ifdef FT_TRISC_MATH
+#include "ft_tensix_compute_math.h"
+#include "ft_tensix_compute_sfpu.h"
+#include "ft_tensix_math_eltwise_sfpu.h"
+#include "ft_tensix_sfpu_ikattn.h"
+#include "ft_tensix_sfpu_ikres.h"
+#endif
+#ifdef FT_TRISC_UNPACK
+#include "ft_tensix_compute_sfpu.h"
+#include "ft_tensix_compute_unpack.h"
+#endif
+#ifdef FT_TRISC_PACK
+#include "ft_tensix_compute_pack.h"
+#endif
+
+#include "resident_queue_protocol.h"
+#include "resident_ikres_protocol.h"
+
+FTQ_STATIC_ASSERT(FT_CB_ANY_32BIT_UNPACK == 0, "ikres has only the unpack-then-datacopy path");
+
+#define cb_const ft_tensix_compile_time_arg(0)
+#define cb_x ft_tensix_compile_time_arg(1)
+#define cb_h ft_tensix_compile_time_arg(2)
+#define cb_w ft_tensix_compile_time_arg(3)
+#define cb_cur ft_tensix_compile_time_arg(4)
+#define cb_a ft_tensix_compile_time_arg(5)
+#define cb_q ft_tensix_compile_time_arg(6)
+#define cb_g ft_tensix_compile_time_arg(7)
+#define cb_out ft_tensix_compile_time_arg(8)
+#define wait_mode ft_tensix_compile_time_arg(9)
+#define cb_t0 ft_tensix_compile_time_arg(10)
+#define cb_t1 ft_tensix_compile_time_arg(11)
+#define cb_t2 ft_tensix_compile_time_arg(12)
+#define cb_t3 ft_tensix_compile_time_arg(13)
+#define cb_inv ft_tensix_compile_time_arg(14)
+#define cb_c0 ft_tensix_compile_time_arg(15)
+#define cb_c1 ft_tensix_compile_time_arg(16)
+#define cb_max ft_tensix_compile_time_arg(17)
+#define cb_o0 ft_tensix_compile_time_arg(18)
+#define cb_o1 ft_tensix_compile_time_arg(19)
+
+/* CB_CONST's pages as resident_ikres_reader.c pushes them. */
+enum { kStreamZero = 0, kStreamConvScale = 1 };
+enum { kMixOnes = 0, kMixZero = 1, kMixIdent = 2, kMixMask = 3, kMixInvE = 4, kMixScale = 7, kMixEpsMix = 10,
+       kMixEpsNorm = 13 };
+
+#ifdef FT_TRISC_MATH
+#define MATMUL_HIGH_FIDELITY (FT_CB_MATH_FIDELITY != 0)
+#define MATMUL_INNER_LOOPS (MATMUL_HIGH_FIDELITY ? (uint32_t)FT_CB_MATH_FIDELITY : 1u)
+#define MATMUL_FIDELITY_INCREMENT (MATMUL_HIGH_FIDELITY ? 1u : 0u)
+#endif
+
+/* ===== Waits and the unit verbs (resident_ikattn_compute.c's) =========================== */
+
+static __attribute__((noinline)) bool wait_front(ftq_context *ctx, uint32_t cb, uint32_t pages)
+{
+    return ftq_cb_wait_front_stoppable(ctx, (int32_t)cb, (int32_t)pages, wait_mode);
+}
+
+static __attribute__((noinline)) bool reserve_back(ftq_context *ctx, uint32_t cb, uint32_t pages)
+{
+    return ftq_cb_reserve_back_stoppable(ctx, (int32_t)cb, (int32_t)pages, wait_mode);
+}
+
+static __attribute__((noinline)) void pop(uint32_t cb, uint32_t pages)
+{
+    (void)cb;
+    (void)pages;
+    FT_TENSIX_UNPACK(ft_tensix_compute_cb_pop_front(cb, pages));
+}
+
+/** Matmul init; in0 feeds SrcB and in1 feeds SrcA (every CB here has one geometry and format). */
+static __attribute__((noinline)) void matmul_init(uint32_t in0, uint32_t in1, uint32_t transpose)
+{
+    (void)in0;
+    (void)in1;
+    (void)transpose;
+    FT_TENSIX_MATH(ft_tensix_math_matmul_init(transpose, MATMUL_FIDELITY_INCREMENT, MATMUL_INNER_LOOPS,
+                                              MATMUL_HIGH_FIDELITY));
+    FT_TENSIX_UNPACK(ft_tensix_unpack_ab_matmul_init(
+        transpose,
+        (uint32_t)ft_cb_unpack_tile_num_faces[in1] * ft_cb_unpack_tile_face_rows[in1] * FT_TENSIX_FACE_C_DIM - 1u,
+        (uint32_t)ft_cb_unpack_tile_num_faces[in0] * ft_cb_unpack_tile_face_rows[in0] * FT_TENSIX_FACE_C_DIM - 1u,
+        1u /* kt_dim */));
+}
+
+/** Accumulate in0[i0] . in1[i1] into Dst tile `dst`. */
+static __attribute__((noinline)) void mm(uint32_t in0, uint32_t in1, uint32_t i0, uint32_t i1, uint32_t dst)
+{
+    (void)in0;
+    (void)in1;
+    (void)i0;
+    (void)i1;
+    (void)dst;
+    FT_TENSIX_UNPACK(ft_tensix_unpack_ab_matmul(in0, in1, i0, i1, 1 /* ct_dim */));
+    FT_TENSIX_MATH(ft_tensix_math_matmul(dst));
+}
+
+/** The three products of two hi / lo operands: in0 hi / lo at (i0, j0), in1 hi / lo at (i1, j1). */
+static void mm3(uint32_t in0, uint32_t i0, uint32_t j0, uint32_t in1, uint32_t i1, uint32_t j1, uint32_t dst)
+{
+    mm(in0, in1, i0, i1, dst);
+    mm(in0, in1, i0, j1, dst);
+    mm(in0, in1, j0, i1, dst);
+}
+
+static __attribute__((noinline)) void copy_init(uint32_t cb)
+{
+    (void)cb;
+    FT_TENSIX_UNPACK(ft_tensix_unpack_a_init(ft_cb_unpack_tile_face_rows[cb],
+                                             (uint32_t)ft_cb_unpack_num_face_rows[cb] * ft_cb_unpack_num_face_cols[cb]));
+    FT_TENSIX_MATH(ft_tensix_math_datacopy_init((uint32_t)ft_cb_unpack_num_face_rows[cb] *
+                                                ft_cb_unpack_num_face_cols[cb]));
+}
+
+/** Tile `index` of the front of `cb` into Dst tile `dst` (after copy_init). */
+static __attribute__((noinline)) void cp(uint32_t cb, uint32_t index, uint32_t dst)
+{
+    (void)cb;
+    (void)index;
+    (void)dst;
+    FT_TENSIX_UNPACK(ft_tensix_unpack_a(cb, index));
+    FT_TENSIX_MATH(ft_tensix_math_datacopy(dst));
+}
+
+/** Three tiles of `cb` (a three-piece value or constant: `first`, `first + stride`, `first + 2 stride`) into Dst 1-3,
+ *  summed into Dst 1. */
+static void load3(uint32_t cb, uint32_t first, uint32_t stride)
+{
+    copy_init(cb);
+    cp(cb, first, 1);
+    cp(cb, first + stride, 2);
+    cp(cb, first + 2u * stride, 3);
+    FT_TENSIX_MATH(ft_tensix_math_ikx_init());
+    FT_TENSIX_MATH(ft_tensix_math_ikr_sum3());
+}
+
+/** A hi / lo pair (tiles `first`, `first + stride` of `cb`, or of cb and cb2) into Dst 1-2, summed into Dst 1. */
+static void load2(uint32_t cb, uint32_t first, uint32_t cb2, uint32_t second)
+{
+    copy_init(cb);
+    cp(cb, first, 1);
+    cp(cb2, second, 2);
+    FT_TENSIX_MATH(ft_tensix_math_ikx_init());
+    FT_TENSIX_MATH(ft_tensix_math_ikr_sum2());
+}
+
+#define SFPU(op)                                                                                     \
+    do {                                                                                             \
+        FT_TENSIX_MATH(ft_tensix_math_ikx_init());                                                   \
+        FT_TENSIX_MATH(op);                                                                          \
+    } while (0)
+
+static void begin(void)
+{
+    FT_TENSIX_MATH(ft_tensix_math_wait_for_dest_available());
+}
+
+/** Dst tiles 0 .. n - 1 to the backs of cbs[0 .. n - 1] (distinct CBs, one page each). */
+static void commit(ftq_context *ctx, const uint32_t *cbs, uint32_t n)
+{
+    FT_TENSIX_MATH(ft_tensix_math_dest_section_done());
+    for (uint32_t i = 0; i < n; i++)
+        (void)reserve_back(ctx, cbs[i], 1);
+    FT_TENSIX_PACK(ft_tensix_packer_wait_for_math_done());
+    for (uint32_t i = 0; i < n; i++) {
+        (void)i;
+        FT_TENSIX_PACK(ft_tensix_pack_tile(i, cbs[i]));
+        FT_TENSIX_PACK(ft_tensix_compute_cb_push_back(cbs[i], 1));
+    }
+    FT_TENSIX_PACK(ft_tensix_pack_dest_section_done(FT_CB_DST_ACCUM_FP32));
+}
+
+static void commit1(ftq_context *ctx, uint32_t cb)
+{
+    const uint32_t cbs[1] = {cb};
+
+    commit(ctx, cbs, 1);
+}
+
+/** Dst tiles 0 .. n - 1 to the back of `cb`, in order (a three-piece value, a hi / lo pair). */
+static void commit_same(ftq_context *ctx, uint32_t cb, uint32_t n)
+{
+    FT_TENSIX_MATH(ft_tensix_math_dest_section_done());
+    (void)reserve_back(ctx, cb, n);
+    FT_TENSIX_PACK(ft_tensix_packer_wait_for_math_done());
+    for (uint32_t i = 0; i < n; i++) {
+        (void)i;
+        FT_TENSIX_PACK(ft_tensix_pack_tile(i, cb));
+        FT_TENSIX_PACK(ft_tensix_compute_cb_push_back(cb, 1));
+    }
+    FT_TENSIX_PACK(ft_tensix_pack_dest_section_done(FT_CB_DST_ACCUM_FP32));
+}
+
+static void commit2(ftq_context *ctx, uint32_t hi, uint32_t lo)
+{
+    const uint32_t cbs[2] = {hi, lo};
+
+    commit(ctx, cbs, 2);
+}
+
+/* One-line head and column-0 braces so check_tensix_reduce_exit_state.py sees the wrapper. */
+static void mix_reduce_uninit(void)
+{
+    FT_TENSIX_MATH(ft_tensix_math_reduce_uninit());
+    FT_TENSIX_PACK(ft_tensix_pack_reduce_mask_clear());
+}
+
+/* ===== CONV / ADD ======================================================================= */
+
+static bool compute_stream(ftq_context *ctx, const fir_shape *s)
+{
+    const uint32_t dt = s->dense_tiles, vt = kIrVectorTiles(dt);
+    const bool conv = s->mode == kIrModeConv, cur = !conv || (s->flags & kIrFlagResidual);
+
+    (void)wait_front(ctx, cb_const, conv ? 4u : 1u);
+    if (conv) {
+        (void)wait_front(ctx, cb_h, 3u * dt);
+        (void)wait_front(ctx, cb_x, dt);
+        (void)wait_front(ctx, cb_w, 12u * dt);
+    } else {
+        (void)wait_front(ctx, cb_w, vt);
+    }
+    if (cur)
+        (void)wait_front(ctx, cb_cur, vt);
+    for (uint32_t d = 0; d < dt; d++) {
+        begin();
+        copy_init(cb_const);
+        cp(cb_const, kStreamZero, 0);
+        if (conv) {
+            for (uint32_t k = 0; k < 4u; k++) {
+                if (k == 3u && (s->red & kIrRedNoTap3))
+                    break;
+                load3(cb_w, 3u * k * dt + d, dt);
+                copy_init(k < 3u ? cb_h : cb_x);
+                cp(k < 3u ? cb_h : cb_x, k < 3u ? k * dt + d : d, 2);
+                SFPU(ft_tensix_math_ikr_mac());
+            }
+            copy_init(cb_x);
+            cp(cb_x, d, 1);
+            SFPU(ft_tensix_math_ikr_add());
+            load3(cb_const, kStreamConvScale, 1u);
+            SFPU(ft_tensix_math_ikr_mul());
+        }
+        if (cur) {
+            load3(cb_cur, d, dt);
+            SFPU(ft_tensix_math_ikr_add());
+        }
+        if (!conv) {
+            load3(cb_w, d, dt);
+            SFPU(ft_tensix_math_ikr_add());
+        }
+        SFPU(ft_tensix_math_ikr_split3());
+        commit_same(ctx, cb_out, 3);
+    }
+    pop(cb_const, conv ? 4u : 1u);
+    if (conv) {
+        pop(cb_h, 3u * dt);
+        pop(cb_x, dt);
+        pop(cb_w, 12u * dt);
+    } else {
+        pop(cb_w, vt);
+    }
+    if (cur)
+        pop(cb_cur, vt);
+    return !ctx->aborting;
+}
+
+/* ===== MIX ============================================================================== */
+
+/** Dst 0 = rsqrt(Dst 0 / E + the eps at CB_CONST page `eps`), split into 0 / 1, to cb_inv (hi, lo). */
+static void inverse_rms(ftq_context *ctx, uint32_t eps)
+{
+    load3(cb_const, kMixInvE, 1u);
+    SFPU(ft_tensix_math_ikr_mul());
+    load3(cb_const, eps, 1u);
+    SFPU(ft_tensix_math_ikr_add());
+    SFPU(ft_tensix_math_ikr_rsqrt());
+    SFPU(ft_tensix_math_ikx_split());
+    commit_same(ctx, cb_inv, 2);
+    (void)wait_front(ctx, cb_inv, 2);
+}
+
+static bool compute_mix(ftq_context *ctx, const fir_shape *s)
+{
+    const uint32_t T = s->strip_tiles;
+    const bool norm = (s->flags & kIrFlagNorm) != 0u;
+    const uint32_t four[4] = {cb_t0, cb_t1, cb_t2, cb_t3};
+
+    (void)wait_front(ctx, cb_const, norm ? 16u : 13u);
+    (void)wait_front(ctx, cb_a, 2u * T);
+    (void)wait_front(ctx, cb_q, 2u * T);
+
+    /* 1. G (Dst 0) and D (Dst 2); G's diagonal; both split. */
+    begin();
+    matmul_init(cb_a, cb_a, 1u /* in1 transposed */);
+    for (uint32_t t = 0; t < T; t++) {
+        mm3(cb_a, t, T + t, cb_a, t, T + t, 0);
+        mm3(cb_q, t, T + t, cb_a, t, T + t, 2);
+    }
+    copy_init(cb_const);
+    cp(cb_const, kMixIdent, 1);
+    SFPU(ft_tensix_math_ikr_mul());
+    SFPU(ft_tensix_math_ikx_split());
+    SFPU(ft_tensix_math_ikr_split_2_3());
+    commit(ctx, four, 4);
+    pop(cb_q, 2u * T);
+
+    /* 2. inv, the diagonal broadcast down every column. */
+    (void)wait_front(ctx, cb_t0, 1);
+    (void)wait_front(ctx, cb_t1, 1);
+    begin();
+    matmul_init(cb_const, cb_t0, 0u);
+    mm(cb_const, cb_t0, kMixOnes, 0, 0);
+    mm(cb_const, cb_t1, kMixOnes, 0, 0);
+    inverse_rms(ctx, kMixEpsMix);
+    pop(cb_t0, 1);
+    pop(cb_t1, 1);
+
+    /* 3. S = D inv / sqrt(E) + the mask. */
+    (void)wait_front(ctx, cb_t2, 1);
+    (void)wait_front(ctx, cb_t3, 1);
+    begin();
+    copy_init(cb_t2);
+    cp(cb_t2, 0, 0);
+    cp(cb_t3, 0, 1);
+    SFPU(ft_tensix_math_ikr_add());
+    load2(cb_inv, 0, cb_inv, 1);
+    SFPU(ft_tensix_math_ikr_mul());
+    load3(cb_const, kMixScale, 1u);
+    SFPU(ft_tensix_math_ikr_mul());
+    copy_init(cb_const);
+    cp(cb_const, kMixMask, 1);
+    SFPU(ft_tensix_math_ikr_add());
+    SFPU(ft_tensix_math_ikx_split());
+    commit2(ctx, cb_t0, cb_t1);
+    pop(cb_t2, 1);
+    pop(cb_t3, 1);
+
+    /* 4. m = rowmax(S hi), column 0. */
+    (void)wait_front(ctx, cb_t0, 1);
+    (void)wait_front(ctx, cb_t1, 1);
+    FT_TENSIX_UNPACK(ft_tensix_unpack_ab_reduce_row_max_init((uint32_t)ft_cb_unpack_tile_num_faces[cb_t0],
+                                                             (uint32_t)ft_cb_unpack_tile_face_rows[cb_t0]));
+    FT_TENSIX_MATH(ft_tensix_math_reduce_row_max_init(FT_CB_MATH_FIDELITY != 0 ? 1u : 0u, FT_CB_MATH_FIDELITY));
+    FT_TENSIX_PACK(ft_tensix_pack_reduce_row_mask_config((uint32_t)ft_cb_pack_tile_face_rows[cb_max]));
+    begin();
+    FT_TENSIX_MATH(ft_tensix_math_reduce_row_max(0, (uint32_t)ft_cb_unpack_num_face_rows[cb_t0],
+                                                 (uint32_t)ft_cb_unpack_num_face_cols[cb_t0]));
+    FT_TENSIX_UNPACK(ft_tensix_unpack_ab_reduce_row_max(cb_t0, cb_const, 0, kMixOnes));
+    mix_reduce_uninit();
+    commit1(ctx, cb_max);
+    (void)wait_front(ctx, cb_max, 1);
+
+    /* 5. P = exp((S hi - m) + S lo), hi / lo. */
+    FT_TENSIX_MATH(ft_tensix_math_eltwise_binary_mul_broadcast_col_init(FT_CB_MATH_FIDELITY,
+                                                                        (uint32_t)ft_cb_unpack_tile_face_rows[cb_const]));
+    FT_TENSIX_UNPACK(ft_tensix_unpack_ab_broadcast_col_init(ft_cb_unpack_tile_face_rows[cb_const],
+                                                            ft_cb_unpack_num_face_rows[cb_const],
+                                                            ft_cb_unpack_num_face_cols[cb_const]));
+    begin();
+    FT_TENSIX_UNPACK(ft_tensix_unpack_ab(cb_const, cb_max, kMixOnes, 0));
+    FT_TENSIX_MATH(ft_tensix_math_eltwise_binary_mul_broadcast_col(
+        0, FT_CB_MATH_FIDELITY, (uint32_t)ft_cb_unpack_num_face_rows[cb_const],
+        (uint32_t)ft_cb_unpack_num_face_cols[cb_const], (uint32_t)ft_cb_unpack_tile_face_rows[cb_const]));
+    copy_init(cb_t0);
+    cp(cb_t0, 0, 1);
+    cp(cb_t1, 0, 2);
+    SFPU(ft_tensix_math_ikx_exp_split());
+    commit2(ctx, cb_t2, cb_t3);
+    pop(cb_t0, 1);
+    pop(cb_t1, 1);
+    pop(cb_max, 1);
+
+    /* 6. C = P inv / (P . ONES). */
+    (void)wait_front(ctx, cb_t2, 1);
+    (void)wait_front(ctx, cb_t3, 1);
+    begin();
+    matmul_init(cb_t2, cb_const, 0u);
+    mm(cb_t2, cb_const, 0, kMixOnes, 0);
+    mm(cb_t3, cb_const, 0, kMixOnes, 0);
+    load2(cb_t2, 0, cb_t3, 0);
+    copy_init(cb_inv);
+    cp(cb_inv, 0, 2);
+    cp(cb_inv, 1, 3);
+    SFPU(ft_tensix_math_ikr_sum_2_3());
+    SFPU(ft_tensix_math_ikr_coef_split());
+    commit2(ctx, cb_c0, cb_c1);
+    pop(cb_t2, 1);
+    pop(cb_t3, 1);
+    pop(cb_inv, 2);
+
+    /* 7. O_t = C . A_t. */
+    (void)wait_front(ctx, cb_c0, 1);
+    (void)wait_front(ctx, cb_c1, 1);
+    for (uint32_t t = 0; t < T; t++) {
+        begin();
+        matmul_init(cb_c0, cb_a, 0u);
+        mm(cb_c0, cb_a, 0, t, 0);
+        mm(cb_c0, cb_a, 0, T + t, 0);
+        mm(cb_c1, cb_a, 0, t, 0);
+        if (norm) {
+            SFPU(ft_tensix_math_ikx_split());
+            commit2(ctx, cb_o0, cb_o1);
+        } else {
+            SFPU(ft_tensix_math_ikr_rne());
+            commit1(ctx, cb_out);
+        }
+    }
+    pop(cb_c0, 1);
+    pop(cb_c1, 1);
+    pop(cb_a, 2u * T);
+
+    if (norm) {
+        /* 8. Z = sum_t O_t^2. */
+        (void)wait_front(ctx, cb_o0, T);
+        (void)wait_front(ctx, cb_o1, T);
+        begin();
+        copy_init(cb_const);
+        cp(cb_const, kMixZero, 0);
+        for (uint32_t t = 0; t < T; t++) {
+            copy_init(cb_o0);
+            cp(cb_o0, t, 1);
+            cp(cb_o1, t, 2);
+            SFPU(ft_tensix_math_ikr_sqacc());
+        }
+        SFPU(ft_tensix_math_ikx_split());
+        commit2(ctx, cb_t0, cb_t1);
+        /* 9. inv_j. */
+        (void)wait_front(ctx, cb_t0, 1);
+        (void)wait_front(ctx, cb_t1, 1);
+        begin();
+        matmul_init(cb_t0, cb_const, 0u);
+        mm(cb_t0, cb_const, 0, kMixOnes, 0);
+        mm(cb_t1, cb_const, 0, kMixOnes, 0);
+        inverse_rms(ctx, kMixEpsNorm);
+        pop(cb_t0, 1);
+        pop(cb_t1, 1);
+        /* 10. out_t = bf16((O_t inv) gamma_t). */
+        for (uint32_t t = 0; t < T; t++) {
+            (void)wait_front(ctx, cb_g, 3);
+            begin();
+            copy_init(cb_o0);
+            cp(cb_o0, t, 0);
+            cp(cb_o1, t, 1);
+            SFPU(ft_tensix_math_ikr_add());
+            load2(cb_inv, 0, cb_inv, 1);
+            SFPU(ft_tensix_math_ikr_mul());
+            load3(cb_g, 0, 1u);
+            SFPU(ft_tensix_math_ikr_mul());
+            SFPU(ft_tensix_math_ikr_rne());
+            commit1(ctx, cb_out);
+            pop(cb_g, 3);
+        }
+        pop(cb_inv, 2);
+        pop(cb_o0, T);
+        pop(cb_o1, T);
+    }
+    pop(cb_const, norm ? 16u : 13u);
+    return !ctx->aborting;
+}
+
+void kernel_main(void)
+{
+    ftq_context ctx;
+    bool running = true;
+
+    ftq_context_init(&ctx);
+    ftq_status_set(&ctx, kStateBoot);
+    if (!ftq_check_control(&ctx)) {
+        ftq_status_set(&ctx, kStateExit);
+        return;
+    }
+
+    /* Once, the matmul's source order (in0 -> SrcB, in1 -> SrcA), the packer for cb_out's format (all one). */
+    FT_TENSIX_UNPACK(ft_tensix_unpack_hw_configure_ab(
+        ft_cb_unpack_src_format[cb_a], ft_cb_unpack_src_format[cb_q], ft_cb_unpack_dst_format[cb_a],
+        ft_cb_unpack_dst_format[cb_q], ft_cb_unpack_tile_face_rows[cb_a], ft_cb_unpack_tile_face_rows[cb_q],
+        ft_cb_unpack_tile_num_faces[cb_a], ft_cb_unpack_tile_num_faces[cb_q], ft_tensix_cb(cb_a)->fifo_page_size,
+        ft_tensix_cb(cb_q)->fifo_page_size));
+    FT_TENSIX_MATH(ft_tensix_math_pack_sync_init());
+    FT_TENSIX_MATH(ft_tensix_math_hw_configure(ft_cb_unpack_dst_format[cb_a], ft_cb_unpack_dst_format[cb_q],
+                                               FT_CB_DST_ACCUM_FP32));
+    FT_TENSIX_PACK(ft_tensix_pack_hw_configure(ft_cb_pack_src_format[cb_out], ft_cb_pack_dst_format[cb_out],
+                                               ft_tensix_cb(cb_out)->fifo_page_size, ft_cb_pack_tile_num_faces[cb_out],
+                                               ft_cb_pack_partial_face[cb_out], 0 /* relu */, FT_CB_DST_ACCUM_FP32));
+    FT_TENSIX_PACK(ft_tensix_pack_init(ft_cb_pack_src_format[cb_out], ft_cb_pack_tile_face_rows[cb_out],
+                                       ft_cb_pack_tile_num_faces[cb_out], 1));
+    FT_TENSIX_PACK(ft_tensix_pack_dest_init());
+    matmul_init(cb_a, cb_q, 0u);
+
+    ctx.cursor = ctx.control[kFieldCompletedCount];
+    while (running) {
+        volatile FTQ_L1_PTR uint32_t *descriptor;
+        uint32_t opcode;
+
+        if (!ftq_wait_for_work(&ctx, kFieldHead))
+            break;
+        ctx.aborting = false;
+        ftq_status_set(&ctx, kStateExec);
+
+        descriptor = ftq_descriptor(&ctx);
+        opcode = descriptor[kDescOpcode];
+        ftq_status_opcode(&ctx, opcode);
+        if (opcode == kOpAttention) {
+            const fir_shape s = fir_decode(ftq_parameters(descriptor));
+
+            ftq_status_set(&ctx, kStateCbWaitFront);
+            if (!fir_shape_is_valid(&s))
+                ftq_abort(&ctx, kErrBadParameters);
+            else if (s.mode == kIrModeMix)
+                (void)compute_mix(&ctx, &s);
+            else
+                (void)compute_stream(&ctx, &s);
+            ftq_status_set(&ctx, kStateExec);
+            if (ctx.aborting)
+                running = false;
+        } else if (opcode == kOpStop) {
+            running = false;
+        }
+        if (!ctx.aborting)
+            ctx.cursor++;
+    }
+    ftq_status_set(&ctx, kStateExit);
+}
