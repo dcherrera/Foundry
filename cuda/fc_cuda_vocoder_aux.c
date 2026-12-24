@@ -1,7 +1,11 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
 /* Copyright (C) 2026 David (Corey) Herrera */
-/*
- * fc_cuda_vocoder_aux.c — launches for the vocoder table's remaining kernels
+/**
+ * @file   fc_cuda_vocoder_aux.c
+ * @status complete
+ * @issues None
+ * @todo   None
+ * @brief  launches for the vocoder table's remaining kernels
  * (cuda_kernels/vocoder_aux.cuh; fc_cuda_vocoder.h). Included by fc_cuda_vocoder.c.
  */
 
