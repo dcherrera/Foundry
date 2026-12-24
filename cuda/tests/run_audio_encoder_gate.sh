@@ -43,7 +43,7 @@ note "fc_cuda_ptx.h md5 $GREEN_MD5"
 # compared: nvcc 11.4 emits different PTX for attention.cu from run to run (three variants
 # seen on one box: register numbering and vector-load splits).
 if [ -n "${BASE_REF:-}" ]; then
-    changed=$(git diff --name-only "$BASE_REF" HEAD -- cuda_kernels | grep -vE '/(audio_encoder\.cu|encoder_[a-z_]+\.(cuh|h)|Makefile)$')
+    changed=$(git diff --name-only "$BASE_REF" HEAD -- cuda_kernels | grep -vE '/(audio_encoder\.cu|encoder_[a-z0-9_]+\.(cuh|h)|Makefile)$')
     [ -z "$changed" ] || fail "kernel sources outside the audio encoder changed: $changed"
     note "kernel sources changed since $BASE_REF: the audio encoder files only"
 fi
