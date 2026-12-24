@@ -1,7 +1,11 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
 /* Copyright (C) 2026 David (Corey) Herrera */
-/*
- * encoder_layer_norm.cuh — LayerNorm with weight and bias over rows (audio_encoder.cu)
+/**
+ * @file   encoder_layer_norm.cuh
+ * @status complete
+ * @issues None
+ * @todo   None
+ * @brief  LayerNorm with weight and bias over rows (audio_encoder.cu)
  *
  * y = (x - mean) / sqrt(var + eps) * g + b per row of n floats; one block of exactly
  * FC_LN_THREADS threads per row (grid.x = rows). Fixed order, so cuda/fc_encoder_ref.c

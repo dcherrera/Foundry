@@ -1,7 +1,11 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
 /* Copyright (C) 2026 David (Corey) Herrera */
-/*
- * fc_encoder_ref.c — C references of the audio encoder kernels, bit for bit
+/**
+ * @file   fc_encoder_ref.c
+ * @status complete
+ * @issues None
+ * @todo   None
+ * @brief  C references of the audio encoder kernels, bit for bit
  *
  * Each loop below walks the kernel's own order: per-thread partial sums and the halving
  * tree for LayerNorm, key order with the same online softmax for attention, and fmaf where

@@ -1,7 +1,11 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
 /* Copyright (C) 2026 David (Corey) Herrera */
-/*
- * fc_cuda_encoder.h — audio encoder kernels (cuda_kernels/audio_encoder.cu) and the
+/**
+ * @file   fc_cuda_encoder.h
+ * @status complete
+ * @issues None
+ * @todo   None
+ * @brief  audio encoder kernels (cuda_kernels/audio_encoder.cu) and the
  * linear-layer GEMMs they sit between. Included by fc_cuda.h.
  *
  * Every kernel here is bit-exact against its C reference (cuda/fc_encoder_ref.h). Buffers

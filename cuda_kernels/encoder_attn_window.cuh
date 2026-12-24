@@ -1,7 +1,11 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
 /* Copyright (C) 2026 David (Corey) Herrera */
-/*
- * encoder_attn_window.cuh — non-causal attention inside windows (audio_encoder.cu)
+/**
+ * @file   encoder_attn_window.cuh
+ * @status complete
+ * @issues None
+ * @todo   None
+ * @brief  non-causal attention inside windows (audio_encoder.cu)
  *
  * Window w covers rows [cu[w], cu[w+1]) of q, k, v (cu = cu_seqlens, device ints, n_win+1);
  * each query attends every key of its own window, no mask, no cross-window terms (the

@@ -1,7 +1,11 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
 /* Copyright (C) 2026 David (Corey) Herrera */
-/*
- * encoder_gelu_bias.cuh — GELU(erf), row bias add and their fusion (audio_encoder.cu)
+/**
+ * @file   encoder_gelu_bias.cuh
+ * @status complete
+ * @issues None
+ * @todo   None
+ * @brief  GELU(erf), row bias add and their fusion (audio_encoder.cu)
  *
  * fc_gelu_erf:          y[i] = gelu(x[i]) (encoder_math.h; y may alias x).
  * fc_bias_add_nx:       x[r][c] += bias[r % bias_rows][c] over rows x cols, in place.

@@ -1,7 +1,11 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
 /* Copyright (C) 2026 David (Corey) Herrera */
-/*
- * fc_encoder_ref.h — C references of the audio encoder kernels (cuda_kernels/audio_encoder.cu)
+/**
+ * @file   fc_encoder_ref.h
+ * @status complete
+ * @issues None
+ * @todo   None
+ * @brief  C references of the audio encoder kernels (cuda_kernels/audio_encoder.cu)
  *
  * Each function gives the bits its kernel gives (same operation order, same exp / erf from
  * cuda_kernels/encoder_math.h), so a test can demand equality, and a CPU backend can use

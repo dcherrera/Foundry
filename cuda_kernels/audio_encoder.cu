@@ -1,7 +1,11 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
 /* Copyright (C) 2026 David (Corey) Herrera */
-/*
- * audio_encoder.cu — kernels for a Whisper-style audio encoder (conv stem + windowed
+/**
+ * @file   audio_encoder.cu
+ * @status complete
+ * @issues None
+ * @todo   None
+ * @brief  kernels for a Whisper-style audio encoder (conv stem + windowed
  * bidirectional transformer): LayerNorm with bias, GELU (erf), row bias add, im2col for the
  * 3x3 stride-2 stem convs, and attention inside windows. One kernel per .cuh file.
  *

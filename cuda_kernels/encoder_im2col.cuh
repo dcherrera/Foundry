@@ -1,7 +1,11 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
 /* Copyright (C) 2026 David (Corey) Herrera */
-/*
- * encoder_im2col.cuh — im2col for a 3x3 stride-2 pad-1 conv2d (audio_encoder.cu)
+/**
+ * @file   encoder_im2col.cuh
+ * @status complete
+ * @issues None
+ * @todo   None
+ * @brief  im2col for a 3x3 stride-2 pad-1 conv2d (audio_encoder.cu)
  *
  * Input element (b, c, h, w) — PyTorch's NCHW meaning — sits at x[b*sb + c*sc + h*sh + w*sw]
  * (element strides), so the caller's layout is free. Output col is row-major [N][K] with

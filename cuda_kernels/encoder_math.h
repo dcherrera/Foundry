@@ -1,7 +1,11 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
 /* Copyright (C) 2026 David (Corey) Herrera */
-/*
- * encoder_math.h — deterministic exp, erf, erfc and GELU(erf), shared by the audio encoder
+/**
+ * @file   encoder_math.h
+ * @status complete
+ * @issues None
+ * @todo   None
+ * @brief  deterministic exp, erf, erfc and GELU(erf), shared by the audio encoder
  * kernels (audio_encoder.cu) and their C references (cuda/fc_encoder_ref.c)
  *
  * Library expf/erff differ between the CUDA math library and libm, so a kernel that calls
