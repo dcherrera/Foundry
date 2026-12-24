@@ -192,6 +192,13 @@ typedef cublasStatus_t (*pfn_cublasSgemv)(cublasHandle_t,
     const float *, const float *, int,
     const float *, int,
     const float *, float *, int);
+/* cublasSgemmEx: the type arguments are cudaDataType values (FC_GEMM_F32, FC_GEMM_F16). */
+typedef cublasStatus_t (*pfn_cublasSgemmEx)(cublasHandle_t,
+    cublasOperation_t, cublasOperation_t,
+    int, int, int,
+    const float *, const void *, int, int,
+    const void *, int, int,
+    const float *, void *, int, int);
 
 /* ================================================================
  * Process-global driver state
@@ -410,6 +417,7 @@ static pfn_cublasDestroy   p_cublasDestroy   = NULL;
 static pfn_cublasSetStream p_cublasSetStream = NULL;
 static pfn_cublasSgemm     p_cublasSgemm     = NULL;
 static pfn_cublasSgemv     p_cublasSgemv     = NULL;
+static pfn_cublasSgemmEx   p_cublasSgemmEx   = NULL;   /* optional */
 
 /* ================================================================
  * Per-device context (one per K80 die)
@@ -465,6 +473,7 @@ struct fc_cuda_ctx {
     CUmodule   mod_ple;     /* ple_engram.ptx */
     CUmodule   mod_qsa;     /* qsa_decode.ptx */
     CUmodule   mod_hc;      /* hyper_conn.ptx */
+    CUmodule   mod_enc;     /* audio_encoder.ptx (fc_cuda_encoder.c) */
 
     /* Kernel function handles (resolved from this context's modules) */
     CUfunction kern_add;
@@ -703,6 +712,9 @@ struct fc_cuda_ctx {
     CUfunction kern_hc_up_mix_t[4];     /* large batches: 8-token tiles, warp sums at once */
     CUfunction kern_hc_combine;
     CUfunction kern_hc_norm;
+    /* Audio encoder (audio_encoder.ptx, fc_cuda_encoder.c); NULL on an older PTX header. */
+    CUfunction kern_enc_ln_bias, kern_enc_gelu, kern_enc_bias_add, kern_enc_bias_gelu;
+    CUfunction kern_enc_im2col, kern_enc_attn_win;
 
     /* Lazily-allocated device scratch for fc_topk_logits_slots_ctx: the
      * fast path's chunk maxima and candidates, the fallback tree's two
@@ -909,6 +921,7 @@ static int fc_load_cublas_symbols(void)
     LOAD(cublasSgemv);
 
     #undef LOAD
+    p_cublasSgemmEx = (pfn_cublasSgemmEx)dlsym(_fc_libcublas, "cublasSgemmEx");
     return 0;
 }
 
@@ -1026,8 +1039,11 @@ static int fc_load_ptx_module(const char *ptx, CUmodule *mod,
 /* Load all three embedded PTX modules into ctx (ctx must be current).
  * Missing/empty modules are non-fatal — the affected kernels stay NULL
  * and their dispatch functions no-op, matching the original behavior. */
+static void fc_encoder_load_kernels(fc_cuda_ctx *ctx);   /* fc_cuda_encoder.c */
+
 static void fc_ctx_load_kernels(fc_cuda_ctx *ctx)
 {
+    fc_encoder_load_kernels(ctx);
     {
         const char *elem_names[] = { "fc_add", "fc_mul", "fc_silu" };
         CUfunction *elem_funcs[] = {
@@ -1690,6 +1706,7 @@ void fc_cuda_ctx_free(fc_cuda_ctx *ctx)
     if (ctx->mod_qsa  && p_cuModuleUnload) p_cuModuleUnload(ctx->mod_qsa);
     if (ctx->mod_qsa_pf  && p_cuModuleUnload) p_cuModuleUnload(ctx->mod_qsa_pf);
     if (ctx->mod_hc   && p_cuModuleUnload) p_cuModuleUnload(ctx->mod_hc);
+    if (ctx->mod_enc  && p_cuModuleUnload) p_cuModuleUnload(ctx->mod_enc);
 
     if (ctx->topk_scratch && p_cuMemFree)
         p_cuMemFree(ctx->topk_scratch);
@@ -9182,3 +9199,4 @@ int fc_qsa_attn_decode_kvt_ctx(fc_cuda_ctx *ctx, fc_buffer *q, fc_buffer *z,
 
 /* The decode megakernel's host side: part of this translation unit (see its header). */
 #include "cuda/fc_megak.c"
+#include "cuda/fc_cuda_encoder.c"
