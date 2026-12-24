@@ -12,7 +12,7 @@
  *
  * The builders lay host fp32 data out in the program's layouts (bf16 tiles in face order, `uint16_t` arrays of
  * FT_TT_OP_IKRES_TILE_VALUES a tile): a stream vector (dense, three pieces), the conv taps (dense, three pieces), the
- * queries (row-stacked hi / lo), gamma (row-stacked, three pieces), the constants operand.
+ * queries and gamma (dense, three pieces), the constants operand.
  */
 #ifndef FT_TT_OP_IKRES_H
 #define FT_TT_OP_IKRES_H
