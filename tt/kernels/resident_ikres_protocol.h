@@ -71,6 +71,7 @@ enum { kIrOrder = 14 };
 enum { kIrRed = 15 };
 enum { kIrRedNoLo = 1 };   /* MIX: the rows' lo pieces read as zero (A at bf16) */
 enum { kIrRedNoTap3 = 2 }; /* CONV: x's tap dropped */
+enum { kIrRedMask = 4 };   /* MIX: the mask of kIrMaxRows rows whatever nr (the stale rows past nr mixed in) */
 enum { kIrWords = 16 };
 
 enum { kIrMaxRows = 8, kIrMaxQueries = 4 };

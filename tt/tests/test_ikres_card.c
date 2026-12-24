@@ -376,9 +376,10 @@ static void add_case(const ft_tt_hardware_session *s)
 
     for (uint32_t i = 0; i < E; i++)
         g_vec[2][i] = 25.0f * uni(), g_vec[3][i] = 3.0f * uni();
+    rc = put_vector(s, 2); /* g_vec_tiles: vector 2's, then v's */
     ft_tt_op_ikres_build_vector(g_vec[3], T, g_vec_tiles);
-    rc = put_vector(s, 2) | dev_write(s, BANK_HIST, V_BASE, g_vec_tiles, sizeof(g_vec_tiles)) |
-         ft_tt_op_ikres_add_words(&c, 2u, 4u, &v, words);
+    rc |= dev_write(s, BANK_HIST, V_BASE, g_vec_tiles, sizeof(g_vec_tiles)) |
+          ft_tt_op_ikres_add_words(&c, 2u, 4u, &v, words);
     if (rc == FT_TT_OK)
         rc = run(s, words);
     if (rc == FT_TT_OK)
@@ -486,6 +487,11 @@ static void mix_case(const ft_tt_hardware_session *s, const char *label, uint32_
         same += got[j] == mod[j];
     }
     mean_ref /= nq * E, mean_model /= nq * E;
+    if (red & kIrRedMask) {
+        snprintf(text, sizeof text, "%s: the red is past 2^-8 of fp64", label);
+        ft_tt_test_check_fmt(text, rc == FT_TT_OK && err > 1.0 / 256.0, "max %.3g, rc=%d", err, rc);
+        return;
+    }
     if (red) {
         snprintf(text, sizeof text, "%s: the red is >= 4x farther from fp64 than the model", label);
         ft_tt_test_check_fmt(text, rc == FT_TT_OK && mean_ref >= 4.0 * mean_model, "mean-abs %.3g vs %.3g, rc=%d",
@@ -556,8 +562,10 @@ static void run_all(const ft_tt_hardware_session *s)
     mix_case(s, "MIX 4 rows, 4 queries", 4u, 4u, 0, 0u);
     mix_case(s, "MIX 6 rows, 1 query + norm", 6u, 1u, 1, 0u);
     mix_case(s, "MIX 2 rows, 1 query + norm", 2u, 1u, 1, 0u);
-    if (!g_model_only)
+    if (!g_model_only) {
         mix_case(s, "MIX red: the rows' lo zeroed", 6u, 1u, 1, kIrRedNoLo);
+        mix_case(s, "MIX red: no mask (stale rows mixed in)", 2u, 1u, 0, kIrRedMask);
+    }
 }
 
 int main(int argc, char **argv)

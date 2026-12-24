@@ -228,7 +228,7 @@ static bool read_mix(ftq_context *ctx, volatile FTQ_L1_PTR uint32_t *w, const fi
     const bool norm = (s->flags & kIrFlagNorm) != 0u;
 
     IKR_MARK(ctx, 0x20);
-    if (!read_consts(ctx, w, s->nr))
+    if (!read_consts(ctx, w, (s->red & kIrRedMask) ? (uint32_t)kIrMaxRows : s->nr))
         return false;
     IKR_MARK(ctx, 0x21);
     if (!assemble_rows(ctx, w, s) || !read_pages(ctx, CB_Q, w[kIrACoord], w[kIrABase], 2u * T))
