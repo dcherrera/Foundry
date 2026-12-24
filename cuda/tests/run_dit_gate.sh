@@ -31,6 +31,7 @@ cd "$FOUNDRY" || fail cd
 [ -f "$OUT/base_header.h" ] || cp cuda/fc_cuda_ptx.h "$OUT/base_header.h"
 
 TESTS="cuda/tests/test_audio_encoder cuda/tests/test_dit_ops cuda/tests/test_dit_gemm cuda/tests/test_dit_attn"
+NEW="AUDIO_ENCODER DIT_OPS"   # the modules this gate rebuilds
 # Rebuild the named .ptx files (extra nvcc flags in $1), the embedded header and the GPU tests.
 build() {
     local flags=$1; shift
@@ -65,9 +66,9 @@ else
         >> "$OUT/summary.txt"
     fail "other modules' PTX changed"
 fi
-# The header to commit: the base header's other modules as they are, plus the new blocks.
-{ sed '/^#endif \/\* FC_CUDA_PTX_H \*\//d' "$OUT/base_without_new.h"
-  awk '/^#define FC_PTX_HAVE_AUDIO_ENCODER/{on=1} on' cuda/fc_cuda_ptx.h; } > "$OUT/fc_cuda_ptx.commit.h"
+# The header to commit: the base header's other modules as they are, the new blocks in place.
+bash cuda/tests/ptx_header_assemble.sh "$OUT/base_header.h" cuda/fc_cuda_ptx.h "$NEW" \
+    > "$OUT/fc_cuda_ptx.commit.h" || fail "assemble the commit header"
 note "commit header md5 $(md5sum "$OUT/fc_cuda_ptx.commit.h" | cut -d' ' -f1)"
 for m in audio_encoder dit_ops; do
     "$CUDA/bin/ptxas" -arch=sm_37 -v -o "$OUT/$m.cubin" "cuda_kernels/$m.ptx" > "$OUT/ptxas_$m.txt" 2>&1 ||
@@ -117,9 +118,9 @@ note "restored header matches (up to nvcc register numbering)"
 rrc=$?
 note "red test_dit_gemm red rc=$rrc"
 [ "$rrc" = 1 ] || fail "test_dit_gemm red did not fail"
-# The new header blocks, gzip + base64, for the commit (the rest is the base header).
+# The new header blocks, gzip + base64, for the commit (ptx_header_assemble.sh <base> <them>).
 echo "--- new header blocks (gzip, base64) ---"
-awk '/^#define FC_PTX_HAVE_AUDIO_ENCODER/{on=1} on' "$OUT/fc_cuda_ptx.commit.h" | gzip -9 | base64 -w0
+bash cuda/tests/ptx_header_assemble.sh --blocks "$OUT/fc_cuda_ptx.commit.h" "$NEW" | gzip -9 | base64 -w0
 echo
 echo "--- end ---"
 echo DONE > "$OUT/DONE"
