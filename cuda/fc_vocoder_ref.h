@@ -14,8 +14,9 @@
  * Shapes and parameters: cuda_kernels/vocoder_shapes.h. Compile with -fno-fast-math
  * -ffp-contract=off (the sources refuse a fast-math build).
  *   fc_vocoder_ref.c      conv1d, conv_transpose1d, instance_norm_adain, snake, leaky_relu,
- *                         mish, cfg_combine
+ *                         mish, cfg_combine, instance_norm_gb
  *   fc_vocoder_ref_seq.c  lstm_seq, sinegen, stft_small, istft_small, attn_relpos
+ *   fc_vocoder_ref_aux.c  act, axpbz, layer_norm_cf, transpose, pad_reflect, upsample_nearest
  */
 #ifndef FC_VOCODER_REF_H
 #define FC_VOCODER_REF_H
@@ -42,6 +43,24 @@ void fc_ref_instance_norm_adain(const float *x, float *y, int B, int C, int T,
                                 const float *in_w, const float *in_b, const float *style,
                                 int style_ld, float eps, int act, const float *act_alpha,
                                 float act_slope);
+
+/* Instance norm (the statistics above), then y = fmaf(gamma[b*ld + c], tn, beta[b*ld + c])
+ * (gamma NULL: 1, beta NULL: 0; gamma is the caller's 1 + AdaIN gamma). y may be x. */
+void fc_ref_instance_norm_gb(const float *x, float *y, int B, int C, int T, const float *gamma,
+                             const float *beta, int ld, float eps);
+
+/* fc_vocoder_ref_aux.c (cuda_kernels/vocoder_aux.cuh) */
+float fc_ref_act1(float v, int act, float param);   /* FC_VA_* */
+void fc_ref_act(const float *x, float *y, size_t n, int act, float param);
+/* y = a x + b z (z NULL: a x + b; x NULL: y = b), products and the sum each rounded. */
+void fc_ref_axpbz(const float *x, const float *z, float *y, size_t n, float a, float b);
+/* Per (b, t) over c ascending: mean, var (fmaf), inv = 1 / sqrt(var + eps), y = fmaf(gamma[c],
+ * (x - mean) inv, beta[c]); x, y [B][C][T]; gamma / beta NULL: 1 / 0. */
+void fc_ref_layer_norm_cf(const float *x, float *y, const float *gamma, const float *beta,
+                          int B, int C, int T, float eps);
+void fc_ref_transpose(const float *x, float *y, int batch, int rows, int cols);
+void fc_ref_pad_reflect(const float *x, float *y, int rows, int T, int left, int right);
+void fc_ref_upsample_nearest(const float *x, float *y, int rows, int T, int factor);
 
 /* Snake on a strided view (fc_snake_shape); y uses the same strides; y may be x. */
 void fc_ref_snake(const float *x, float *y, const float *alpha, const float *beta,

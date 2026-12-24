@@ -201,7 +201,7 @@ safetensors/safetensors.o: safetensors/safetensors.c safetensors/safetensors.h
 	$(CC) $(CFLAGS) -c $< -o $@
 
 # Test targets
-test: test-progress test-tensor test-tokenizer test-safetensors test-lora test-rfa-train test-rfa-parallel test-data test-quantization test-export test-attention test-turboquant test-distributed test-eval test-optim test-hdc test-hybridmem test-threadpool test-rwkvx test-barswap test-pth test-q2-0-half-round test-encoder-math test-encoder-ref test-dit-audio-ref test-ingot test-vocoder-math test-vocoder-ref
+test: test-progress test-tensor test-tokenizer test-safetensors test-lora test-rfa-train test-rfa-parallel test-data test-quantization test-export test-attention test-turboquant test-distributed test-eval test-optim test-hdc test-hybridmem test-threadpool test-rwkvx test-barswap test-pth test-q2-0-half-round test-encoder-math test-encoder-ref test-dit-audio-ref test-ingot test-vocoder-math test-vocoder-ref test-vocoder-aux-ref
 
 # Ingot: exact BF16 weight compression (own Makefile, strict warnings)
 test-ingot:
@@ -245,13 +245,19 @@ test-vocoder-math: cuda/tests/test_vocoder_math
 cuda/tests/test_vocoder_math: cuda/tests/test_vocoder_math.c cuda_kernels/vocoder_math.h cuda_kernels/encoder_math.h
 	$(CC) $(ENC_REF_CFLAGS) -o $@ $< -lm
 
-VOC_REF_SRC = cuda/fc_vocoder_ref.c cuda/fc_vocoder_ref_seq.c
+VOC_REF_SRC = cuda/fc_vocoder_ref.c cuda/fc_vocoder_ref_seq.c cuda/fc_vocoder_ref_aux.c
 VOC_REF_DEPS = $(VOC_REF_SRC) cuda/fc_vocoder_ref.h cuda_kernels/vocoder_math.h cuda_kernels/encoder_math.h
 test-vocoder-ref: cuda/tests/test_vocoder_ref
 	./cuda/tests/test_vocoder_ref
 
 cuda/tests/test_vocoder_ref: cuda/tests/test_vocoder_ref.c $(VOC_REF_DEPS)
 	$(CC) $(ENC_REF_CFLAGS) -o $@ cuda/tests/test_vocoder_ref.c $(VOC_REF_SRC) -lm
+
+test-vocoder-aux-ref: cuda/tests/test_vocoder_aux_ref
+	./cuda/tests/test_vocoder_aux_ref
+
+cuda/tests/test_vocoder_aux_ref: cuda/tests/test_vocoder_aux_ref.c $(VOC_REF_DEPS) cuda_kernels/vocoder_shapes.h
+	$(CC) $(ENC_REF_CFLAGS) -o $@ cuda/tests/test_vocoder_aux_ref.c $(VOC_REF_SRC) -lm
 
 test-progress: progress/tests/test_progress
 	./progress/tests/test_progress
@@ -614,7 +620,7 @@ endif
 ifdef USE_CUDA
 cuda: cuda/fc_cuda.o
 
-cuda/fc_cuda.o: cuda/fc_cuda.c cuda/fc_cuda.h cuda/fc_cuda_ptx.h cuda/fc_megak.c cuda/fc_megak.h cuda/fc_cuda_encoder.c cuda/fc_cuda_encoder.h cuda/fc_cuda_dit_audio.c cuda/fc_cuda_dit_audio.h cuda/fc_conv1d_len.h cuda_kernels/megak_abi.h cuda_kernels/megak_reg.h cuda/fc_cuda_vocoder.c cuda/fc_cuda_vocoder_seq.c cuda/fc_cuda_vocoder.h cuda_kernels/vocoder_shapes.h
+cuda/fc_cuda.o: cuda/fc_cuda.c cuda/fc_cuda.h cuda/fc_cuda_ptx.h cuda/fc_megak.c cuda/fc_megak.h cuda/fc_cuda_encoder.c cuda/fc_cuda_encoder.h cuda/fc_cuda_dit_audio.c cuda/fc_cuda_dit_audio.h cuda/fc_conv1d_len.h cuda_kernels/megak_abi.h cuda_kernels/megak_reg.h cuda/fc_cuda_vocoder.c cuda/fc_cuda_vocoder_seq.c cuda/fc_cuda_vocoder.h cuda_kernels/vocoder_shapes.h cuda/fc_cuda_vocoder_aux.c
 	$(CC) $(CFLAGS) -c $< -o $@
 
 test-cuda: cuda/tests/test_cuda
@@ -846,15 +852,18 @@ cuda/tests/test_dit_audio: cuda/tests/test_dit_audio.c cuda/fc_cuda.c cuda/fc_cu
 	$(CC) $(CFLAGS) -fno-fast-math -ffp-contract=off -o $@ cuda/tests/test_dit_audio.c cuda/fc_cuda.c cuda/fc_dit_audio_ref.c -lm -ldl
 # Vocoder (TTS) kernels (vocoder_ops.cu) vs their C references bit for bit at Kokoro /
 # Chatterbox shapes, with times (ONE K80 die). Own flags as above.
-VOC_GPU_DEPS = cuda/fc_cuda.c cuda/fc_cuda.h cuda/fc_cuda_ptx.h cuda/fc_cuda_vocoder.c cuda/fc_cuda_vocoder_seq.c cuda/fc_cuda_vocoder.h cuda/tests/vocoder_gpu_util.h $(VOC_REF_DEPS) cuda_kernels/vocoder_shapes.h
-test-vocoder-ops: cuda/tests/test_vocoder_ops cuda/tests/test_vocoder_seq
-	./cuda/tests/test_vocoder_ops && ./cuda/tests/test_vocoder_seq
+VOC_GPU_DEPS = cuda/fc_cuda.c cuda/fc_cuda.h cuda/fc_cuda_ptx.h cuda/fc_cuda_vocoder.c cuda/fc_cuda_vocoder_seq.c cuda/fc_cuda_vocoder_aux.c cuda/fc_cuda_vocoder.h cuda/tests/vocoder_gpu_util.h $(VOC_REF_DEPS) cuda_kernels/vocoder_shapes.h
+test-vocoder-ops: cuda/tests/test_vocoder_ops cuda/tests/test_vocoder_seq cuda/tests/test_vocoder_aux
+	./cuda/tests/test_vocoder_ops && ./cuda/tests/test_vocoder_seq && ./cuda/tests/test_vocoder_aux
 
 cuda/tests/test_vocoder_ops: cuda/tests/test_vocoder_ops.c $(VOC_GPU_DEPS)
 	$(CC) $(CFLAGS) -fno-fast-math -ffp-contract=off -o $@ cuda/tests/test_vocoder_ops.c cuda/fc_cuda.c $(VOC_REF_SRC) -lm -ldl
 
 cuda/tests/test_vocoder_seq: cuda/tests/test_vocoder_seq.c $(VOC_GPU_DEPS)
 	$(CC) $(CFLAGS) -fno-fast-math -ffp-contract=off -o $@ cuda/tests/test_vocoder_seq.c cuda/fc_cuda.c $(VOC_REF_SRC) -lm -ldl
+
+cuda/tests/test_vocoder_aux: cuda/tests/test_vocoder_aux.c $(VOC_GPU_DEPS)
+	$(CC) $(CFLAGS) -fno-fast-math -ffp-contract=off -o $@ cuda/tests/test_vocoder_aux.c cuda/fc_cuda.c $(VOC_REF_SRC) -lm -ldl
 
 # The HC Q8_0 lanes layout (fc_hc_q8l_pack) read back as the kernels read it (host only, no device).
 test-hc-q8l-pack: cuda/tests/test_hc_q8l_pack
@@ -1324,4 +1333,4 @@ compare-test: bin/compare_helper
 compare-test-quick: bin/compare_helper
 	cd tensor/testing_suite && python3 run_all.py --quick
 
-.PHONY: bench-dispatch all clean test test-progress test-tensor test-tokenizer test-safetensors test-lora test-data test-byte-data test-quantization test-export test-attention test-turboquant validate-turboquant test-distributed test-eval test-optim test-hdc test-hybridmem test-threadpool test-rwkvx test-rfa-train test-rfa-parallel test-barswap test-pth test-swarm test-metal test-cuda test-cuda-multi test-tt test-ingot test-encoder-math test-encoder-ref test-audio-encoder test-attn-flash-hd test-dit-audio-ref test-dit-audio vram-persist compute-persist xcard-persist roundrobin-persist gpu-switch-probe worker-switch gpu-owner examples train bench-hybridmem rwkvx-generate rfa-generate rfa-train rfa-lora-merge quantize-model pth-convert swarm swarm-bin compare-helper compare-test compare-test-quick $(MODULES) test-vocoder-math test-vocoder-ref test-vocoder-ops
+.PHONY: bench-dispatch all clean test test-progress test-tensor test-tokenizer test-safetensors test-lora test-data test-byte-data test-quantization test-export test-attention test-turboquant validate-turboquant test-distributed test-eval test-optim test-hdc test-hybridmem test-threadpool test-rwkvx test-rfa-train test-rfa-parallel test-barswap test-pth test-swarm test-metal test-cuda test-cuda-multi test-tt test-ingot test-encoder-math test-encoder-ref test-audio-encoder test-attn-flash-hd test-dit-audio-ref test-dit-audio vram-persist compute-persist xcard-persist roundrobin-persist gpu-switch-probe worker-switch gpu-owner examples train bench-hybridmem rwkvx-generate rfa-generate rfa-train rfa-lora-merge quantize-model pth-convert swarm swarm-bin compare-helper compare-test compare-test-quick $(MODULES) test-vocoder-math test-vocoder-ref test-vocoder-ops test-vocoder-aux-ref
