@@ -6,7 +6,8 @@
  * a batched transpose, reflection padding and nearest upsampling along time
  *
  * fc_voc_act: one thread per element; FC_VA_* (fc_vocoder_shapes.h); y may be x.
- * fc_voc_axpbz: y = a x + b z (z NULL: a x + b), each product and the sum rounded.
+ * fc_voc_axpbz: y = a x + b z (z NULL: a x + b; x NULL: y = b, a fill), each product and the
+ *   sum rounded.
  * fc_layer_norm_cf: x [B][C][T], one thread per (b, t) column: sum over c ascending, mean =
  *   sum / C; var = sum of fma(d, d, acc) / C; inv = 1 / sqrt(var + eps); y = fma(gamma[c],
  *   (x - mean) * inv, beta[c]) (gamma NULL: 1, beta NULL: 0). y may be x.
@@ -54,9 +55,9 @@ __global__ void fc_voc_axpbz(const float *x, const float *z, float *y, int n, fl
     if (i >= n)
         return;
 #if FC_VOC_RED == 13
-    y[i] = z ? __fmaf_rn(a, x[i], __fmul_rn(b, z[i])) : __fmaf_rn(a, x[i], b);   /* red: fma */
+    y[i] = !x ? b : z ? __fmaf_rn(a, x[i], __fmul_rn(b, z[i])) : __fmaf_rn(a, x[i], b);   /* red */
 #else
-    y[i] = __fadd_rn(__fmul_rn(a, x[i]), z ? __fmul_rn(b, z[i]) : b);
+    y[i] = !x ? b : __fadd_rn(__fmul_rn(a, x[i]), z ? __fmul_rn(b, z[i]) : b);
 #endif
 }
 
