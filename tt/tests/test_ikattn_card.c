@@ -544,7 +544,8 @@ static void compare_variants(const char *label, const problem *p)
         {"model", 0u}, {"+lolo", FT_IKM_LOLO}, {"-ql", FT_IKM_NO_QL}, {"-kl", FT_IKM_NO_KL}, {"-vl", FT_IKM_NO_VL},
         {"-pl", FT_IKM_NO_PL}, {"-sl", FT_IKM_NO_SL}, {"-rl", FT_IKM_NO_RL}, {"-bl", FT_IKM_NO_BL},
         {"-sinkl", FT_IKM_NO_SINKL}, {"-cl", FT_IKM_NO_CL}, {"wide", FT_IKM_WIDE}, {"trunc", FT_IKM_TRUNC_LO},
-        {"expf", FT_IKM_EXPF}, {"wide+trunc", FT_IKM_WIDE | FT_IKM_TRUNC_LO}};
+        {"expf", FT_IKM_EXPF}, {"wide+trunc", FT_IKM_WIDE | FT_IKM_TRUNC_LO}, {"racc", FT_IKM_RACC},
+        {"rprod", FT_IKM_RPROD}, {"tacc", FT_IKM_TACC}};
     const size_t n = GROUP * HEAD_DIM;
     const char *dir = getenv("FT_TT_IKATTN_CARD");
     char path[512];
@@ -552,6 +553,8 @@ static void compare_variants(const char *label, const problem *p)
 
     if (!dir)
         return;
+    if (getenv("FT_TT_IKATTN_ACC_BITS"))
+        ft_ikm_acc_bits = (unsigned)strtoul(getenv("FT_TT_IKATTN_ACC_BITS"), NULL, 10);
     shape_path(dir, path, sizeof path);
     f = fopen(path, "rb");
     if (!f || fread(g_actual, sizeof(float), n, f) != n) {

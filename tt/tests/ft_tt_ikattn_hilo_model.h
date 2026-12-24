@@ -47,6 +47,9 @@
 #define FT_IKM_NO_CL    1024u /* c's lo */
 #define FT_IKM_TRUNC_LO 2048u /* the lo halves truncated, not rounded (a truncating packer) */
 #define FT_IKM_EXPF     4096u /* libm expf for P instead of the SFPU exp */
+#define FT_IKM_RACC     8192u /* every FPU add rounded to ft_ikm_acc_bits of mantissa (nearest) */
+#define FT_IKM_RPROD    16384u /* every FPU product rounded to ft_ikm_acc_bits of mantissa (nearest) */
+#define FT_IKM_TACC     32768u /* every FPU add truncated to ft_ikm_acc_bits of mantissa */
 
 typedef struct {
     const float *q;        /**< [hd], unscaled */
@@ -95,6 +98,21 @@ static inline float ft_ikm_recip(float a)
 }
 
 static unsigned ft_ikm_variant; /* the FT_IKM_* bits the next ft_ikm_hilo_x applies to its splits */
+static unsigned ft_ikm_acc_bits = 23u; /* FT_IKM_RACC / RPROD / TACC: mantissa bits kept (23: fp32) */
+
+/** x with ft_ikm_acc_bits of mantissa: nearest-even, or truncated. */
+static inline float ft_ikm_keep(float x, bool trunc)
+{
+    const unsigned drop = 23u - ft_ikm_acc_bits;
+    uint32_t u = ft_inksw_model_bits(x), mask;
+
+    if (drop == 0u || (u & 0x7F800000u) == 0x7F800000u)
+        return x;
+    mask = (1u << drop) - 1u;
+    if (!trunc)
+        u += (mask >> 1) + ((u >> drop) & 1u);
+    return ft_inksw_model_float(u & ~mask);
+}
 
 static inline float ft_ikm_trunc(float x)
 {
@@ -118,8 +136,15 @@ static inline float ft_ikm_pass(float acc, const float *a, size_t sa, const floa
             t += (double)a[i * sa] * (double)b[i * sb];
         return acc + (float)t;
     }
-    for (uint32_t i = 0; i < n; i++)
-        acc += a[i * sa] * b[i * sb];
+    for (uint32_t i = 0; i < n; i++) {
+        float p = a[i * sa] * b[i * sb];
+
+        if (ft_ikm_variant & FT_IKM_RPROD)
+            p = ft_ikm_keep(p, false);
+        acc += p;
+        if (ft_ikm_variant & (FT_IKM_RACC | FT_IKM_TACC))
+            acc = ft_ikm_keep(acc, (ft_ikm_variant & FT_IKM_TACC) != 0u);
+    }
     return acc;
 }
 
