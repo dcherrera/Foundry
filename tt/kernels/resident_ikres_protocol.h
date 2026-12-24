@@ -30,6 +30,8 @@
 //       byte 0 (with kIrFlagResidual), out the pool vector of word 6 byte 1. The reader then writes x over the oldest
 //       history row (word 14 byte 0): the caller rotates the order.
 // ADD   out = cur + v: v a dense h3 vector (word 8 / 9), cur / out as CONV.
+// Every circular buffer takes one block a descriptor (or a block size that divides it), so no block straddles a CB's
+// end (the unpacker's tile indices do not wrap).
 // MIX   out_j = sum_r c_jr x_r over the pool vectors of words 6-7 (nr rows, word 0 byte 3), j < nq (byte 2):
 //       G = A . A^T and D = Q . A^T over the strip tiles (A the rows row-stacked at hi / lo, Q the queries), inv_r =
 //       rsqrt(G_rr / E + eps_mix), s = D inv / sqrt(E) (+ the mask past nr), p = exp(s - rowmax), c = p inv / sum p,
@@ -89,6 +91,11 @@ enum { kIrScalarCount = 5 };
 enum { kIrConstTiles = kIrConstScalars + 3 * kIrScalarCount };
 
 static inline uint32_t kIrConstScalarTile(uint32_t scalar) { return (uint32_t)kIrConstScalars + 3u * scalar; }
+
+/** CB_CONST's pages, every descriptor: ONES, ZERO, IDENT, the descriptor's MASK, then the scalars' pieces in order. */
+enum { kIrConstPushed = 4 + 3 * kIrScalarCount };
+enum { kIrCbOnes = 0, kIrCbZero = 1, kIrCbIdent = 2, kIrCbMask = 3, kIrCbScalars = 4 };
+static inline uint32_t kIrCbScalar(uint32_t scalar) { return (uint32_t)kIrCbScalars + 3u * scalar; }
 
 typedef struct {
     uint32_t mode, flags, nq, nr, strip_tiles, dense_tiles, red, self_x, self_y;

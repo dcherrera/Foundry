@@ -77,21 +77,52 @@ static bool read_pages(ftq_context *ctx, uint32_t cb, uint32_t coord, uint32_t a
     return true;
 }
 
-/** The constants operand's tiles `first` .. `first + n - 1` onto the back of CB_CONST. */
-static bool read_consts(ftq_context *ctx, volatile FTQ_L1_PTR uint32_t *w, uint32_t first, uint32_t n)
+/** CB_CONST, the same kIrConstPushed pages every descriptor (resident_ikres_protocol.h §4): ONES, ZERO, IDENT, the
+ *  mask of `nr` rows, then the five scalars' pieces. One block the size of the CB, so it never straddles its end. */
+static bool read_consts(ftq_context *ctx, volatile FTQ_L1_PTR uint32_t *w, uint32_t nr)
 {
-    return read_pages(ctx, CB_CONST, w[kIrConstCoord], w[kIrConstBase] + first * TILE_BYTES, n);
+    const uint32_t base = w[kIrConstBase], coord = w[kIrConstCoord];
+    uint32_t to;
+
+    if (!ftq_cb_reserve_back_stoppable(ctx, (int32_t)CB_CONST, (int32_t)kIrConstPushed, WAIT_MODE))
+        return false;
+    to = ft_tensix_cb_write_pointer(CB_CONST);
+    ft_tensix_noc_read(at(coord, base + kIrConstOnes * TILE_BYTES), to, 3u * TILE_BYTES);
+    ft_tensix_noc_read(at(coord, base + (kIrConstMask + nr - 1u) * TILE_BYTES), to + 3u * TILE_BYTES, TILE_BYTES);
+    ft_tensix_noc_read(at(coord, base + kIrConstScalars * TILE_BYTES), to + 4u * TILE_BYTES,
+                       3u * kIrScalarCount * TILE_BYTES);
+    ft_tensix_noc_read_barrier();
+    ft_tensix_cb_push_back(CB_CONST, (int32_t)kIrConstPushed);
+    return true;
 }
 
-/** Row 0 of the strip's tiles gathered into `dense` dense tiles at L1 `to` (rows past the strip zero). */
+/** 32 bytes L1 to L1 by the RISC-V. */
+static void copy_half_row(uint32_t from, uint32_t to)
+{
+    volatile uint32_t *d = (volatile uint32_t *)(uintptr_t)to;
+    const volatile uint32_t *f = (const volatile uint32_t *)(uintptr_t)from;
+
+    for (uint32_t i = 0; i < HALF_ROW / 4u; i++)
+        d[i] = f[i];
+}
+
+/** Row 0 of the strip's tiles gathered into `dense` dense tiles at L1 `to` (rows past the strip zero): each tile's two
+ *  row-0 halves read as the 64-byte lines they open (DRAM reads stay 64-byte aligned and sized) into CB_STAGE, then
+ *  copied into their dense rows. */
 static void gather_dense(const fir_shape *s, uint32_t coord, uint32_t strip, uint32_t to)
 {
-    zero_words(to, s->dense_tiles * TILE_BYTES);
+    const uint32_t stage = ft_tensix_cb_write_pointer(CB_STAGE);
+
     for (uint32_t t = 0; t < s->strip_tiles; t++)
         for (uint32_t half = 0; half < 2u; half++)
             ft_tensix_noc_read(at(coord, strip + t * TILE_BYTES + fir_row_offset(0u, half)),
-                               to + (t / 32u) * TILE_BYTES + fir_row_offset(t % 32u, half), HALF_ROW);
+                               stage + (2u * t + half) * 2u * HALF_ROW, 2u * HALF_ROW);
+    zero_words(to, s->dense_tiles * TILE_BYTES);
     ft_tensix_noc_read_barrier();
+    for (uint32_t t = 0; t < s->strip_tiles; t++)
+        for (uint32_t half = 0; half < 2u; half++)
+            copy_half_row(stage + (2u * t + half) * 2u * HALF_ROW,
+                          to + (t / 32u) * TILE_BYTES + fir_row_offset(t % 32u, half));
 }
 
 /** The pool vector `v`'s byte address. */
@@ -118,15 +149,14 @@ static bool write_vector(ftq_context *ctx, volatile FTQ_L1_PTR uint32_t *w, cons
     return true;
 }
 
-/** CONV / ADD (resident_ikres_protocol.h §2). CB_CONST: ZERO, then CONV's conv_scale (h, m, l). */
+/** CONV / ADD (resident_ikres_protocol.h §2). */
 static bool read_stream(ftq_context *ctx, volatile FTQ_L1_PTR uint32_t *w, const fir_shape *s)
 {
     const uint32_t vt = kIrVectorTiles(s->dense_tiles), cur = w[kIrRows] & 0xFFu, out = (w[kIrRows] >> 8) & 0xFFu;
     const bool conv = s->mode == kIrModeConv;
 
     IKR_MARK(ctx, 1);
-    if (!read_consts(ctx, w, kIrConstZero, 1u) ||
-        (conv && !read_consts(ctx, w, kIrConstScalarTile(kIrScalarConv), 3u)))
+    if (!read_consts(ctx, w, 1u))
         return false;
     IKR_MARK(ctx, 2);
     if (conv) {
@@ -150,7 +180,7 @@ static bool read_stream(ftq_context *ctx, volatile FTQ_L1_PTR uint32_t *w, const
         IKR_MARK(ctx, 3);
         if (!read_pages(ctx, CB_W, w[kIrBCoord], w[kIrBBase], 12u * dt))
             return false;
-    } else if (!read_pages(ctx, CB_W, w[kIrACoord], w[kIrABase], vt)) {
+    } else if (!read_pages(ctx, CB_H, w[kIrACoord], w[kIrABase], vt)) { /* ADD's v: CB_H's 3 x dense pages */
         return false;
     }
     IKR_MARK(ctx, 4);
@@ -161,7 +191,7 @@ static bool read_stream(ftq_context *ctx, volatile FTQ_L1_PTR uint32_t *w, const
 }
 
 /** CB_A: the rows row-stacked, hi tiles then lo (the vectors' h and m pieces): each row's two pieces read whole into
- *  CB_STAGE (64-byte aligned DRAM reads), then every dense line copied L1 to L1 into its row. */
+ *  CB_STAGE, then every dense line copied into its row by the RISC-V. */
 static bool assemble_rows(ftq_context *ctx, volatile FTQ_L1_PTR uint32_t *w, const fir_shape *s)
 {
     const uint32_t T = s->strip_tiles, dt = s->dense_tiles;
@@ -184,28 +214,21 @@ static bool assemble_rows(ftq_context *ctx, volatile FTQ_L1_PTR uint32_t *w, con
 
             for (uint32_t t = 0; t < T; t++)
                 for (uint32_t half = 0; half < 2u; half++)
-                    ft_tensix_noc_read(ft_tensix_noc_address(s->self_x, s->self_y,
-                                                             v + (t / 32u) * TILE_BYTES + fir_row_offset(t % 32u, half)),
-                                       ft_tensix_cb_write_pointer(CB_A) + (p * T + t) * TILE_BYTES +
-                                           fir_row_offset(r, half),
-                                       HALF_ROW);
+                    copy_half_row(v + (t / 32u) * TILE_BYTES + fir_row_offset(t % 32u, half),
+                                  ft_tensix_cb_write_pointer(CB_A) + (p * T + t) * TILE_BYTES + fir_row_offset(r, half));
         }
-    ft_tensix_noc_read_barrier();
     ft_tensix_cb_push_back(CB_A, (int32_t)(2u * T));
     return true;
 }
 
-/** MIX (resident_ikres_protocol.h §2). CB_CONST: ONES, ZERO, IDENT, MASK_nr, 1/E, 1/sqrt(E), eps_mix (h, m, l each),
- *  and with the norm eps_norm. */
+/** MIX (resident_ikres_protocol.h §2). */
 static bool read_mix(ftq_context *ctx, volatile FTQ_L1_PTR uint32_t *w, const fir_shape *s)
 {
     const uint32_t T = s->strip_tiles;
     const bool norm = (s->flags & kIrFlagNorm) != 0u;
 
     IKR_MARK(ctx, 0x20);
-    if (!read_consts(ctx, w, kIrConstOnes, 3u) || !read_consts(ctx, w, kIrConstMask + s->nr - 1u, 1u) ||
-        !read_consts(ctx, w, kIrConstScalarTile(kIrScalarInvE), 9u) ||
-        (norm && !read_consts(ctx, w, kIrConstScalarTile(kIrScalarEpsNorm), 3u)))
+    if (!read_consts(ctx, w, s->nr))
         return false;
     IKR_MARK(ctx, 0x21);
     if (!assemble_rows(ctx, w, s) || !read_pages(ctx, CB_Q, w[kIrACoord], w[kIrABase], 2u * T))

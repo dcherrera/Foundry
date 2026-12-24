@@ -48,10 +48,10 @@ static void page_counts(const ft_tt_op_ikres_residency *r, uint32_t pages[FT_TT_
     const uint32_t T = r->strip_tiles, dt = ft_tt_op_ikres_dense_tiles(T);
 
     /* by position in cb_index */
-    pages[0] = 16u;                                /* const: the most a mode reads (MIX + norm) */
+    pages[0] = (uint32_t)kIrConstPushed;           /* const: one block a descriptor */
     pages[1] = dt;                                 /* x */
-    pages[2] = 3u * dt;                            /* history */
-    pages[3] = 12u * dt;                           /* taps (ADD: v) */
+    pages[2] = 3u * dt;                            /* history (ADD: v) */
+    pages[3] = 12u * dt;                           /* taps */
     pages[4] = 3u * dt;                            /* cur */
     pages[5] = 2u * T;                             /* A */
     pages[6] = 2u * T;                             /* Q */
@@ -60,7 +60,7 @@ static void page_counts(const ft_tt_op_ikres_residency *r, uint32_t pages[FT_TT_
     pages[12] = 4u;                                /* 12 inv: hi, lo */
     pages[13] = 2u;                                /* 14 c0 */
     pages[14] = 2u * dt * FT_TT_OP_IKRES_MAX_ROWS; /* 15 stage */
-    pages[15] = 4u;                                /* 16 out */
+    pages[15] = 6u;                                /* 16 out: CONV / ADD's blocks of 3, MIX's of 1 */
     pages[16] = 2u;                                /* 17 c1 */
     pages[17] = 2u;                                /* 18 max */
     pages[18] = pages[19] = T;                     /* 19 / 20 O hi / lo */

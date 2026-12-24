@@ -83,10 +83,17 @@ FTQ_STATIC_ASSERT(FT_CB_ANY_32BIT_UNPACK == 0, "ikres has only the unpack-then-d
 /* Progress in the status slot's state word while a descriptor runs (a stuck core says where). */
 #define IKR_MARK(ctx, n) ftq_status_set((ctx), 0x5101B000u + (n))
 
-/* CB_CONST's pages as resident_ikres_reader.c pushes them. */
-enum { kStreamZero = 0, kStreamConvScale = 1 };
-enum { kMixOnes = 0, kMixZero = 1, kMixIdent = 2, kMixMask = 3, kMixInvE = 4, kMixScale = 7, kMixEpsMix = 10,
-       kMixEpsNorm = 13 };
+/* CB_CONST's pages as resident_ikres_reader.c pushes them (resident_ikres_protocol.h kIrCb*). */
+#define kStreamZero kIrCbZero
+#define kStreamConvScale kIrCbScalar(kIrScalarConv)
+#define kMixOnes kIrCbOnes
+#define kMixZero kIrCbZero
+#define kMixIdent kIrCbIdent
+#define kMixMask kIrCbMask
+#define kMixInvE kIrCbScalar(kIrScalarInvE)
+#define kMixScale kIrCbScalar(kIrScalarScale)
+#define kMixEpsMix kIrCbScalar(kIrScalarEpsMix)
+#define kMixEpsNorm kIrCbScalar(kIrScalarEpsNorm)
 
 #ifdef FT_TRISC_MATH
 #define MATMUL_HIGH_FIDELITY (FT_CB_MATH_FIDELITY != 0)
@@ -258,14 +265,14 @@ static bool compute_stream(ftq_context *ctx, const fir_shape *s)
     const bool conv = s->mode == kIrModeConv, cur = !conv || (s->flags & kIrFlagResidual);
 
     IKR_MARK(ctx, 1);
-    (void)wait_front(ctx, cb_const, conv ? 4u : 1u);
+    (void)wait_front(ctx, cb_const, kIrConstPushed);
     IKR_MARK(ctx, 2);
     if (conv) {
         (void)wait_front(ctx, cb_h, 3u * dt);
         (void)wait_front(ctx, cb_x, dt);
         (void)wait_front(ctx, cb_w, 12u * dt);
     } else {
-        (void)wait_front(ctx, cb_w, vt);
+        (void)wait_front(ctx, cb_h, vt);
     }
     IKR_MARK(ctx, 3);
     if (cur)
@@ -295,20 +302,18 @@ static bool compute_stream(ftq_context *ctx, const fir_shape *s)
             SFPU(ft_tensix_math_ikr_add());
         }
         if (!conv) {
-            load3(cb_w, d, dt);
+            load3(cb_h, d, dt);
             SFPU(ft_tensix_math_ikr_add());
         }
         SFPU(ft_tensix_math_ikr_split3());
         IKR_MARK(ctx, 0x20u + d);
         commit_same(ctx, cb_out, 3);
     }
-    pop(cb_const, conv ? 4u : 1u);
+    pop(cb_const, kIrConstPushed);
+    pop(cb_h, 3u * dt);
     if (conv) {
-        pop(cb_h, 3u * dt);
         pop(cb_x, dt);
         pop(cb_w, 12u * dt);
-    } else {
-        pop(cb_w, vt);
     }
     if (cur)
         pop(cb_cur, vt);
@@ -337,7 +342,7 @@ static bool compute_mix(ftq_context *ctx, const fir_shape *s)
     const uint32_t four[4] = {cb_t0, cb_t1, cb_t2, cb_t3};
 
     IKR_MARK(ctx, 0x40);
-    (void)wait_front(ctx, cb_const, norm ? 16u : 13u);
+    (void)wait_front(ctx, cb_const, kIrConstPushed);
     (void)wait_front(ctx, cb_a, 2u * T);
     (void)wait_front(ctx, cb_q, 2u * T);
     IKR_MARK(ctx, 0x41);
@@ -511,7 +516,7 @@ static bool compute_mix(ftq_context *ctx, const fir_shape *s)
         pop(cb_o0, T);
         pop(cb_o1, T);
     }
-    pop(cb_const, norm ? 16u : 13u);
+    pop(cb_const, kIrConstPushed);
     return !ctx->aborting;
 }
 
