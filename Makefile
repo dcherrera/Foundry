@@ -799,6 +799,13 @@ test-hyper-conn: cuda/tests/test_hyper_conn
 cuda/tests/test_hyper_conn: cuda/tests/test_hyper_conn.c cuda/fc_cuda.c cuda/fc_cuda.h cuda/fc_cuda_ptx.h
 	$(CC) $(CFLAGS) -o $@ cuda/tests/test_hyper_conn.c cuda/fc_cuda.c -lm -ldl
 
+# fp32 flash prefill + device-position decode vs a double host attention at head_dim 64/128/256 (ONE die).
+test-attn-flash-hd: cuda/tests/test_attn_flash_hd
+	./cuda/tests/test_attn_flash_hd
+
+cuda/tests/test_attn_flash_hd: cuda/tests/test_attn_flash_hd.c cuda/fc_cuda.c cuda/fc_cuda.h cuda/fc_cuda_ptx.h
+	$(CC) $(CFLAGS) -o $@ cuda/tests/test_attn_flash_hd.c cuda/fc_cuda.c -lm -ldl
+
 # Audio encoder kernels vs their C references, bit for bit, and the cuBLAS linear layers' error
 # bound at the encoder's shapes (ONE K80 die). Own flags: the references round IEEE.
 test-audio-encoder: cuda/tests/test_audio_encoder
@@ -847,6 +854,8 @@ test-moe-expert-quants:
 test-kvq4-scale:
 	@echo "CUDA disabled. Build with USE_CUDA=1 to enable."
 test-hyper-conn:
+	@echo "CUDA disabled. Build with USE_CUDA=1 to enable."
+test-attn-flash-hd:
 	@echo "CUDA disabled. Build with USE_CUDA=1 to enable."
 test-audio-encoder:
 	@echo "CUDA disabled. Build with USE_CUDA=1 to enable."
@@ -1270,4 +1279,4 @@ compare-test: bin/compare_helper
 compare-test-quick: bin/compare_helper
 	cd tensor/testing_suite && python3 run_all.py --quick
 
-.PHONY: bench-dispatch all clean test test-progress test-tensor test-tokenizer test-safetensors test-lora test-data test-byte-data test-quantization test-export test-attention test-turboquant validate-turboquant test-distributed test-eval test-optim test-hdc test-hybridmem test-threadpool test-rwkvx test-rfa-train test-rfa-parallel test-barswap test-pth test-swarm test-metal test-cuda test-cuda-multi test-tt test-ingot test-encoder-math test-encoder-ref test-audio-encoder vram-persist compute-persist xcard-persist roundrobin-persist gpu-switch-probe worker-switch gpu-owner examples train bench-hybridmem rwkvx-generate rfa-generate rfa-train rfa-lora-merge quantize-model pth-convert swarm swarm-bin compare-helper compare-test compare-test-quick $(MODULES)
+.PHONY: bench-dispatch all clean test test-progress test-tensor test-tokenizer test-safetensors test-lora test-data test-byte-data test-quantization test-export test-attention test-turboquant validate-turboquant test-distributed test-eval test-optim test-hdc test-hybridmem test-threadpool test-rwkvx test-rfa-train test-rfa-parallel test-barswap test-pth test-swarm test-metal test-cuda test-cuda-multi test-tt test-ingot test-encoder-math test-encoder-ref test-audio-encoder test-attn-flash-hd vram-persist compute-persist xcard-persist roundrobin-persist gpu-switch-probe worker-switch gpu-owner examples train bench-hybridmem rwkvx-generate rfa-generate rfa-train rfa-lora-merge quantize-model pth-convert swarm swarm-bin compare-helper compare-test compare-test-quick $(MODULES)
