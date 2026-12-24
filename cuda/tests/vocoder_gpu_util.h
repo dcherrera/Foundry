@@ -96,10 +96,10 @@ static double now_s(void)
         for (int r_ = 0; r_ < (reps); r_++)                                               \
             call;                                                                         \
         fc_sync_ctx(g_ctx);                                                               \
-        double ms_ = (now_s() - t0_) * 1e3 / (reps);                                      \
+        double ms_ = (now_s() - t0_) * 1e3 / (reps), as_ = (audio_s);                    \
         printf("@assay metric step=0 %s_ms=%.4f\n", name, ms_);                           \
-        if ((audio_s) > 0)                                                                \
-            printf("@assay metric step=0 %s_ms_per_audio_s=%.4f\n", name, ms_ / (audio_s)); \
+        if (as_ > 0)                                                                      \
+            printf("@assay metric step=0 %s_ms_per_audio_s=%.4f\n", name, ms_ / as_);      \
     } while (0)
 
 #endif /* VOCODER_GPU_UTIL_H */
