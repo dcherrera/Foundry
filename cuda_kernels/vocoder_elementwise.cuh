@@ -1,7 +1,11 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
 /* Copyright (C) 2026 David (Corey) Herrera */
-/*
- * vocoder_elementwise.cuh — snake / snake_beta on a strided view, leaky ReLU, Mish and the
+/**
+ * @file   vocoder_elementwise.cuh
+ * @status complete
+ * @issues None
+ * @todo   None
+ * @brief  snake / snake_beta on a strided view, leaky ReLU, Mish and the
  * classifier-free-guidance combine (vocoder_ops.cu)
  *
  * One thread per element, FC_VEW_THREADS per block; y may be x everywhere.

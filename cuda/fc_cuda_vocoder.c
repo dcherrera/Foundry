@@ -1,7 +1,11 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
 /* Copyright (C) 2026 David (Corey) Herrera */
-/*
- * fc_cuda_vocoder.c — launches for the vocoder kernels (fc_cuda_vocoder.h). Included at the
+/**
+ * @file   fc_cuda_vocoder.c
+ * @status complete
+ * @issues None
+ * @todo   None
+ * @brief  launches for the vocoder kernels (fc_cuda_vocoder.h). Included at the
  * end of fc_cuda.c: it uses the context struct, fc_ctx_enter / fc_ctx_leave and the driver
  * function table there.
  */

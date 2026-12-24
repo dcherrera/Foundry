@@ -1,7 +1,11 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
 /* Copyright (C) 2026 David (Corey) Herrera */
-/*
- * fc_cuda_vocoder.h — vocoder (TTS) kernels (cuda_kernels/vocoder_ops.cu). Included by
+/**
+ * @file   fc_cuda_vocoder.h
+ * @status complete
+ * @issues None
+ * @todo   None
+ * @brief  vocoder (TTS) kernels (cuda_kernels/vocoder_ops.cu). Included by
  * fc_cuda.h.
  *
  * Every kernel here is bit-exact against its C reference (cuda/fc_vocoder_ref.h); shapes and

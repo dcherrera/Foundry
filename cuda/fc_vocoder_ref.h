@@ -1,7 +1,11 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
 /* Copyright (C) 2026 David (Corey) Herrera */
-/*
- * fc_vocoder_ref.h — C references of the vocoder (TTS) kernels (cuda_kernels/vocoder_ops.cu),
+/**
+ * @file   fc_vocoder_ref.h
+ * @status complete
+ * @issues None
+ * @todo   None
+ * @brief  C references of the vocoder (TTS) kernels (cuda_kernels/vocoder_ops.cu),
  * bit for bit
  *
  * Each function walks its kernel's own order of operations, so a kernel output must equal

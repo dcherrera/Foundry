@@ -1,7 +1,11 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
 /* Copyright (C) 2026 David (Corey) Herrera */
-/*
- * fc_vocoder_ref_seq.c — C references of the vocoder's sequence and transform kernels:
+/**
+ * @file   fc_vocoder_ref_seq.c
+ * @status complete
+ * @issues None
+ * @todo   None
+ * @brief  C references of the vocoder's sequence and transform kernels:
  * LSTM, harmonic source, small STFT / iSTFT and relative-position attention, bit for bit
  * (fc_vocoder_ref.h)
  *
@@ -71,9 +75,9 @@ void fc_ref_lstm_seq(const float *gx, const float *w_hh, const float *b_hh, floa
             }
             for (int j = 0; j < H; j++) {
                 float ig = fc_vm_sigmoidf(gates[j]), fg = fc_vm_sigmoidf(gates[H + j]);
-                float gg = fc_em_tanhf(gates[2 * H + j]), og = fc_vm_sigmoidf(gates[3 * H + j]);
+                float gg = fc_vm_tanhf(gates[2 * H + j]), og = fc_vm_sigmoidf(gates[3 * H + j]);
                 c[j] = fmaf(fg, c[j], ig * gg);
-                h[j] = og * fc_em_tanhf(c[j]);
+                h[j] = og * fc_vm_tanhf(c[j]);
                 y[(size_t)(d * H + j) * s->y_rs + (size_t)t * s->y_ts] = h[j];
             }
         }
@@ -163,7 +167,7 @@ void fc_ref_sinegen(const float *f0, const float *phase0, const float *noise,
                 v = v + namp * noise[(size_t)h * L + j];
             acc = fmaf(merge_w[h], v, acc);
         }
-        out[j] = fc_em_tanhf(acc + p->merge_b);
+        out[j] = fc_vm_tanhf(acc + p->merge_b);
     }
     free(cum); free(inc); free(base);
 }
