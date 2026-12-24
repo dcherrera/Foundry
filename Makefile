@@ -201,7 +201,7 @@ safetensors/safetensors.o: safetensors/safetensors.c safetensors/safetensors.h
 	$(CC) $(CFLAGS) -c $< -o $@
 
 # Test targets
-test: test-progress test-tensor test-tokenizer test-safetensors test-lora test-rfa-train test-rfa-parallel test-data test-quantization test-export test-attention test-turboquant test-distributed test-eval test-optim test-hdc test-hybridmem test-threadpool test-rwkvx test-barswap test-pth test-q2-0-half-round test-encoder-math test-encoder-ref test-ingot
+test: test-progress test-tensor test-tokenizer test-safetensors test-lora test-rfa-train test-rfa-parallel test-data test-quantization test-export test-attention test-turboquant test-distributed test-eval test-optim test-hdc test-hybridmem test-threadpool test-rwkvx test-barswap test-pth test-q2-0-half-round test-encoder-math test-encoder-ref test-dit-audio-ref test-ingot
 
 # Ingot: exact BF16 weight compression (own Makefile, strict warnings)
 test-ingot:
@@ -229,6 +229,13 @@ test-encoder-ref: cuda/tests/test_encoder_ref
 
 cuda/tests/test_encoder_ref: cuda/tests/test_encoder_ref.c cuda/fc_encoder_ref.c cuda/fc_encoder_ref.h cuda_kernels/encoder_math.h
 	$(CC) $(ENC_REF_CFLAGS) -o $@ cuda/tests/test_encoder_ref.c cuda/fc_encoder_ref.c -lm
+
+# Audio DiT / 1-D VAE C references vs plain double conv / FSQ / f16 definitions (host only).
+test-dit-audio-ref: cuda/tests/test_dit_audio_ref
+	./cuda/tests/test_dit_audio_ref
+
+cuda/tests/test_dit_audio_ref: cuda/tests/test_dit_audio_ref.c cuda/fc_dit_audio_ref.c cuda/fc_dit_audio_ref.h cuda/fc_conv1d_len.h
+	$(CC) $(ENC_REF_CFLAGS) -o $@ cuda/tests/test_dit_audio_ref.c cuda/fc_dit_audio_ref.c -lm
 
 test-progress: progress/tests/test_progress
 	./progress/tests/test_progress
@@ -591,7 +598,7 @@ endif
 ifdef USE_CUDA
 cuda: cuda/fc_cuda.o
 
-cuda/fc_cuda.o: cuda/fc_cuda.c cuda/fc_cuda.h cuda/fc_cuda_ptx.h cuda/fc_megak.c cuda/fc_megak.h cuda/fc_cuda_encoder.c cuda/fc_cuda_encoder.h cuda_kernels/megak_abi.h cuda_kernels/megak_reg.h
+cuda/fc_cuda.o: cuda/fc_cuda.c cuda/fc_cuda.h cuda/fc_cuda_ptx.h cuda/fc_megak.c cuda/fc_megak.h cuda/fc_cuda_encoder.c cuda/fc_cuda_encoder.h cuda/fc_cuda_dit_audio.c cuda/fc_cuda_dit_audio.h cuda/fc_conv1d_len.h cuda_kernels/megak_abi.h cuda_kernels/megak_reg.h
 	$(CC) $(CFLAGS) -c $< -o $@
 
 test-cuda: cuda/tests/test_cuda
@@ -814,6 +821,14 @@ test-audio-encoder: cuda/tests/test_audio_encoder
 cuda/tests/test_audio_encoder: cuda/tests/test_audio_encoder.c cuda/fc_cuda.c cuda/fc_cuda.h cuda/fc_cuda_ptx.h cuda/fc_cuda_encoder.c cuda/fc_cuda_encoder.h cuda/fc_encoder_ref.c cuda/fc_encoder_ref.h cuda_kernels/encoder_math.h
 	$(CC) $(CFLAGS) -fno-fast-math -ffp-contract=off -o $@ cuda/tests/test_audio_encoder.c cuda/fc_cuda.c cuda/fc_encoder_ref.c -lm -ldl
 
+# Audio DiT / 1-D VAE kernels vs their C references, bit for bit, at ACE-Step 1.5 shapes, and the
+# cuBLAS conv / DiT GEMMs' error bound (ONE K80 die). Own flags: the references round IEEE.
+test-dit-audio: cuda/tests/test_dit_audio
+	./cuda/tests/test_dit_audio
+
+cuda/tests/test_dit_audio: cuda/tests/test_dit_audio.c cuda/fc_cuda.c cuda/fc_cuda.h cuda/fc_cuda_ptx.h cuda/fc_cuda_encoder.c cuda/fc_cuda_encoder.h cuda/fc_cuda_dit_audio.c cuda/fc_cuda_dit_audio.h cuda/fc_dit_audio_ref.c cuda/fc_dit_audio_ref.h cuda/fc_conv1d_len.h
+	$(CC) $(CFLAGS) -fno-fast-math -ffp-contract=off -o $@ cuda/tests/test_dit_audio.c cuda/fc_cuda.c cuda/fc_dit_audio_ref.c -lm -ldl
+
 # The HC Q8_0 lanes layout (fc_hc_q8l_pack) read back as the kernels read it (host only, no device).
 test-hc-q8l-pack: cuda/tests/test_hc_q8l_pack
 	./cuda/tests/test_hc_q8l_pack
@@ -858,6 +873,8 @@ test-hyper-conn:
 test-attn-flash-hd:
 	@echo "CUDA disabled. Build with USE_CUDA=1 to enable."
 test-audio-encoder:
+	@echo "CUDA disabled. Build with USE_CUDA=1 to enable."
+test-dit-audio:
 	@echo "CUDA disabled. Build with USE_CUDA=1 to enable."
 test-qsa-dpos:
 	@echo "CUDA disabled. Build with USE_CUDA=1 to enable."
@@ -1279,4 +1296,4 @@ compare-test: bin/compare_helper
 compare-test-quick: bin/compare_helper
 	cd tensor/testing_suite && python3 run_all.py --quick
 
-.PHONY: bench-dispatch all clean test test-progress test-tensor test-tokenizer test-safetensors test-lora test-data test-byte-data test-quantization test-export test-attention test-turboquant validate-turboquant test-distributed test-eval test-optim test-hdc test-hybridmem test-threadpool test-rwkvx test-rfa-train test-rfa-parallel test-barswap test-pth test-swarm test-metal test-cuda test-cuda-multi test-tt test-ingot test-encoder-math test-encoder-ref test-audio-encoder test-attn-flash-hd vram-persist compute-persist xcard-persist roundrobin-persist gpu-switch-probe worker-switch gpu-owner examples train bench-hybridmem rwkvx-generate rfa-generate rfa-train rfa-lora-merge quantize-model pth-convert swarm swarm-bin compare-helper compare-test compare-test-quick $(MODULES)
+.PHONY: bench-dispatch all clean test test-progress test-tensor test-tokenizer test-safetensors test-lora test-data test-byte-data test-quantization test-export test-attention test-turboquant validate-turboquant test-distributed test-eval test-optim test-hdc test-hybridmem test-threadpool test-rwkvx test-rfa-train test-rfa-parallel test-barswap test-pth test-swarm test-metal test-cuda test-cuda-multi test-tt test-ingot test-encoder-math test-encoder-ref test-audio-encoder test-attn-flash-hd test-dit-audio-ref test-dit-audio vram-persist compute-persist xcard-persist roundrobin-persist gpu-switch-probe worker-switch gpu-owner examples train bench-hybridmem rwkvx-generate rfa-generate rfa-train rfa-lora-merge quantize-model pth-convert swarm swarm-bin compare-helper compare-test compare-test-quick $(MODULES)

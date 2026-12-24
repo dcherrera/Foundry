@@ -474,6 +474,7 @@ struct fc_cuda_ctx {
     CUmodule   mod_qsa;     /* qsa_decode.ptx */
     CUmodule   mod_hc;      /* hyper_conn.ptx */
     CUmodule   mod_enc;     /* audio_encoder.ptx (fc_cuda_encoder.c) */
+    CUmodule   mod_da;      /* dit_audio.ptx (fc_cuda_dit_audio.c) */
 
     /* Kernel function handles (resolved from this context's modules) */
     CUfunction kern_add;
@@ -715,6 +716,8 @@ struct fc_cuda_ctx {
     /* Audio encoder (audio_encoder.ptx, fc_cuda_encoder.c); NULL on an older PTX header. */
     CUfunction kern_enc_ln_bias, kern_enc_gelu, kern_enc_bias_add, kern_enc_bias_gelu;
     CUfunction kern_enc_im2col, kern_enc_attn_win;
+    /* Audio DiT / 1-D VAE (dit_audio.ptx, fc_cuda_dit_audio.c); NULL on an older PTX header. */
+    CUfunction kern_da_im2col, kern_da_col2im, kern_da_fsq, kern_da_f16;
 
     /* Lazily-allocated device scratch for fc_topk_logits_slots_ctx: the
      * fast path's chunk maxima and candidates, the fallback tree's two
@@ -1040,10 +1043,12 @@ static int fc_load_ptx_module(const char *ptx, CUmodule *mod,
  * Missing/empty modules are non-fatal — the affected kernels stay NULL
  * and their dispatch functions no-op, matching the original behavior. */
 static void fc_encoder_load_kernels(fc_cuda_ctx *ctx);   /* fc_cuda_encoder.c */
+static void fc_dit_audio_load_kernels(fc_cuda_ctx *ctx);   /* fc_cuda_dit_audio.c */
 
 static void fc_ctx_load_kernels(fc_cuda_ctx *ctx)
 {
     fc_encoder_load_kernels(ctx);
+    fc_dit_audio_load_kernels(ctx);
     {
         const char *elem_names[] = { "fc_add", "fc_mul", "fc_silu" };
         CUfunction *elem_funcs[] = {
@@ -1707,6 +1712,7 @@ void fc_cuda_ctx_free(fc_cuda_ctx *ctx)
     if (ctx->mod_qsa_pf  && p_cuModuleUnload) p_cuModuleUnload(ctx->mod_qsa_pf);
     if (ctx->mod_hc   && p_cuModuleUnload) p_cuModuleUnload(ctx->mod_hc);
     if (ctx->mod_enc  && p_cuModuleUnload) p_cuModuleUnload(ctx->mod_enc);
+    if (ctx->mod_da   && p_cuModuleUnload) p_cuModuleUnload(ctx->mod_da);
 
     if (ctx->topk_scratch && p_cuMemFree)
         p_cuMemFree(ctx->topk_scratch);
@@ -9200,3 +9206,4 @@ int fc_qsa_attn_decode_kvt_ctx(fc_cuda_ctx *ctx, fc_buffer *q, fc_buffer *z,
 /* The decode megakernel's host side: part of this translation unit (see its header). */
 #include "cuda/fc_megak.c"
 #include "cuda/fc_cuda_encoder.c"
+#include "cuda/fc_cuda_dit_audio.c"
