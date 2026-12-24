@@ -201,7 +201,7 @@ safetensors/safetensors.o: safetensors/safetensors.c safetensors/safetensors.h
 	$(CC) $(CFLAGS) -c $< -o $@
 
 # Test targets
-test: test-progress test-tensor test-tokenizer test-safetensors test-lora test-rfa-train test-rfa-parallel test-data test-quantization test-export test-attention test-turboquant test-distributed test-eval test-optim test-hdc test-hybridmem test-threadpool test-rwkvx test-barswap test-pth test-q2-0-half-round test-ingot
+test: test-progress test-tensor test-tokenizer test-safetensors test-lora test-rfa-train test-rfa-parallel test-data test-quantization test-export test-attention test-turboquant test-distributed test-eval test-optim test-hdc test-hybridmem test-threadpool test-rwkvx test-barswap test-pth test-q2-0-half-round test-encoder-math test-encoder-ref test-ingot
 
 # Ingot: exact BF16 weight compression (own Makefile, strict warnings)
 test-ingot:
@@ -214,6 +214,21 @@ test-q2-0-half-round: cuda_kernels/tests/test_q2_0_half_round
 
 cuda_kernels/tests/test_q2_0_half_round: cuda_kernels/tests/test_q2_0_half_round.c
 	$(CC) -Wall -Wextra -std=c11 -O2 -o $@ $<
+
+# Audio encoder exp / erf / GELU accuracy and its C references vs double math (host only).
+# Own flags: the references round every operation IEEE, as the kernels do.
+ENC_REF_CFLAGS = -Wall -Wextra -std=c11 -O2 -fno-fast-math -ffp-contract=off -I.
+test-encoder-math: cuda/tests/test_encoder_math
+	./cuda/tests/test_encoder_math
+
+cuda/tests/test_encoder_math: cuda/tests/test_encoder_math.c cuda_kernels/encoder_math.h
+	$(CC) $(ENC_REF_CFLAGS) -o $@ $< -lm
+
+test-encoder-ref: cuda/tests/test_encoder_ref
+	./cuda/tests/test_encoder_ref
+
+cuda/tests/test_encoder_ref: cuda/tests/test_encoder_ref.c cuda/fc_encoder_ref.c cuda/fc_encoder_ref.h cuda_kernels/encoder_math.h
+	$(CC) $(ENC_REF_CFLAGS) -o $@ cuda/tests/test_encoder_ref.c cuda/fc_encoder_ref.c -lm
 
 test-progress: progress/tests/test_progress
 	./progress/tests/test_progress
@@ -576,7 +591,7 @@ endif
 ifdef USE_CUDA
 cuda: cuda/fc_cuda.o
 
-cuda/fc_cuda.o: cuda/fc_cuda.c cuda/fc_cuda.h cuda/fc_cuda_ptx.h cuda/fc_megak.c cuda/fc_megak.h cuda_kernels/megak_abi.h cuda_kernels/megak_reg.h
+cuda/fc_cuda.o: cuda/fc_cuda.c cuda/fc_cuda.h cuda/fc_cuda_ptx.h cuda/fc_megak.c cuda/fc_megak.h cuda/fc_cuda_encoder.c cuda/fc_cuda_encoder.h cuda_kernels/megak_abi.h cuda_kernels/megak_reg.h
 	$(CC) $(CFLAGS) -c $< -o $@
 
 test-cuda: cuda/tests/test_cuda
@@ -784,6 +799,14 @@ test-hyper-conn: cuda/tests/test_hyper_conn
 cuda/tests/test_hyper_conn: cuda/tests/test_hyper_conn.c cuda/fc_cuda.c cuda/fc_cuda.h cuda/fc_cuda_ptx.h
 	$(CC) $(CFLAGS) -o $@ cuda/tests/test_hyper_conn.c cuda/fc_cuda.c -lm -ldl
 
+# Audio encoder kernels vs their C references, bit for bit, and the cuBLAS linear layers' error
+# bound at the encoder's shapes (ONE K80 die). Own flags: the references round IEEE.
+test-audio-encoder: cuda/tests/test_audio_encoder
+	./cuda/tests/test_audio_encoder
+
+cuda/tests/test_audio_encoder: cuda/tests/test_audio_encoder.c cuda/fc_cuda.c cuda/fc_cuda.h cuda/fc_cuda_ptx.h cuda/fc_cuda_encoder.c cuda/fc_cuda_encoder.h cuda/fc_encoder_ref.c cuda/fc_encoder_ref.h cuda_kernels/encoder_math.h
+	$(CC) $(CFLAGS) -fno-fast-math -ffp-contract=off -o $@ cuda/tests/test_audio_encoder.c cuda/fc_cuda.c cuda/fc_encoder_ref.c -lm -ldl
+
 # The HC Q8_0 lanes layout (fc_hc_q8l_pack) read back as the kernels read it (host only, no device).
 test-hc-q8l-pack: cuda/tests/test_hc_q8l_pack
 	./cuda/tests/test_hc_q8l_pack
@@ -824,6 +847,8 @@ test-moe-expert-quants:
 test-kvq4-scale:
 	@echo "CUDA disabled. Build with USE_CUDA=1 to enable."
 test-hyper-conn:
+	@echo "CUDA disabled. Build with USE_CUDA=1 to enable."
+test-audio-encoder:
 	@echo "CUDA disabled. Build with USE_CUDA=1 to enable."
 test-qsa-dpos:
 	@echo "CUDA disabled. Build with USE_CUDA=1 to enable."
@@ -1245,4 +1270,4 @@ compare-test: bin/compare_helper
 compare-test-quick: bin/compare_helper
 	cd tensor/testing_suite && python3 run_all.py --quick
 
-.PHONY: bench-dispatch all clean test test-progress test-tensor test-tokenizer test-safetensors test-lora test-data test-byte-data test-quantization test-export test-attention test-turboquant validate-turboquant test-distributed test-eval test-optim test-hdc test-hybridmem test-threadpool test-rwkvx test-rfa-train test-rfa-parallel test-barswap test-pth test-swarm test-metal test-cuda test-cuda-multi test-tt test-ingot vram-persist compute-persist xcard-persist roundrobin-persist gpu-switch-probe worker-switch gpu-owner examples train bench-hybridmem rwkvx-generate rfa-generate rfa-train rfa-lora-merge quantize-model pth-convert swarm swarm-bin compare-helper compare-test compare-test-quick $(MODULES)
+.PHONY: bench-dispatch all clean test test-progress test-tensor test-tokenizer test-safetensors test-lora test-data test-byte-data test-quantization test-export test-attention test-turboquant validate-turboquant test-distributed test-eval test-optim test-hdc test-hybridmem test-threadpool test-rwkvx test-rfa-train test-rfa-parallel test-barswap test-pth test-swarm test-metal test-cuda test-cuda-multi test-tt test-ingot test-encoder-math test-encoder-ref test-audio-encoder vram-persist compute-persist xcard-persist roundrobin-persist gpu-switch-probe worker-switch gpu-owner examples train bench-hybridmem rwkvx-generate rfa-generate rfa-train rfa-lora-merge quantize-model pth-convert swarm swarm-bin compare-helper compare-test compare-test-quick $(MODULES)

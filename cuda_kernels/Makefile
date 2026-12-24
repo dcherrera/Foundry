@@ -20,8 +20,10 @@ ARCH = sm_37
 # fc_attn_qz_split, fc_attn_kv_append, fc_attn_flash_prefill).
 # Hyper-connection residual mixer + combine (Qwen4) lives in hyper_conn.cu.
 # Ingot's decode kernels (ingot/cuda/) are embedded as ingot_decode for loaders on fc_cuda.
+# Audio encoder kernels (LayerNorm+bias, GELU erf, bias, im2col, windowed attention) live in
+# audio_encoder.cu, one .cuh per kernel; C references in ../cuda/fc_encoder_ref.c.
 # The decode megakernel (megak_interp.cu) includes the kernel files whose bodies it runs.
-KERNELS = elementwise normalization matvec_q8 matvec_q3k matvec_kquants rope moe_routing moe_expert_group ssm_gated_delta fused_layer topk_logits attention ple_engram qsa_decode qsa_prefill hyper_conn moe_q80h ingot_decode megak_interp
+KERNELS = elementwise normalization matvec_q8 matvec_q3k matvec_kquants rope moe_routing moe_expert_group ssm_gated_delta fused_layer topk_logits attention ple_engram qsa_decode qsa_prefill hyper_conn moe_q80h ingot_decode megak_interp audio_encoder
 PTX_FILES = $(KERNELS:=.ptx)
 PTX_HEADER = ../cuda/fc_cuda_ptx.h
 
@@ -83,6 +85,7 @@ moe_q80h.ptx: moe_expert_group.cu
 ple_engram.ptx: ple_q80r.h
 qsa_decode.ptx moe_routing.ptx attention.ptx: megak_shared.cuh
 matvec_kquants.ptx matvec_q3k.ptx: matvec_nx_staging.cuh
+audio_encoder.ptx: encoder_math.h encoder_layer_norm.cuh encoder_gelu_bias.cuh encoder_im2col.cuh encoder_attn_window.cuh
 
 # The megakernel compiles these kernel files as device functions (megak_prelude.cuh).
 MEGAK_SRC = elementwise.cu normalization.cu rope.cu matvec_kquants.cu matvec_q3k.cu ssm_gated_delta.cu \
