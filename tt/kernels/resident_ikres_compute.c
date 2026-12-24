@@ -9,24 +9,30 @@
  * CONV / ADD, per dense tile: every operand into Dst (bf16 -> fp32 exactly; a three-piece value summed back to its fp32
  * exactly), the CPU's steps one IEEE multiply or add each (ft_tensix_sfpu_ikres.h), the result split into its three
  * pieces: the host's fp32 bit for bit.
- * MIX: A the rows row-stacked (hi tiles 0 .. T-1, lo T .. 2T-1), Q the queries the same way, C one tile:
+ * MIX: A the rows row-stacked (hi tiles 0 .. T-1, lo T .. 2T-1), Q the queries the same way, C one tile, the rows'
+ *   dense h / m pieces in CB_STAGE (the reader's):
  *   1. G = A . A^T and D = Q . A^T over the T strip tiles (hh + hl + lh each), in fp32 Dst; G's diagonal kept (x IDENT)
  *   2. inv = rsqrt(ONES . diag / E + eps_mix): column r of every row holds row r's (the diagonal broadcast down)
  *   3. S = D inv / sqrt(E) + MASK_nr, hi / lo        4. m = rowmax(S hi) (column 0)
- *   5. P = exp((S hi - m) + S lo), hi / lo           6. C = P inv / (P . ONES), hi / lo (P . ONES >= 1: exp(0) is in it)
- *   7. per strip tile t: O_t = C . A_t (ch.ah + ch.al + cl.ah); without the norm out_t = bf16(O_t)
- *   with the norm, O_t at hi / lo, then 8. Z = sum_t O_t^2 (SFPU, fp32), 9. inv_j = rsqrt(Z . ONES / E + eps_norm),
- *   10. out_t = bf16((O_t inv) gamma_t).
+ *   5. P = exp((S hi - m) + S lo), hi / lo
+ *   6. L = sum_r P . ROW_r (hi then lo, summed in Dst), C = P inv / L, hi / lo; Y_r = C . ROW_r (hi, lo) for every r
+ *   7. per output j, dense tile d: O = sum_r F_jr (x_r h + x_r m) on the SFPU in fp32, F_jr = COL_j . Y_r (c_jr in
+ *   every element); without the norm out = bf16(O); with it, O at hi / lo, then 8. Z = sum_d O_d^2 (SFPU, per
+ *   element), 9. inv_j = rsqrt(ONES . (Z . ONES) / E + eps_norm), 10. out_d = bf16((O_d inv) gamma_d).
+ *   Past step 1, every FPU matmul has one nonzero term in each 16-term inner sum (ROW / COL / ONES . diag), so it is
+ *   exact: the FPU's multi-term sums keep about 11 bits (build 15, the step model's ranking); the sums of many terms
+ *   are SFPU fp32 adds. Step 9's ONES sums are of positive terms (Z >= 0).
  *   Dst: four fp32 tiles a section (half sync, 32-bit accumulation), never more.
  *
  *   Compiled three times (FT_TRISC_UNPACK / MATH / PACK); every hardware statement sits in one FT_TENSIX_<thread>(...)
  *   wrapper. Control flow, waits and the queue protocol run on all.
  *
  * Compile-time args: 0 cb_const 1 cb_x 2 cb_h 3 cb_w 4 cb_cur 5 cb_a 6 cb_q 7 cb_g 8 cb_out 9 wait_mode 10 cb_t0
- *   11 cb_t1 12 cb_t2 13 cb_t3 14 cb_inv (hi, lo) 15 cb_c0 16 cb_c1 17 cb_max 18 cb_o0 19 cb_o1.
+ *   11 cb_t1 12 cb_t2 13 cb_t3 14 cb_inv (hi, lo) 15 cb_c0 16 cb_c1 17 cb_max 18 cb_o (O hi / lo) 19 cb_y (Y_r hi /
+ *   lo) 20 cb_stage (the rows' dense pieces).
  *
  * Build:
- *   CTARGS=0,1,2,3,4,5,6,7,16,1,8,9,10,11,12,14,17,18,19,20 CB_TABLE=kernels/cb_tables/ikres_float16b.cbtable \
+ *   CTARGS=0,1,2,3,4,5,6,7,16,1,8,9,10,11,12,14,17,18,19,20,15 CB_TABLE=kernels/cb_tables/ikres_float16b.cbtable \
  *       bash foundry/tt/build_tensix_kernel.sh foundry/tt/kernels/resident_ikres_compute.c out/ttk_ikres
  */
 #include <stdbool.h>
@@ -77,8 +83,9 @@ FTQ_STATIC_ASSERT(FT_CB_ANY_32BIT_UNPACK == 0, "ikres has only the unpack-then-d
 #define cb_c0 ft_tensix_compile_time_arg(15)
 #define cb_c1 ft_tensix_compile_time_arg(16)
 #define cb_max ft_tensix_compile_time_arg(17)
-#define cb_o0 ft_tensix_compile_time_arg(18)
-#define cb_o1 ft_tensix_compile_time_arg(19)
+#define cb_o ft_tensix_compile_time_arg(18)
+#define cb_y ft_tensix_compile_time_arg(19)
+#define cb_stage ft_tensix_compile_time_arg(20)
 
 /* Progress in the status slot's state word while a descriptor runs (a stuck core says where). */
 #define IKR_MARK(ctx, n) ftq_status_set((ctx), 0x5101B000u + (n))
@@ -94,6 +101,8 @@ FTQ_STATIC_ASSERT(FT_CB_ANY_32BIT_UNPACK == 0, "ikres has only the unpack-then-d
 #define kMixScale kIrCbScalar(kIrScalarScale)
 #define kMixEpsMix kIrCbScalar(kIrScalarEpsMix)
 #define kMixEpsNorm kIrCbScalar(kIrScalarEpsNorm)
+#define kMixRow(r) (kIrCbRows + (r))
+#define kMixCol(j) (kIrCbCols + (j))
 
 #ifdef FT_TRISC_MATH
 #define MATMUL_HIGH_FIDELITY (FT_CB_MATH_FIDELITY != 0)
@@ -361,6 +370,7 @@ static bool compute_mix(ftq_context *ctx, const fir_shape *s)
     SFPU(ft_tensix_math_ikr_split_2_3());
     commit(ctx, four, 4);
     pop(cb_q, 2u * T);
+    pop(cb_a, 2u * T);
 
     IKR_MARK(ctx, 0x42);
     /* 2. inv, the diagonal broadcast down every column. */
@@ -431,13 +441,15 @@ static bool compute_mix(ftq_context *ctx, const fir_shape *s)
     pop(cb_max, 1);
 
     IKR_MARK(ctx, 0x46);
-    /* 6. C = P inv / (P . ONES). */
+    /* 6. L = sum_r P . ROW_r (one nonzero term a sum), C = P inv / L. */
     (void)wait_front(ctx, cb_t2, 1);
     (void)wait_front(ctx, cb_t3, 1);
     begin();
     matmul_init(cb_t2, cb_const, 0u);
-    mm(cb_t2, cb_const, 0, kMixOnes, 0);
-    mm(cb_t3, cb_const, 0, kMixOnes, 0);
+    for (uint32_t r = 0; r < s->nr; r++) {
+        mm(cb_t2, cb_const, 0, kMixRow(r), 0);
+        mm(cb_t3, cb_const, 0, kMixRow(r), 0);
+    }
     load2(cb_t2, 0, cb_t3, 0);
     copy_init(cb_inv);
     cp(cb_inv, 0, 2);
@@ -449,60 +461,93 @@ static bool compute_mix(ftq_context *ctx, const fir_shape *s)
     pop(cb_t3, 1);
     pop(cb_inv, 2);
 
-    /* 7. O_t = C . A_t. */
+    /* Y_r = C . ROW_r at hi / lo (column r of C in every column), every r: one block of the CB's size. */
     (void)wait_front(ctx, cb_c0, 1);
     (void)wait_front(ctx, cb_c1, 1);
-    IKR_MARK(ctx, 0x47);
-    for (uint32_t t = 0; t < T; t++) {
+    for (uint32_t r = 0; r < kIrMaxRows; r++) {
         begin();
-        matmul_init(cb_c0, cb_a, 0u);
-        mm(cb_c0, cb_a, 0, t, 0);
-        mm(cb_c0, cb_a, 0, T + t, 0);
-        mm(cb_c1, cb_a, 0, t, 0);
-        if (norm) {
-            SFPU(ft_tensix_math_ikx_split());
-            commit2(ctx, cb_o0, cb_o1);
-        } else {
-            SFPU(ft_tensix_math_ikr_rne());
-            commit1(ctx, cb_out);
-        }
+        matmul_init(cb_c0, cb_const, 0u);
+        mm(cb_c0, cb_const, 0, kMixRow(r), 0);
+        mm(cb_c1, cb_const, 0, kMixRow(r), 1);
+        commit_same(ctx, cb_y, 2);
     }
     pop(cb_c0, 1);
     pop(cb_c1, 1);
-    pop(cb_a, 2u * T);
+    (void)wait_front(ctx, cb_y, 2u * kIrMaxRows);
+    (void)wait_front(ctx, cb_stage, 2u * s->dense_tiles * kIrMaxRows);
 
-    if (norm) {
-        /* 8. Z = sum_t O_t^2. */
-        (void)wait_front(ctx, cb_o0, T);
-        (void)wait_front(ctx, cb_o1, T);
+    /* 7-10, a query at a time. */
+    IKR_MARK(ctx, 0x47);
+    for (uint32_t j = 0; j < s->nq; j++) {
+        for (uint32_t d = 0; d < s->dense_tiles; d++) {
+            begin();
+            copy_init(cb_const);
+            cp(cb_const, kMixZero, 0);
+            for (uint32_t r = 0; r < s->nr; r++) {
+                /* F_jr = COL_j . Y_r into Dst 2 / 3 (zeroed: the matmul adds) */
+                copy_init(cb_const);
+                cp(cb_const, kMixZero, 2);
+                cp(cb_const, kMixZero, 3);
+                matmul_init(cb_const, cb_y, 0u);
+                mm(cb_const, cb_y, kMixCol(j), 2u * r, 2);
+                mm(cb_const, cb_y, kMixCol(j), 2u * r + 1u, 3);
+                /* O += F (x h), then F (x m): each product exact, each add one IEEE add */
+                copy_init(cb_stage);
+                cp(cb_stage, 2u * r * s->dense_tiles + d, 1);
+                SFPU(ft_tensix_math_ikr_mac23());
+                cp(cb_stage, (2u * r + 1u) * s->dense_tiles + d, 1);
+                SFPU(ft_tensix_math_ikr_mac23());
+            }
+            if (norm) {
+                SFPU(ft_tensix_math_ikx_split());
+                commit_same(ctx, cb_o, 2);
+            } else {
+                SFPU(ft_tensix_math_ikr_rne());
+                commit1(ctx, cb_out);
+            }
+        }
+        if (!norm)
+            continue;
+        /* 8. Z = sum_d O_d^2, per element. */
+        (void)wait_front(ctx, cb_o, 2u * s->dense_tiles);
         begin();
         copy_init(cb_const);
         cp(cb_const, kMixZero, 0);
-        for (uint32_t t = 0; t < T; t++) {
-            copy_init(cb_o0);
-            cp(cb_o0, t, 1);
-            cp(cb_o1, t, 2);
+        for (uint32_t d = 0; d < s->dense_tiles; d++) {
+            copy_init(cb_o);
+            cp(cb_o, 2u * d, 1);
+            cp(cb_o, 2u * d + 1u, 2);
             SFPU(ft_tensix_math_ikr_sqacc());
         }
         SFPU(ft_tensix_math_ikx_split());
         commit2(ctx, cb_t0, cb_t1);
-        /* 9. inv_j. */
+        /* 9. the row sums (Z . ONES), then their column sum (ONES . R): Z's total in every element; inv_j. */
         (void)wait_front(ctx, cb_t0, 1);
         (void)wait_front(ctx, cb_t1, 1);
         begin();
         matmul_init(cb_t0, cb_const, 0u);
         mm(cb_t0, cb_const, 0, kMixOnes, 0);
         mm(cb_t1, cb_const, 0, kMixOnes, 0);
-        inverse_rms(ctx, kMixEpsNorm);
+        SFPU(ft_tensix_math_ikx_split());
+        commit2(ctx, cb_t2, cb_t3);
         pop(cb_t0, 1);
         pop(cb_t1, 1);
-        /* 10. out_t = bf16((O_t inv) gamma_t). */
-        for (uint32_t t = 0; t < T; t++) {
+        (void)wait_front(ctx, cb_t2, 1);
+        (void)wait_front(ctx, cb_t3, 1);
+        begin();
+        matmul_init(cb_const, cb_t2, 0u);
+        mm(cb_const, cb_t2, kMixOnes, 0, 0);
+        mm(cb_const, cb_t3, kMixOnes, 0, 0);
+        inverse_rms(ctx, kMixEpsNorm);
+        pop(cb_t2, 1);
+        pop(cb_t3, 1);
+        /* 10. out_d = bf16((O_d inv) gamma_d). */
+        for (uint32_t d = 0; d < s->dense_tiles; d++) {
             (void)wait_front(ctx, cb_g, 3);
             begin();
-            copy_init(cb_o0);
-            cp(cb_o0, t, 0);
-            cp(cb_o1, t, 1);
+            copy_init(cb_o);
+            cp(cb_o, 2u * d, 0);
+            cp(cb_o, 2u * d + 1u, 1);
             SFPU(ft_tensix_math_ikr_add());
             load2(cb_inv, 0, cb_inv, 1);
             SFPU(ft_tensix_math_ikr_mul());
@@ -513,9 +558,10 @@ static bool compute_mix(ftq_context *ctx, const fir_shape *s)
             pop(cb_g, 3);
         }
         pop(cb_inv, 2);
-        pop(cb_o0, T);
-        pop(cb_o1, T);
+        pop(cb_o, 2u * s->dense_tiles);
     }
+    pop(cb_y, 2u * kIrMaxRows);
+    pop(cb_stage, 2u * s->dense_tiles * kIrMaxRows);
     pop(cb_const, kIrConstPushed);
     return !ctx->aborting;
 }

@@ -84,6 +84,14 @@ static FT_BH_INLINE void ft_sfpu_ikr_mac(void)
     FT_IKR_FACE(FT_IKR_ST(0, ft_inksw_add(FT_IKR_LD(0), ft_inksw_mul(FT_IKR_LD(1), FT_IKR_LD(2)))));
 }
 
+/** Tile 0 = tile 0 + (tile 2 + tile 3) * tile 1: the depth mix's O += c x, c a hi / lo pair (16 bits) and x one bf16
+ *  piece, so the product is exact and the add one IEEE add. */
+static FT_BH_INLINE void ft_sfpu_ikr_mac23(void)
+{
+    FT_IKR_FACE(FT_IKR_ST(0, ft_inksw_add(FT_IKR_LD(0), ft_inksw_mul(ft_inksw_add(FT_IKR_LD(2), FT_IKR_LD(3)),
+                                                                     FT_IKR_LD(1)))));
+}
+
 /** Tile 0 = tile 0 + (tile 1 + tile 2)^2 (a hi / lo value squared and summed). */
 static FT_BH_INLINE void ft_sfpu_ikr_sqacc(void)
 {
@@ -147,6 +155,7 @@ static __attribute__((noinline)) void ft_tensix_math_ikr_sum_2_3(void) { FT_IKR_
 static __attribute__((noinline)) void ft_tensix_math_ikr_split_2_3(void) { FT_IKR_TILES(ft_sfpu_ikr_split_2_3()); }
 static __attribute__((noinline)) void ft_tensix_math_ikr_mul(void) { FT_IKR_TILES(ft_sfpu_ikr_mul()); }
 static __attribute__((noinline)) void ft_tensix_math_ikr_mac(void) { FT_IKR_TILES(ft_sfpu_ikr_mac()); }
+static __attribute__((noinline)) void ft_tensix_math_ikr_mac23(void) { FT_IKR_TILES(ft_sfpu_ikr_mac23()); }
 static __attribute__((noinline)) void ft_tensix_math_ikr_sqacc(void) { FT_IKR_TILES(ft_sfpu_ikr_sqacc()); }
 static __attribute__((noinline)) void ft_tensix_math_ikr_rsqrt(void)
 {

@@ -13,7 +13,7 @@
  *   FT_TT_IKRES_MODEL_ONLY=1: the model against fp64 alone, no card.
  *   FT_TT_IKRES_DUMP=<file>: the card's MIX outputs to <file> (the MIX inputs are seeded alone, so a model-only run
  *   regenerates them). FT_TT_IKRES_RANK=<file> (model only): every step-model variant (tests/ft_tt_ikres_steps_model.h)
- *   against that dump, the share of outputs each reproduces.
+ *   against that dump, the share of outputs each reproduces (FT_TT_IKRES_OLD=1: a build-14 kernel's dump).
  *
  * @status New 2026-12-24.
  * @issues None
@@ -450,7 +450,7 @@ static void rank_case(const char *label, const float *const *rp, uint32_t nr, ui
     static const unsigned steps[] = {FT_IKS_S1, FT_IKS_S6, FT_IKS_S7, FT_IKS_S9, FT_IKS_ALL};
     static const char *const step_name[] = {"s1", "s6", "s7", "s9", "all"};
     static float v[4u * E];
-    const int kind = getenv("FT_TT_IKRES_NEW") ? FT_IKS_KIND_NEW : FT_IKS_KIND_OLD;
+    const int kind = getenv("FT_TT_IKRES_OLD") ? FT_IKS_KIND_OLD : FT_IKS_KIND_NEW;
 
     printf("      RANK %s (%s kernel)\n", label, kind == FT_IKS_KIND_NEW ? "build-15" : "build-14");
     for (int rs = 0; rs < 2; rs++) {
@@ -487,7 +487,7 @@ static void mix_case(const ft_tt_hardware_session *s, const char *label, uint32_
     static float ref[4u * E], mod[4u * E], got[4u * E];
     const float *rp[8];
     double err = 0.0, err_model = 0.0, mean_ref = 0.0, mean_model = 0.0;
-    size_t same = 0;
+    size_t same = 0, same_steps = 0;
     char text[200];
     int rc = FT_TT_OK;
 
@@ -538,6 +538,15 @@ static void mix_case(const ft_tt_hardware_session *s, const char *label, uint32_
     }
     if (g_rank && !red)
         rank_case(label, rp, nr, nq, norm ? g_gamma : NULL, eps, got);
+    { /* against the card's own steps, exact sums (tests/ft_tt_ikres_steps_model.h, the build-15 kernel) */
+        static float st[4u * E];
+        const ft_iks_config cfg = {{FT_IKS_EXACT, 24}, 0u, FT_IKS_KIND_NEW, 1};
+
+        ft_iks_mix(&cfg, rp, (int)nr, g_q, (int)nq, (int)E, norm ? g_gamma : NULL, eps, st);
+        same_steps = 0;
+        for (uint32_t j = 0; j < nq * E; j++)
+            same_steps += got[j] == st[j];
+    }
     for (uint32_t j = 0; j < nq * E; j++) {
         const double a = fabs((double)got[j] - ref[j]) / (1.0 + fabs((double)ref[j]));
 
@@ -554,8 +563,9 @@ static void mix_case(const ft_tt_hardware_session *s, const char *label, uint32_
         return;
     }
     if (red) {
-        snprintf(text, sizeof text, "%s: the red is >= 4x farther from fp64 than the model", label);
-        ft_tt_test_check_fmt(text, rc == FT_TT_OK && mean_ref >= 4.0 * mean_model, "mean-abs %.3g vs %.3g, rc=%d",
+        snprintf(text, sizeof text, "%s: the red equals the step model on <= 80%% of outputs", label);
+        ft_tt_test_check_fmt(text, rc == FT_TT_OK && same_steps <= (size_t)(0.8 * nq * E),
+                             "%.1f%% (mean-abs %.3g vs the model's %.3g), rc=%d", 100.0 * (double)same_steps / (nq * E),
                              mean_ref, mean_model, rc);
         return;
     }
@@ -564,6 +574,9 @@ static void mix_case(const ft_tt_hardware_session *s, const char *label, uint32_
                          "max %.3g (model %.3g), mean-abs %.3g (model %.3g), rc=%d", err, err_model, mean_ref,
                          mean_model, rc);
     printf("      %-36s %5.1f%% of outputs equal the model's bf16\n", label, 100.0 * (double)same / (nq * E));
+    snprintf(text, sizeof text, "%s: >= 95%% of outputs equal the step model's (exact sums)", label);
+    ft_tt_test_check_fmt(text, rc == FT_TT_OK && same_steps >= (size_t)(0.95 * nq * E), "%.2f%%",
+                         100.0 * (double)same_steps / (nq * E));
 }
 
 static void timing(const ft_tt_hardware_session *s)

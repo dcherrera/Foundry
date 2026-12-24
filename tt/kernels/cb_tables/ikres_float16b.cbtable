@@ -18,7 +18,7 @@ cb  4  Float16_b 32 32 16 4   # cb_cur      CONV / ADD: cur (h3, dense)
 cb  5  Float16_b 32 32 16 4   # cb_a        MIX: the rows row-stacked, hi then lo
 cb  6  Float16_b 32 32 16 4   # cb_q        MIX: the queries row-stacked, hi then lo
 cb  7  Float16_b 32 32 16 4   # cb_g        MIX + norm: gamma, one strip tile's three pieces at a time
-cb 15  Float16_b 32 32 16 4   # cb_stage    reader-private: the MIX rows' pieces, whole
+cb 15  Float16_b 32 32 16 4   # cb_stage    MIX: the rows' dense h / m pieces (the reader's, then the compute's O)
 
 # intermediates
 cb  8  Float16_b 32 32 16 4   # cb_t0       pair A hi (G's diagonal, S, Z)
@@ -29,8 +29,8 @@ cb 12  Float16_b 32 32 16 4   # cb_inv      the rows' (then the outputs') invers
 cb 14  Float16_b 32 32 16 4   # cb_c0       the coefficients, hi
 cb 17  Float16_b 32 32 16 4   # cb_c1       the coefficients, lo
 cb 18  Float16_b 32 32 16 4   # cb_max      the row max (column 0)
-cb 19  Float16_b 32 32 16 4   # cb_o0       MIX + norm: O, hi, every strip tile
-cb 20  Float16_b 32 32 16 4   # cb_o1       O, lo
+cb 19  Float16_b 32 32 16 4   # cb_o        MIX + norm: one query's O, hi / lo per dense tile
+cb 20  Float16_b 32 32 16 4   # cb_y        MIX: Y_r = C . ROW_r, hi / lo, every r
 
 # out
 cb 16  Float16_b 32 32 16 4   # cb_out      the output vector's pieces (CONV / ADD) or the output tiles (MIX)
