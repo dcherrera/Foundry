@@ -41,7 +41,11 @@ note "fc_cuda_ptx.h md5 $GREEN_MD5"
 # The header without the audio_encoder block must be the base header.
 awk '/^#define FC_PTX_HAVE_AUDIO_ENCODER/{skip=1} /^#endif \/\* FC_CUDA_PTX_H \*\//{skip=0} !skip' \
     cuda/fc_cuda_ptx.h > "$OUT/header_without_encoder.h"
-cmp -s "$OUT/header_without_encoder.h" "$BASE_HEADER" || fail "other modules' PTX changed"
+if ! cmp -s "$OUT/header_without_encoder.h" "$BASE_HEADER"; then
+    diff "$BASE_HEADER" "$OUT/header_without_encoder.h" | head -40 >> "$OUT/summary.txt"
+    for f in cuda_kernels/*.ptx; do echo "$(md5sum "$f")"; done >> "$OUT/summary.txt"
+    fail "other modules' PTX changed"
+fi
 note "every other module byte-identical to the base header"
 "$CUDA/bin/ptxas" -arch=sm_37 -v -o "$OUT/audio_encoder.cubin" cuda_kernels/audio_encoder.ptx \
     > "$OUT/ptxas.txt" 2>&1 || fail ptxas-audio-encoder
