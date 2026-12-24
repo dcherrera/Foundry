@@ -4,7 +4,7 @@
  * @file ft_tt_ikattn_hilo_model.h
  * @brief Host models of one ikattn head (kernels/resident_ikattn_compute.c) for the card tests: the fp64 definition,
  *   the card's hi / lo arithmetic (resident_ikattn_protocol.h §5), and the bf16-point arithmetic of the kernel before
- *   it (build 10: Q x a bf16 scale, K / V, the scores and P packed bf16, the fp32 carry).
+ *   it (2026-12-19: Q x a bf16 scale, K / V, the scores and P packed bf16, the fp32 carry).
  * @status New 2026-12-23.
  * @issues None
  * @todo None
@@ -345,7 +345,7 @@ static inline void ft_ikm_hilo(const ft_ikm_head *h, uint32_t block, bool with_l
     ft_ikm_hilo_x(h, block, with_lolo ? FT_IKM_LOLO : 0u, out);
 }
 
-/** The build-10 kernel's arithmetic (the bf16 points): bf16(bf16(q) x bf16(scale)), K / V / r / the table / the
+/** The 2026-12-19 kernel's arithmetic (the bf16 points): bf16(bf16(q) x bf16(scale)), K / V / r / the table / the
  *  sink at bf16, the scores and P packed bf16, the fp32 carry (hi / lo), the same normalise. out [hd]. */
 static inline void ft_ikm_points16(const ft_ikm_head *h, uint32_t block, float *out)
 {

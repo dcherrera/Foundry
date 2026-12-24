@@ -12,7 +12,7 @@
  *   check of the other groups' output tiles, and the ms per descriptor. The fused gate
  *   (kIkFlagGate): sigmoid(gate) x attention against the same reference, and its control (the
  *   ungated reference must disagree). The arithmetic (tests/ft_tt_ikattn_hilo_model.h): the card
- *   against its hi / lo model (the lo x lo products dropped) and the bf16-point model (the build-10
+ *   against its hi / lo model (the lo x lo products dropped) and the bf16-point model (the 2026-12-19
  *   kernel): it must sit on the hi / lo one.
  *
  * Environment: FT_TT_TENSIX_INDEX (the core), FT_TT_FIRMWARE_DIR (the program directory's
