@@ -8,6 +8,7 @@
 #    in the tree's header (vocoder_ops) must come out byte-identical
 #    to the header the tree came with (up to nvcc's register numbering); ptxas -v for vocoder_ops (registers, stack frame,
 #    spills);
+# 1b. vocoder_ops.cu preprocesses from a copy of cuda_kernels/ alone (as consumers build it);
 # 2. host tests: test-vocoder-math, test-vocoder-ref;
 # 3. on the die (CUDA_VISIBLE_DEVICES from the scheduler): test_vocoder_ops and
 #    test_vocoder_seq must PASS; vocoder_ops.ptx rebuilt with -DFC_VOC_RED=1..6 must fail
@@ -40,6 +41,14 @@ build() {
         make USE_CUDA=1 CC=gcc $TESTS > "$OUT/make_test.txt" 2>&1
 }
 
+# The kernels build from cuda_kernels/ alone (a consumer copies just that directory):
+# make must find every prerequisite of vocoder_ops.ptx and nvcc must preprocess it there.
+rm -rf "$OUT/kcopy" && cp -R cuda_kernels "$OUT/kcopy" && rm -f "$OUT/kcopy"/*.ptx || fail "copy cuda_kernels"
+make -C "$OUT/kcopy" -n NVCC="$CUDA/bin/nvcc" vocoder_ops.ptx > "$OUT/iso.txt" 2>&1 &&
+    (cd "$OUT/kcopy" && "$CUDA/bin/nvcc" -E -arch=sm_37 vocoder_ops.cu -o /dev/null) >> "$OUT/iso.txt" 2>&1 ||
+    { tail -5 "$OUT/iso.txt" >> "$OUT/summary.txt"; fail "vocoder_ops.cu needs files outside cuda_kernels/"; }
+rm -rf "$OUT/kcopy"
+note "vocoder_ops builds from cuda_kernels/ alone"
 build "" vocoder_ops || fail "green build (see make_ptx.txt / make_test.txt)"
 cp cuda/fc_cuda_ptx.h "$OUT/fc_cuda_ptx.h"
 note "fc_cuda_ptx.h md5 $(md5sum cuda/fc_cuda_ptx.h | cut -d' ' -f1)"

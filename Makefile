@@ -607,7 +607,7 @@ endif
 ifdef USE_CUDA
 cuda: cuda/fc_cuda.o
 
-cuda/fc_cuda.o: cuda/fc_cuda.c cuda/fc_cuda.h cuda/fc_cuda_ptx.h cuda/fc_megak.c cuda/fc_megak.h cuda/fc_cuda_encoder.c cuda/fc_cuda_encoder.h cuda/fc_cuda_vocoder.c cuda/fc_cuda_vocoder_seq.c cuda/fc_cuda_vocoder.h cuda/fc_vocoder_shapes.h cuda_kernels/megak_abi.h cuda_kernels/megak_reg.h
+cuda/fc_cuda.o: cuda/fc_cuda.c cuda/fc_cuda.h cuda/fc_cuda_ptx.h cuda/fc_megak.c cuda/fc_megak.h cuda/fc_cuda_encoder.c cuda/fc_cuda_encoder.h cuda/fc_cuda_vocoder.c cuda/fc_cuda_vocoder_seq.c cuda/fc_cuda_vocoder.h cuda_kernels/vocoder_shapes.h cuda_kernels/megak_abi.h cuda_kernels/megak_reg.h
 	$(CC) $(CFLAGS) -c $< -o $@
 
 test-cuda: cuda/tests/test_cuda
@@ -832,7 +832,7 @@ cuda/tests/test_audio_encoder: cuda/tests/test_audio_encoder.c cuda/fc_cuda.c cu
 
 # Vocoder (TTS) kernels (vocoder_ops.cu) vs their C references bit for bit at Kokoro /
 # Chatterbox shapes, with times (ONE K80 die). Own flags as above.
-VOC_GPU_DEPS = cuda/fc_cuda.c cuda/fc_cuda.h cuda/fc_cuda_ptx.h cuda/fc_cuda_vocoder.c cuda/fc_cuda_vocoder_seq.c cuda/fc_cuda_vocoder.h cuda/tests/vocoder_gpu_util.h $(VOC_REF_DEPS) cuda/fc_vocoder_shapes.h
+VOC_GPU_DEPS = cuda/fc_cuda.c cuda/fc_cuda.h cuda/fc_cuda_ptx.h cuda/fc_cuda_vocoder.c cuda/fc_cuda_vocoder_seq.c cuda/fc_cuda_vocoder.h cuda/tests/vocoder_gpu_util.h $(VOC_REF_DEPS) cuda_kernels/vocoder_shapes.h
 test-vocoder-ops: cuda/tests/test_vocoder_ops cuda/tests/test_vocoder_seq
 	./cuda/tests/test_vocoder_ops && ./cuda/tests/test_vocoder_seq
 

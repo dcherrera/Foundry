@@ -11,7 +11,7 @@
  * Each function walks its kernel's own order of operations, so a kernel output must equal
  * the reference's bits (cuda/tests/test_vocoder_ops*.c). The math behind each one is
  * checked against plain double implementations in cuda/tests/test_vocoder_ref.c.
- * Shapes and parameters: cuda/fc_vocoder_shapes.h. Compile with -fno-fast-math
+ * Shapes and parameters: cuda_kernels/vocoder_shapes.h. Compile with -fno-fast-math
  * -ffp-contract=off (the sources refuse a fast-math build).
  *   fc_vocoder_ref.c      conv1d, conv_transpose1d, instance_norm_adain, snake, leaky_relu,
  *                         mish, cfg_combine
@@ -20,7 +20,7 @@
 #ifndef FC_VOCODER_REF_H
 #define FC_VOCODER_REF_H
 
-#include "cuda/fc_vocoder_shapes.h"
+#include "cuda_kernels/vocoder_shapes.h"
 
 #include <stddef.h>
 

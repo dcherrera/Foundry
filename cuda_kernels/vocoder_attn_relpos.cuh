@@ -8,7 +8,7 @@
  * @brief  conformer relative-position attention (ESPnet
  * RelPositionMultiHeadedAttention after rel_shift) (vocoder_ops.cu)
  *
- * Meaning: cuda/fc_vocoder_shapes.h fc_attn_relpos_shape. grid (ceil(T / 64), n_heads),
+ * Meaning: cuda_kernels/vocoder_shapes.h fc_attn_relpos_shape. grid (ceil(T / 64), n_heads),
  * block FC_AR_THREADS = 64 queries. Keys pass in tiles of FC_AR_TILE through shared memory
  * with the positional rows the tile needs: query i and key j read row T-1-i+j, so a tile
  * of 16 keys over 64 queries needs 79 consecutive rows (ps[63 - (i - i0) + (j - j0)]).
