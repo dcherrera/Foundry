@@ -16,6 +16,7 @@
 #
 #   BASE_REF=<commit> bash cuda/tests/run_attn_flash_gate.sh <out dir>
 # Writes <out>/DONE or <out>/FAILED; <out>/summary.txt; <out>/fc_cuda_ptx.h is the header to commit.
+# <out>/attention_block.green.h is its attention block alone (splice it into the committed header).
 set -uo pipefail
 OUT=$(mkdir -p "${1:?out dir}" && cd "$1" && pwd)
 FOUNDRY=$(cd "$(dirname "$0")/../.." && pwd)
@@ -49,6 +50,7 @@ build_test() {
 
 splice "" || fail "green attention.ptx"
 cp cuda/fc_cuda_ptx.h "$OUT/fc_cuda_ptx.h"
+cp "$OUT/attention_block.h" "$OUT/attention_block.green.h"
 other=$(awk '/^#define FC_PTX_HAVE_ATTENTION 1/{s=1;next} s&&/^#define FC_PTX_HAVE_/{s=0} !s' "$OUT/base_ptx.h" | md5sum | cut -d' ' -f1)
 mine=$(awk '/^#define FC_PTX_HAVE_ATTENTION 1/{s=1;next} s&&/^#define FC_PTX_HAVE_/{s=0} !s' cuda/fc_cuda_ptx.h | md5sum | cut -d' ' -f1)
 [ "$other" = "$mine" ] || fail "modules outside attention changed in the spliced header"
