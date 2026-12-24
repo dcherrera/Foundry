@@ -1,23 +1,27 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
 /* Copyright (C) 2026 David (Corey) Herrera */
 /*
- * encoder_im2col.cuh — im2col for a 3x3 stride-2 pad-1 conv2d (audio_encoder.cu)
+ * encoder_im2col.cuh — im2col for a 3x3 conv2d, stride 1 or 2, any top / left padding, a chunk
+ * of output rows (audio_encoder.cu)
  *
  * Input element (b, c, h, w) — PyTorch's NCHW meaning — sits at x[b*sb + c*sc + h*sh + w*sw]
  * (element strides), so the caller's layout is free. Output col is row-major [N][K] with
- * K = C*9, k = c*9 + kh*3 + kw (the order of a PyTorch weight [Cout][Cin][3][3] flattened),
- * N = B*Ho*Wo, Ho = (H - 1)/2 + 1, Wo = (W - 1)/2 + 1. Row n is (b, ho, wo) row-major for
- * order 0 and (b, wo, ho) for order 1. Then conv = col x W^T (one GEMM, rows = positions,
- * cols = channels), so a bias is per column (fc_bias_gelu_erf_nx). Out-of-range taps are 0.
- * A copy: bit-exact by construction. One thread per col element.
+ * K = C*9, k = c*9 + kh*3 + kw (the order of a PyTorch weight [Cout][Cin][3][3] flattened).
+ * The output grid is ho_n x wo_n (the host sizes it from H, W, stride and all four pads); this
+ * call writes output rows ho in [ho0, ho0 + n_ho), so N = B * n_ho * wo_n. Row n is
+ * (b, ho - ho0, wo) row-major for order 0 and (b, wo, ho - ho0) for order 1. Tap (kh, kw) of
+ * output (ho, wo) reads h = stride*ho - pad_t + kh, w = stride*wo - pad_l + kw; out-of-range
+ * taps are 0 (bottom / right padding falls out of that). Then conv = col x W^T (one GEMM,
+ * rows = positions, cols = channels). A copy: bit-exact by construction. One thread per col
+ * element. The audio stem's 3x3 stride-2 pad-1 conv is stride 2, pads 1, the whole grid.
  */
 
-__global__ void fc_im2col_3x3s2(const float *x, float *col, int B, int C, int H, int W,
-                                int sb, int sc, int sh, int sw, int order)
+__global__ void fc_im2col_3x3(const float *x, float *col, int B, int C, int H, int W, int sb,
+                              int sc, int sh, int sw, int order, int stride, int pad_t,
+                              int pad_l, int ho0, int n_ho, int wo_n)
 {
-    int ho_n = (H - 1) / 2 + 1, wo_n = (W - 1) / 2 + 1;
     size_t K = (size_t)C * 9;
-    size_t total = (size_t)B * ho_n * wo_n * K;
+    size_t total = (size_t)B * n_ho * wo_n * K;
     size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
     if (idx >= total)
         return;
@@ -25,20 +29,21 @@ __global__ void fc_im2col_3x3s2(const float *x, float *col, int B, int C, int H,
     int k = (int)(idx - n * K);
     int c = k / 9, kk = k - c * 9;
     int kh = kk / 3, kw = kk - kh * 3;
-    int per_b = ho_n * wo_n;
+    int per_b = n_ho * wo_n;
     int b = (int)(n / (size_t)per_b), rem = (int)(n - (size_t)b * per_b);
     int ho, wo;
     if (order == 0) {
         ho = rem / wo_n;
         wo = rem - ho * wo_n;
     } else {
-        wo = rem / ho_n;
-        ho = rem - wo * ho_n;
+        wo = rem / n_ho;
+        ho = rem - wo * n_ho;
     }
+    ho += ho0;
 #if FC_ENC_RED == 3
-    int h = 2 * ho + kh, w = 2 * wo + kw;   /* red: padding offset dropped */
+    int h = stride * ho + kh, w = stride * wo + kw;   /* red: padding offset dropped */
 #else
-    int h = 2 * ho - 1 + kh, w = 2 * wo - 1 + kw;
+    int h = stride * ho - pad_t + kh, w = stride * wo - pad_l + kw;
 #endif
     float v = 0.0f;
     if (h >= 0 && h < H && w >= 0 && w < W)

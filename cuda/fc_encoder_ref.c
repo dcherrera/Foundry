@@ -19,7 +19,9 @@
 #include <string.h>
 
 #define FC_REF_LN_THREADS 256    /* encoder_layer_norm.cuh FC_LN_THREADS */
-#define FC_REF_AW_HEAD_DIM 64    /* encoder_attn_window.cuh FC_AW_HEAD_DIM */
+#define FC_REF_AW_CHUNK 64       /* encoder_attn_window.cuh FC_AW_CHUNK */
+#define FC_REF_AW_MAX_DIM 512    /* the largest head dim it instantiates */
+#define FC_REF_AW_MAX_LANES (FC_REF_AW_MAX_DIM / FC_REF_AW_CHUNK)
 
 /* The kernel's block sum: partials in red[], halving s = 128 .. 1. */
 static float ref_block_sum(float *red)
@@ -86,19 +88,19 @@ void fc_ref_bias_gelu_erf_nx(float *x, const float *bias, int rows, int cols, in
         }
 }
 
-void fc_ref_im2col_3x3s2(const float *x, float *col, int B, int C, int H, int W,
-                         int sb, int sc, int sh, int sw, int order)
+void fc_ref_im2col_3x3(const float *x, float *col, int B, int C, int H, int W, int sb, int sc,
+                       int sh, int sw, int order, int stride, int pad_t, int pad_l, int ho0,
+                       int n_ho, int wo_n)
 {
-    int ho_n = (H - 1) / 2 + 1, wo_n = (W - 1) / 2 + 1;
     size_t K = (size_t)C * 9, n = 0;
     for (int b = 0; b < B; b++)
-        for (int o1 = 0; o1 < (order == 0 ? ho_n : wo_n); o1++)
-            for (int o2 = 0; o2 < (order == 0 ? wo_n : ho_n); o2++, n++) {
-                int ho = order == 0 ? o1 : o2, wo = order == 0 ? o2 : o1;
+        for (int o1 = 0; o1 < (order == 0 ? n_ho : wo_n); o1++)
+            for (int o2 = 0; o2 < (order == 0 ? wo_n : n_ho); o2++, n++) {
+                int ho = ho0 + (order == 0 ? o1 : o2), wo = order == 0 ? o2 : o1;
                 for (int c = 0; c < C; c++)
                     for (int kh = 0; kh < 3; kh++)
                         for (int kw = 0; kw < 3; kw++) {
-                            int h = 2 * ho - 1 + kh, w = 2 * wo - 1 + kw;
+                            int h = stride * ho - pad_t + kh, w = stride * wo - pad_l + kw;
                             float v = 0.0f;
                             if (h >= 0 && h < H && w >= 0 && w < W)
                                 v = x[(size_t)b * sb + (size_t)c * sc + (size_t)h * sh +
@@ -108,49 +110,98 @@ void fc_ref_im2col_3x3s2(const float *x, float *col, int B, int C, int H, int W,
             }
 }
 
-/* One query of one head over keys [start, end), the kernel's online softmax. */
-static void ref_attn_query(const float *qr, const float *k, const float *v, float *o,
-                           int ld_qkv, int hoff, int start, int end, float scale)
+void fc_ref_im2col_3x3s2(const float *x, float *col, int B, int C, int H, int W,
+                         int sb, int sc, int sh, int sw, int order)
 {
-    float acc[FC_REF_AW_HEAD_DIM], m = 0.0f, l = 0.0f;
-    for (int j = start; j < end; j++) {
-        const float *kr = k + (size_t)j * ld_qkv + hoff;
-        const float *vr = v + (size_t)j * ld_qkv + hoff;
+    fc_ref_im2col_3x3(x, col, B, C, H, W, sb, sc, sh, sw, order, 2, 1, 1, 0, (H - 1) / 2 + 1,
+                      (W - 1) / 2 + 1);
+}
+
+/* The kernel's score: lane partials (fma chains over 64 dims each), butterfly-summed as lane
+ * 0 sees it (xor 1, then 2, then 4), then times scale. */
+static float ref_attn_score(const float *qr, const float *kr, int D, float scale)
+{
+    float part[FC_REF_AW_MAX_LANES];
+    int G = D / FC_REF_AW_CHUNK;
+    for (int g = 0; g < G; g++) {
         float s = 0.0f;
-        for (int d = 0; d < FC_REF_AW_HEAD_DIM; d++)
-            s = fmaf(qr[d], kr[d], s);
-        s = s * scale;
-        if (j == start) {
+        for (int d = 0; d < FC_REF_AW_CHUNK; d++)
+            s = fmaf(qr[g * FC_REF_AW_CHUNK + d], kr[g * FC_REF_AW_CHUNK + d], s);
+        part[g] = s;
+    }
+    for (int off = 1; off < G; off <<= 1) {
+        float next[FC_REF_AW_MAX_LANES];
+        for (int g = 0; g < G; g++)
+            next[g] = part[g] + part[g ^ off];
+        memcpy(part, next, sizeof(float) * (size_t)G);
+    }
+    return part[0] * scale;
+}
+
+/* One query of one head over keys [lo, hi) (mask applied), the kernel's online softmax. */
+static void ref_attn_query(const float *qr, const float *k, const float *v, float *o,
+                           int ld_k, int ld_v, int koff, int lo, int hi,
+                           const unsigned char *kmask, int D, float scale)
+{
+    float acc[FC_REF_AW_MAX_DIM], m = 0.0f, l = 0.0f;
+    int seen = 0;
+    for (int j = lo; j < hi; j++) {
+        if (kmask && !kmask[j])
+            continue;
+        const float *vr = v + (size_t)j * ld_v + koff;
+        float s = ref_attn_score(qr, k + (size_t)j * ld_k + koff, D, scale);
+        if (!seen) {
+            seen = 1;
             m = s;
             l = 1.0f;
-            memcpy(acc, vr, sizeof acc);
+            memcpy(acc, vr, sizeof(float) * (size_t)D);
         } else if (s > m) {
             float c = fc_em_expf(m - s);
             l = l * c + 1.0f;
-            for (int d = 0; d < FC_REF_AW_HEAD_DIM; d++)
+            for (int d = 0; d < D; d++)
                 acc[d] = fmaf(acc[d], c, vr[d]);
             m = s;
         } else {
             float p = fc_em_expf(s - m);
             l = l + p;
-            for (int d = 0; d < FC_REF_AW_HEAD_DIM; d++)
+            for (int d = 0; d < D; d++)
                 acc[d] = fmaf(p, vr[d], acc[d]);
         }
     }
-    for (int d = 0; d < FC_REF_AW_HEAD_DIM; d++)
-        o[d] = acc[d] / l;
+    for (int d = 0; d < D; d++)
+        o[d] = seen ? acc[d] / l : 0.0f;
+}
+
+void fc_ref_attn_bidir(const float *q, const float *k, const float *v, float *out,
+                       const fc_attn_bidir_shape *s, const unsigned char *kmask,
+                       const int *cu_q, const int *cu_k, int n_win)
+{
+    int D = s->head_dim, per_kv = s->n_heads / s->n_kv_heads;
+    for (int w = 0; w < n_win; w++) {
+        int qs = cu_q ? cu_q[w] : 0, qe = cu_q ? cu_q[w + 1] : s->n_q;
+        int k0 = cu_k ? cu_k[w] : 0, ke = cu_k ? cu_k[w + 1] : s->n_k;
+        for (int h = 0; h < s->n_heads; h++) {
+            int koff = (h / per_kv) * D;
+            for (int qi = qs; qi < qe; qi++) {
+                int lo = k0, hi = ke;
+                if (s->radius > 0) {
+                    lo = k0 + (qi - qs) - s->radius > k0 ? k0 + (qi - qs) - s->radius : k0;
+                    hi = k0 + (qi - qs) + s->radius + 1 < ke ? k0 + (qi - qs) + s->radius + 1
+                                                             : ke;
+                }
+                ref_attn_query(q + (size_t)qi * s->ld_q + (size_t)h * D, k, v,
+                               out + (size_t)qi * s->ld_out + (size_t)h * D, s->ld_k, s->ld_v,
+                               koff, lo, hi, kmask, D, s->scale);
+            }
+        }
+    }
 }
 
 void fc_ref_attn_window_bidir(const float *q, const float *k, const float *v, float *out,
                               int ld_qkv, int ld_out, const int *cu_seqlens, int n_win,
                               int n_heads, float scale)
 {
-    for (int w = 0; w < n_win; w++)
-        for (int h = 0; h < n_heads; h++) {
-            int hoff = h * FC_REF_AW_HEAD_DIM;
-            for (int qi = cu_seqlens[w]; qi < cu_seqlens[w + 1]; qi++)
-                ref_attn_query(q + (size_t)qi * ld_qkv + hoff, k, v,
-                               out + (size_t)qi * ld_out + hoff, ld_qkv, hoff, cu_seqlens[w],
-                               cu_seqlens[w + 1], scale);
-        }
+    fc_attn_bidir_shape s = { n_heads, n_heads, FC_REF_AW_CHUNK, 0, 0, ld_qkv, ld_qkv, ld_qkv,
+                              ld_out, 0, 0, scale };
+    fc_ref_attn_bidir(q, k, v, out, &s, NULL, cu_seqlens, cu_seqlens, n_win);
 }
