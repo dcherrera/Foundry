@@ -1,7 +1,11 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
 /* Copyright (C) 2026 David (Corey) Herrera */
-/*
- * fc_vocoder_ref.c — C references of the vocoder convolutions, instance norm + AdaIN and
+/**
+ * @file   fc_vocoder_ref.c
+ * @status complete
+ * @issues None
+ * @todo   None
+ * @brief  C references of the vocoder convolutions, instance norm + AdaIN and
  * elementwise kernels, bit for bit (fc_vocoder_ref.h)
  *
  * Each loop walks its kernel's order: ci then k for the convolutions (every tap, padding

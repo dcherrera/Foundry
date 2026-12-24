@@ -1,7 +1,11 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
 /* Copyright (C) 2026 David (Corey) Herrera */
-/*
- * vocoder_lstm.cuh — a whole LSTM sequence in one persistent launch, both directions at
+/**
+ * @file   vocoder_lstm.cuh
+ * @status complete
+ * @issues None
+ * @todo   None
+ * @brief  a whole LSTM sequence in one persistent launch, both directions at
  * once (vocoder_ops.cu)
  *
  * grid ndir (block d = direction d: 0 forward, 1 reverse), block FC_VL_THREADS = 32 warps;
@@ -56,9 +60,9 @@ fc_lstm_seq(const float *gx, const float *w_hh, const float *b_hh, float *y, int
 #else
             float ig = fc_vm_sigmoidf(gates[tid]), fg = fc_vm_sigmoidf(gates[H + tid]);
 #endif
-            float gg = fc_em_tanhf(gates[2 * H + tid]), og = fc_vm_sigmoidf(gates[3 * H + tid]);
+            float gg = fc_vm_tanhf(gates[2 * H + tid]), og = fc_vm_sigmoidf(gates[3 * H + tid]);
             c = __fmaf_rn(fg, c, __fmul_rn(ig, gg));
-            float hv = __fmul_rn(og, fc_em_tanhf(c));
+            float hv = __fmul_rn(og, fc_vm_tanhf(c));
             h[tid] = hv;
             y[(size_t)(d * H + tid) * y_rs + (size_t)t * y_ts] = hv;
         }

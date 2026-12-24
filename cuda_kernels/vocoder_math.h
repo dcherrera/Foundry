@@ -1,10 +1,14 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
 /* Copyright (C) 2026 David (Corey) Herrera */
-/*
- * vocoder_math.h — deterministic sin, cos, atan2, sigmoid and Mish for the vocoder kernels
+/**
+ * @file   vocoder_math.h
+ * @status complete
+ * @issues None
+ * @todo   None
+ * @brief  deterministic sin, cos, atan2, sigmoid and Mish for the vocoder kernels
  * (vocoder_ops.cu) and their C references (cuda/fc_vocoder_ref.c)
  *
- * Built on encoder_math.h (its exp, tanh and IEEE-op macros), for the same reason: the CUDA
+ * Built on encoder_math.h (its exp and IEEE-op macros), for the same reason: the CUDA
  * math library and libm differ, so a kernel calling sinf or atan2f cannot be bit-exact
  * against a C reference. Only IEEE add, mul, fma, div, sqrt and floor appear here, in a
  * fixed order; the host build needs -fno-fast-math -ffp-contract=off.
@@ -21,6 +25,7 @@
  *   fc_vm_atan2(y, x)           atan of |y/x| or |x/y| (<= 1), two half-angle reductions
  *                               (u / (1 + sqrt(1 + u^2))), 11-term series, quadrant from the
  *                               signs (a -0 y gives -pi for x < 0, as C's atan2).
+ *   fc_vm_tanh(x), fc_vm_tanhf(x)  tanh in double: expm1 series below |x| = 0.5, exp above.
  *   fc_vm_sigmoidf(x)           1 / (1 + exp(-x)), double, rounded once.
  *   fc_vm_mishf(x)              x tanh(softplus(x)) = x n / (n + 2), n = e^x (e^x + 2), in
  *                               double; x >= 20 returns x (as softplus's threshold).
@@ -195,6 +200,51 @@ FC_EM_FN double fc_vm_atan2(double y, double x)
                     : FC_EM_DADD(FC_EM_DSUB(FC_VM_PIO2, b), FC_VM_PIO2_RLO);
     }
     return neg_y ? -a : a;
+}
+
+/* expm1(y) for |y| <= 1: Horner over 1/n!, n = FC_VM_EXPM1_TERMS .. 1 (constants folded by the
+ * compiler, IEEE on both sides; the loop unrolls to immediates on the device). */
+#define FC_VM_EXPM1_TERMS 20
+FC_EM_FN double fc_vm_expm1_small(double y)
+{
+    const double inv_fact[21] = {
+        1.0, 1.0, 1.0 / 2.0, 1.0 / 6.0, 1.0 / 24.0, 1.0 / 120.0, 1.0 / 720.0, 1.0 / 5040.0,
+        1.0 / 40320.0, 1.0 / 362880.0, 1.0 / 3628800.0, 1.0 / 39916800.0, 1.0 / 479001600.0,
+        1.0 / 6227020800.0, 1.0 / 87178291200.0, 1.0 / 1307674368000.0,
+        1.0 / 20922789888000.0, 1.0 / 355687428096000.0, 1.0 / 6402373705728000.0,
+        1.0 / 121645100408832000.0, 1.0 / 2432902008176640000.0,
+    };
+    double p = inv_fact[FC_VM_EXPM1_TERMS];
+#if defined(__CUDACC__) || defined(__CUDA__)
+#pragma unroll
+#endif
+    for (int n = FC_VM_EXPM1_TERMS - 1; n >= 1; n--)
+        p = FC_EM_DFMA(p, y, inv_fact[n]);
+    return FC_EM_DMUL(p, y);
+}
+
+/* tanh in double: |x| < 0.5 through e / (e + 2), e = expm1(2|x|) (no cancellation near 0);
+ * else (1 - e) / (1 + e), e = exp(-2|x|); |x| >= 20 is +-1 (tanh(20) rounds to 1). */
+FC_EM_FN double fc_vm_tanh(double x)
+{
+    double ax = x < 0.0 ? -x : x;
+    double r;
+    if (ax >= 20.0) {
+        r = 1.0;
+    } else if (ax < 0.5) {
+        double e = fc_vm_expm1_small(FC_EM_DMUL(2.0, ax));
+        r = FC_EM_DDIV(e, FC_EM_DADD(e, 2.0));
+    } else {
+        double e = fc_em_exp(FC_EM_DMUL(-2.0, ax));
+        r = FC_EM_DDIV(FC_EM_DSUB(1.0, e), FC_EM_DADD(1.0, e));
+    }
+    return x < 0.0 ? -r : r;
+}
+
+/* tanh of a float, rounded once to float (LSTM gates, the harmonic source's merge). */
+FC_EM_FN float fc_vm_tanhf(float x)
+{
+    return (float)fc_vm_tanh((double)x);
 }
 
 /* 1 / (1 + exp(-x)), rounded once to float (LSTM gates). */

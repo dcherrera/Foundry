@@ -1,7 +1,11 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
 /* Copyright (C) 2026 David (Corey) Herrera */
-/*
- * vocoder_sinegen.cuh — harmonic source of an NSF vocoder: SineGen + the linear merge and
+/**
+ * @file   vocoder_sinegen.cuh
+ * @status complete
+ * @issues None
+ * @todo   None
+ * @brief  harmonic source of an NSF vocoder: SineGen + the linear merge and
  * tanh of SourceModuleHnNSF (vocoder_ops.cu)
  *
  * Meaning: cuda/fc_vocoder_shapes.h fc_sinegen_params. Two launches:
@@ -103,5 +107,5 @@ __global__ void fc_sinegen_apply(const float *f0, const void *scratch, const flo
             v = __fadd_rn(v, __fmul_rn(namp, noise[(size_t)h * L + j]));
         acc = __fmaf_rn(merge_w[h], v, acc);
     }
-    out[j] = fc_em_tanhf(__fadd_rn(acc, merge_b));
+    out[j] = fc_vm_tanhf(__fadd_rn(acc, merge_b));
 }

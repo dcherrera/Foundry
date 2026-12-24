@@ -1,7 +1,11 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
 /* Copyright (C) 2026 David (Corey) Herrera */
-/*
- * vocoder_instance_norm.cuh — instance norm over time + AdaIN + a fused activation
+/**
+ * @file   vocoder_instance_norm.cuh
+ * @status complete
+ * @issues None
+ * @todo   None
+ * @brief  instance norm over time + AdaIN + a fused activation
  * (vocoder_ops.cu)
  *
  * x, y [B][C][T]; one block of FC_VIN_THREADS per (c, b) row (grid (C, B)). Statistics in

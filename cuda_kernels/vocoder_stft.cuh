@@ -1,7 +1,11 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
 /* Copyright (C) 2026 David (Corey) Herrera */
-/*
- * vocoder_stft.cuh — direct-DFT STFT and iSTFT for the vocoders' small n_fft (16, 20)
+/**
+ * @file   vocoder_stft.cuh
+ * @status complete
+ * @issues None
+ * @todo   None
+ * @brief  direct-DFT STFT and iSTFT for the vocoders' small n_fft (16, 20)
  * (vocoder_ops.cu)
  *
  * Meaning: cuda/fc_vocoder_shapes.h fc_stft_shape / fc_istft_shape. All math is double,

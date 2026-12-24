@@ -1,7 +1,11 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
 /* Copyright (C) 2026 David (Corey) Herrera */
-/*
- * vocoder_ops.cu — kernels for neural vocoders and TTS front ends (iSTFTNet / HiFT style):
+/**
+ * @file   vocoder_ops.cu
+ * @status complete
+ * @issues None
+ * @todo   None
+ * @brief  kernels for neural vocoders and TTS front ends (iSTFTNet / HiFT style):
  * 1-D convolution and transposed convolution, instance norm + AdaIN with a fused snake or
  * leaky ReLU, snake / snake_beta, Mish, a persistent bidirectional LSTM, the NSF harmonic
  * source, small-n_fft STFT / iSTFT, conformer relative-position attention and the
