@@ -48,9 +48,10 @@ note "every other module byte-identical to the base header"
 grep -E 'Compiling|Used|stack frame|spill' "$OUT/ptxas.txt" >> "$OUT/summary.txt"
 if grep -q warning "$OUT/make_test.txt"; then note "gcc warnings: see make_test.txt"; fi
 
-make CC=gcc test-encoder-math > "$OUT/encoder_math.txt" 2>&1 || fail "test-encoder-math"
-make CC=gcc test-encoder-ref > "$OUT/encoder_ref.txt" 2>&1 || fail "test-encoder-ref"
-note "host: $(grep -h 'total' "$OUT/encoder_math.txt" "$OUT/encoder_ref.txt" | tr -s ' ' | tr '\n' ';')"
+for t in encoder-math encoder-ref; do
+    make CC=gcc test-$t > "$OUT/$t.txt" 2>&1 || { tail -30 "$OUT/$t.txt" >> "$OUT/summary.txt"; fail "test-$t"; }
+done
+note "host: $(grep -h 'total' "$OUT/encoder-math.txt" "$OUT/encoder-ref.txt" | tr -s ' ' | tr '\n' ';')"
 if [ "$MODE" = build ]; then
     echo BUILT > "$OUT/BUILT"
     exit 0
@@ -61,7 +62,7 @@ note "die CUDA_VISIBLE_DEVICES=${CUDA_VISIBLE_DEVICES:-unset}"
 rc=$?
 note "gate rc=$rc: $(grep -E 'total' "$OUT/gate.txt" | tr -s ' ')"
 grep -E 'sgemm' "$OUT/gate.txt" >> "$OUT/summary.txt"
-[ "$rc" = 0 ] || fail "gate rc=$rc"
+[ "$rc" = 0 ] || { grep -E "FAIL|mismatch|differ|Expected" "$OUT/gate.txt" | head -30 >> "$OUT/summary.txt"; fail "gate rc=$rc"; }
 
 for red in 1 2 3 4 5; do
     build "-DFC_ENC_RED=$red" || fail "red build $red"
