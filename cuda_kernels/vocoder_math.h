@@ -29,6 +29,8 @@
  *   fc_vm_sigmoidf(x)           1 / (1 + exp(-x)), double, rounded once.
  *   fc_vm_mishf(x)              x tanh(softplus(x)) = x n / (n + 2), n = e^x (e^x + 2), in
  *                               double; x >= 20 returns x (as softplus's threshold).
+ *   fc_vm_gelu_tanhf(x)         0.5 x (1 + tanh(u)) as x / (1 + e^(-2u)), double,
+ *                               rounded once.
  * Accuracy against libm (cuda/tests/test_vocoder_math.c): sin, cos and atan2 within a few
  * double ulps; the float functions at most 1 float ulp from libm's double rounded to float.
  */
@@ -266,6 +268,22 @@ FC_EM_FN float fc_vm_mishf(float xf)
     double e = fc_em_exp(x);
     double n = FC_EM_DMUL(e, FC_EM_DADD(e, 2.0));
     return (float)FC_EM_DDIV(FC_EM_DMUL(x, n), FC_EM_DADD(n, 2.0));
+}
+
+/* GELU, tanh form (PyTorch approximate = "tanh"): 0.5 x (1 + tanh(u)), u = sqrt(2 / pi) (x +
+ * 0.044715 x^3), computed as x / (1 + e^(-2u)) (the same value; 1 + tanh(u) cancels for x
+ * below about -4), in double, rounded once to float. */
+#define FC_VM_SQRT_2_OVER_PI 0.79788456080286535588
+FC_EM_FN float fc_vm_gelu_tanhf(float xf)
+{
+    double x = (double)xf;
+    double x3 = FC_EM_DMUL(FC_EM_DMUL(x, x), x);
+#if !defined(FC_VM_RED) || FC_VM_RED != 4
+    double u = FC_EM_DMUL(FC_VM_SQRT_2_OVER_PI, FC_EM_DFMA(0.044715, x3, x));
+#else
+    double u = FC_EM_DMUL(FC_VM_SQRT_2_OVER_PI, FC_EM_DFMA(0.0447, x3, x));   /* red 4 */
+#endif
+    return (float)FC_EM_DDIV(x, FC_EM_DADD(1.0, fc_em_exp(FC_EM_DMUL(-2.0, u))));
 }
 
 #endif /* FC_VOCODER_MATH_H */

@@ -8,12 +8,12 @@
  * between them says nothing about accuracy; this test does. Bounds: sin and cos of turns
  * and sin of radians within 4 double ulps of libm's value or 2^-53 absolute near a zero
  * (|x| <= 1e5 radians); atan2 within 4 ulps over every quadrant; twiddles exact at the
- * quarter turns; sigmoidf and mishf within 1 float ulp of libm's double result rounded to
+ * quarter turns; sigmoidf, mishf and gelu_tanhf within 1 float ulp of libm's double result rounded to
  * float over [-30, 30] at a stride (Mish also out to 1e4).
  *
  * Red proof: build with -DFC_VM_RED=1 (atan without its half-angle reductions), 2 (sin's
- * Cody-Waite reduction without its low part) or 3 (Mish without the x >= 20 cutoff); each
- * must fail.
+ * Cody-Waite reduction without its low part), 3 (Mish without the x >= 20 cutoff) or 4
+ * (GELU-tanh with 0.0447 for 0.044715); each must fail.
  *
  * Build: make test-vocoder-math (compiled -fno-fast-math -ffp-contract=off).
  */
@@ -178,6 +178,30 @@ static void test_sigmoid_mish_accuracy(void)
     ASSERT_TRUE(fc_vm_mishf(-1000.0f) == 0.0f);   /* -0 or +0 */
 }
 
+/* libm in the tanh form (cancels below about -4) and in the sigmoid form (does not). */
+static float gelu_tanh_libm(float x)
+{
+    double d = (double)x;
+    return (float)(0.5 * d * (1.0 + tanh(0.79788456080286535588 * (d + 0.044715 * d * d * d))));
+}
+
+static float gelu_sigmoid_libm(float x)
+{
+    double d = (double)x;
+    return (float)(d / (1.0 + exp(-2.0 * 0.79788456080286535588 * (d + 0.044715 * d * d * d))));
+}
+
+/* 1 ulp from the tanh form on [-3, 30], from the sigmoid form on [-30, 30]. */
+static void test_gelu_tanh_accuracy(void)
+{
+    int wt = worst_float_ulps(fc_vm_gelu_tanhf, gelu_tanh_libm, -3.0f, 30.0f, 2047);
+    int ws = worst_float_ulps(fc_vm_gelu_tanhf, gelu_sigmoid_libm, -30.0f, 30.0f, 2047);
+    printf("  gelu_tanhf worst %d ulp (tanh form, [-3, 30]), %d ulp (sigmoid form)\n", wt, ws);
+    ASSERT_TRUE(wt <= 1 && ws <= 1);
+    ASSERT_TRUE(fc_vm_gelu_tanhf(0.0f) == 0.0f && fc_vm_gelu_tanhf(100.0f) == 100.0f);
+    ASSERT_TRUE(fc_vm_gelu_tanhf(-1000.0f) == 0.0f);   /* -0 */
+}
+
 int main(void)
 {
     printf("vocoder_math accuracy\n");
@@ -186,6 +210,7 @@ int main(void)
     RUN_TEST(sin_radians_accuracy);
     RUN_TEST(atan2_accuracy);
     RUN_TEST(sigmoid_mish_accuracy);
+    RUN_TEST(gelu_tanh_accuracy);
     TEST_REPORT();
     return __ft_failed ? 1 : 0;
 }
