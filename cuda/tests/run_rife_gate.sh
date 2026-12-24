@@ -11,13 +11,14 @@
 #    other modules as they are + the NEW blocks) goes to <out>/fc_cuda_ptx.commit.h and, on DONE,
 #    the NEW blocks gzip + base64 into the log; ptxas -v for rife_ops (registers, stack frame,
 #    spills);
-# 2. host: test-encoder-math, test-rife-ref and its mutants (cuda/tests/rife_ref_mutants.sh);
+# 2. host: test-encoder-math, test-rife-ref and its mutants (cuda/tests/rife_ref_mutants.sh); skipped in
+#    "die" mode, for a GPU host that only drives the die (step 2 then runs on a CPU box);
 # 3. on the die (CUDA_VISIBLE_DEVICES from the scheduler): test_rife_ops must PASS; every red
 #    must FAIL: rife_ops.ptx with -DFC_RIFE_RED=1..11 against test_rife_ops quick; the clean
 #    header is rebuilt and must match the first build.
 # The tree must be writable (it rebuilds cuda_kernels/*.ptx, cuda/fc_cuda_ptx.h and the test).
 #
-#   bash cuda/tests/run_rife_gate.sh <out dir> [build]
+#   bash cuda/tests/run_rife_gate.sh <out dir> [run|die|build]
 # Writes <out>/DONE (or BUILT for "build", which touches no GPU) or <out>/FAILED with the step;
 # <out>/summary.txt has one line per step; <out>/metrics.txt the @assay lines of the green run.
 set -uo pipefail
@@ -77,12 +78,14 @@ note "commit header md5 $(md5sum "$OUT/fc_cuda_ptx.commit.h" | cut -d' ' -f1)"
 grep -E 'Compiling|Used|stack frame|spill' "$OUT/ptxas.txt" >> "$OUT/summary.txt"
 if grep -q warning "$OUT/make_test.txt"; then note "gcc warnings: see make_test.txt"; fi
 
-for t in test-encoder-math test-rife-ref; do
-    make CC=gcc "$t" > "$OUT/$t.txt" 2>&1 || { tail -30 "$OUT/$t.txt" >> "$OUT/summary.txt"; fail "$t"; }
-    note "host $t: $(tail -1 "$OUT/$t.txt")"
-done
-bash cuda/tests/rife_ref_mutants.sh > "$OUT/rife_ref_mutants.txt" 2>&1 || fail "rife_ref_mutants"
-note "host rife_ref_mutants: $(tail -1 "$OUT/rife_ref_mutants.txt")"
+if [ "$MODE" != die ]; then
+    for t in test-encoder-math test-rife-ref; do
+        make CC=gcc "$t" > "$OUT/$t.txt" 2>&1 || { tail -30 "$OUT/$t.txt" >> "$OUT/summary.txt"; fail "$t"; }
+        note "host $t: $(tail -1 "$OUT/$t.txt")"
+    done
+    bash cuda/tests/rife_ref_mutants.sh > "$OUT/rife_ref_mutants.txt" 2>&1 || fail "rife_ref_mutants"
+    note "host rife_ref_mutants: $(tail -1 "$OUT/rife_ref_mutants.txt")"
+fi
 if [ "$MODE" = build ]; then
     echo BUILT > "$OUT/BUILT"
     exit 0
