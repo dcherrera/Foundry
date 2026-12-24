@@ -131,7 +131,7 @@ static inline float ft_iks_slice_b(float x, int phase)
 
 /** dst[i][j] += sum_k b[i][k] a[k][j] for i < rows, j < cols: 2 inner blocks x 4 phases, each a rule sum, each added
  *  to Dst in fp32. a_t: a is given transposed (a[j][k]). */
-static inline void ft_iks_mm(ft_iks_tile dst, const ft_iks_tile b, const ft_iks_tile a, int a_t, int rows, int cols,
+static inline void ft_iks_mm(ft_iks_tile dst, ft_iks_tile b, ft_iks_tile a, int a_t, int rows, int cols,
                              ft_iks_rule rule)
 {
     for (int i = 0; i < rows; i++)
