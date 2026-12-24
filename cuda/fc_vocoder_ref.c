@@ -12,7 +12,9 @@
 #if defined(__FAST_MATH__)
 #error "fc_vocoder_ref.c needs -fno-fast-math (the kernels round every operation IEEE)"
 #endif
+#if defined(__clang__)
 #pragma STDC FP_CONTRACT OFF
+#endif
 
 #ifndef FC_VOC_REF_RED
 #define FC_VOC_REF_RED 0   /* red mutations for cuda/tests/test_vocoder_ref.c */
