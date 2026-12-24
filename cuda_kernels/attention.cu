@@ -64,6 +64,14 @@
  * q.k dot, and the register-accumulator cap on GQA group size. */
 #define FC_ATTN_TILE_KEYS  16
 #define FC_ATTN_DOT_LANES  16
+/* Keys one scoring pass of the fp32 flash kernels covers: head_dim / 16 (one 16-lane group per
+ * key). Red (cuda/tests/test_attn_flash_hd.c): one pass per tile, so a head_dim below 256 leaves
+ * keys unscored. */
+#if defined(FC_ATTN_RED) && FC_ATTN_RED == 1
+#define FC_ATTN_KEY_STEP FC_ATTN_TILE_KEYS
+#else
+#define FC_ATTN_KEY_STEP ((int)blockDim.x / FC_ATTN_DOT_LANES)
+#endif
 #define FC_ATTN_MAX_GROUPS 8
 
 /* K-tile row stride, in floats. The tile is read as k_s[ky*stride + lane +
@@ -261,14 +269,21 @@ __global__ void fc_attn_flash_prefill(const float *q, const float *k_cache,
          * same ascending order the g-outer form used, so this is pure operand
          * motion. part[] is indexed only by the unrolled compile-time g, for
          * the same reason acc[] is -- a runtime-bounded loop would push it to
-         * LOCAL memory and cost an LDL/STL round trip per element. */
-        {
+         * LOCAL memory and cost an LDL/STL round trip per element.
+         *
+         * A block of head_dim threads scores head_dim / 16 keys per pass, so
+         * a head_dim below 16 * FC_ATTN_TILE_KEYS (256) takes several passes
+         * over the tile (uniform trip count: the shuffles stay warp-uniform).
+         * At head_dim 256 it is one pass with the same arithmetic. */
+        for (int kb = 0; kb < FC_ATTN_TILE_KEYS;
+             kb += FC_ATTN_KEY_STEP) {
+            const int kk = kb + ky;
             float part[FC_ATTN_MAX_GROUPS];
 #pragma unroll
             for (int g = 0; g < FC_ATTN_MAX_GROUPS; g++)
                 part[g] = 0.0f;
-            if (ky < tk) {
-                const float *kv = k_s + (size_t)ky * kstride;
+            if (kk < tk) {
+                const float *kv = k_s + (size_t)kk * kstride;
                 for (int i = 0; i < chunk; i++) {
                     int e = lane + i * FC_ATTN_DOT_LANES;
                     float kve = kv[e];
@@ -287,8 +302,8 @@ __global__ void fc_attn_flash_prefill(const float *q, const float *k_cache,
                     for (int off = FC_ATTN_DOT_LANES / 2; off > 0; off >>= 1)
                         p += __shfl_down_sync(0xffffffffu, p, (unsigned)off,
                                               FC_ATTN_DOT_LANES);
-                    if (lane == 0 && ky < tk)
-                        score_s[g * FC_ATTN_TILE_KEYS + ky] = p * scale;
+                    if (lane == 0 && kk < tk)
+                        score_s[g * FC_ATTN_TILE_KEYS + kk] = p * scale;
                 }
             }
         }
@@ -1645,14 +1660,19 @@ __device__ __forceinline__ void fc_attn_flash_decode_body(
          * same ascending order the g-outer form used, so this is pure operand
          * motion. part[] is indexed only by the unrolled compile-time g, for
          * the same reason acc[] is -- a runtime-bounded loop would push it to
-         * LOCAL memory and cost an LDL/STL round trip per element. */
-        {
+         * LOCAL memory and cost an LDL/STL round trip per element.
+         *
+         * head_dim / 16 keys per pass: below head_dim 256 several passes over the
+         * tile (uniform trip count), one pass with the same arithmetic at 256. */
+        for (int kb = 0; kb < FC_ATTN_TILE_KEYS;
+             kb += FC_ATTN_KEY_STEP) {
+            const int kk = kb + ky;
             float part[FC_ATTN_MAX_GROUPS];
 #pragma unroll
             for (int g = 0; g < FC_ATTN_MAX_GROUPS; g++)
                 part[g] = 0.0f;
-            if (ky < tk) {
-                const float *kv = k_s + (size_t)ky * kstride;
+            if (kk < tk) {
+                const float *kv = k_s + (size_t)kk * kstride;
                 for (int i = 0; i < chunk; i++) {
                     int e = lane + i * FC_ATTN_DOT_LANES;
                     float kve = kv[e];
@@ -1671,8 +1691,8 @@ __device__ __forceinline__ void fc_attn_flash_decode_body(
                     for (int off = FC_ATTN_DOT_LANES / 2; off > 0; off >>= 1)
                         p += __shfl_down_sync(0xffffffffu, p, (unsigned)off,
                                               FC_ATTN_DOT_LANES);
-                    if (lane == 0 && ky < tk)
-                        score_s[g * FC_ATTN_TILE_KEYS + ky] = p * scale;
+                    if (lane == 0 && kk < tk)
+                        score_s[g * FC_ATTN_TILE_KEYS + kk] = p * scale;
                 }
             }
         }
