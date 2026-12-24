@@ -201,7 +201,7 @@ safetensors/safetensors.o: safetensors/safetensors.c safetensors/safetensors.h
 	$(CC) $(CFLAGS) -c $< -o $@
 
 # Test targets
-test: test-progress test-tensor test-tokenizer test-safetensors test-lora test-rfa-train test-rfa-parallel test-data test-quantization test-export test-attention test-turboquant test-distributed test-eval test-optim test-hdc test-hybridmem test-threadpool test-rwkvx test-barswap test-pth test-q2-0-half-round test-encoder-math test-encoder-ref test-dit-audio-ref test-ingot
+test: test-progress test-tensor test-tokenizer test-safetensors test-lora test-rfa-train test-rfa-parallel test-data test-quantization test-export test-attention test-turboquant test-distributed test-eval test-optim test-hdc test-hybridmem test-threadpool test-rwkvx test-barswap test-pth test-q2-0-half-round test-encoder-math test-encoder-ref test-dit-audio-ref test-ingot test-vocoder-math test-vocoder-ref
 
 # Ingot: exact BF16 weight compression (own Makefile, strict warnings)
 test-ingot:
@@ -236,6 +236,22 @@ test-dit-audio-ref: cuda/tests/test_dit_audio_ref
 
 cuda/tests/test_dit_audio_ref: cuda/tests/test_dit_audio_ref.c cuda/fc_dit_audio_ref.c cuda/fc_dit_audio_ref.h cuda/fc_conv1d_len.h
 	$(CC) $(ENC_REF_CFLAGS) -o $@ cuda/tests/test_dit_audio_ref.c cuda/fc_dit_audio_ref.c -lm
+
+# Vocoder (TTS) sin / cos / atan2 / sigmoid / Mish accuracy and the vocoder kernels' C references
+# vs plain double math (host only); same IEEE flags as the encoder references.
+test-vocoder-math: cuda/tests/test_vocoder_math
+	./cuda/tests/test_vocoder_math
+
+cuda/tests/test_vocoder_math: cuda/tests/test_vocoder_math.c cuda_kernels/vocoder_math.h cuda_kernels/encoder_math.h
+	$(CC) $(ENC_REF_CFLAGS) -o $@ $< -lm
+
+VOC_REF_SRC = cuda/fc_vocoder_ref.c cuda/fc_vocoder_ref_seq.c
+VOC_REF_DEPS = $(VOC_REF_SRC) cuda/fc_vocoder_ref.h cuda_kernels/vocoder_math.h cuda_kernels/encoder_math.h
+test-vocoder-ref: cuda/tests/test_vocoder_ref
+	./cuda/tests/test_vocoder_ref
+
+cuda/tests/test_vocoder_ref: cuda/tests/test_vocoder_ref.c $(VOC_REF_DEPS)
+	$(CC) $(ENC_REF_CFLAGS) -o $@ cuda/tests/test_vocoder_ref.c $(VOC_REF_SRC) -lm
 
 test-progress: progress/tests/test_progress
 	./progress/tests/test_progress
