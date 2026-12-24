@@ -20,6 +20,7 @@
  */
 
 #include "cuda/tests/vocoder_gpu_util.h"
+#include "cuda/fc_dit_ref.h"
 
 /* ---- conv1d / conv_transpose1d ---- */
 
@@ -219,6 +220,29 @@ static void test_cfg_combine(void)
     free(cu); free(x); free(ref); free(xref);
 }
 
+/* GroupNorm is the DiT module's kernel (fc_group_norm_ctx, red-proofed by its own gate); this
+ * checks it at 1-D shapes (HW = T): a flow decoder's Block1D (256 ch, 8 groups) and a wider one. */
+static size_t group_norm_1d_case(int C, int T, int G, int silu)
+{
+    size_t n = (size_t)C * T;
+    float *x = rnd_array(n, 0.5f, 3.0f), *g = rnd_array((size_t)C, 1.0f, 0.3f);
+    float *b = rnd_array((size_t)C, 0.0f, 0.3f), *ref = malloc(n * 4);
+    fc_ref_group_norm(x, g, b, ref, C, T, G, 1e-5f, silu);
+    fc_buffer *dx = upload(x, n * 4), *dg = upload(g, (size_t)C * 4), *db = upload(b, (size_t)C * 4);
+    fc_buffer *dy = upload(NULL, n * 4), *ds = upload(NULL, fc_group_norm_scratch_bytes(C, T, G));
+    int rc = fc_group_norm_ctx(g_ctx, dx, dg, db, dy, C, T, G, 1e-5f, silu, ds);
+    size_t bad = rc != 0 ? 1 : check_buffer("group_norm 1-D", dy, ref, n);
+    fc_buffer_free(dx); fc_buffer_free(dg); fc_buffer_free(db); fc_buffer_free(dy); fc_buffer_free(ds);
+    free(x); free(g); free(b); free(ref);
+    return bad;
+}
+
+static void test_group_norm_1d(void)
+{
+    ASSERT_TRUE(group_norm_1d_case(256, 1000, 8, 0) == 0);
+    ASSERT_TRUE(group_norm_1d_case(512, 4800, 32, 1) == 0);
+}
+
 static void test_refusals(void)
 {
     fc_buffer *a = upload(NULL, 4096), *b = upload(NULL, 4096);
@@ -250,6 +274,7 @@ int main(void)
     RUN_TEST(snake);
     RUN_TEST(leaky_mish);
     RUN_TEST(cfg_combine);
+    RUN_TEST(group_norm_1d);
     RUN_TEST(refusals);
     TEST_REPORT();
     fc_cuda_ctx_free(g_ctx);

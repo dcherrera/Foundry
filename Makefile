@@ -852,8 +852,8 @@ VOC_GPU_DEPS = cuda/fc_cuda.c cuda/fc_cuda.h cuda/fc_cuda_ptx.h cuda/fc_cuda_voc
 test-vocoder-ops: cuda/tests/test_vocoder_ops cuda/tests/test_vocoder_seq
 	./cuda/tests/test_vocoder_ops && ./cuda/tests/test_vocoder_seq
 
-cuda/tests/test_vocoder_ops: cuda/tests/test_vocoder_ops.c $(VOC_GPU_DEPS)
-	$(CC) $(CFLAGS) -fno-fast-math -ffp-contract=off -o $@ cuda/tests/test_vocoder_ops.c cuda/fc_cuda.c $(VOC_REF_SRC) -lm -ldl
+cuda/tests/test_vocoder_ops: cuda/tests/test_vocoder_ops.c $(VOC_GPU_DEPS) cuda/fc_dit_ref.c cuda/fc_dit_ref.h cuda_kernels/dit_math.h
+	$(CC) $(CFLAGS) -fno-fast-math -ffp-contract=off -o $@ cuda/tests/test_vocoder_ops.c cuda/fc_cuda.c $(VOC_REF_SRC) cuda/fc_dit_ref.c -lm -ldl
 
 cuda/tests/test_vocoder_seq: cuda/tests/test_vocoder_seq.c $(VOC_GPU_DEPS)
 	$(CC) $(CFLAGS) -fno-fast-math -ffp-contract=off -o $@ cuda/tests/test_vocoder_seq.c cuda/fc_cuda.c $(VOC_REF_SRC) -lm -ldl
