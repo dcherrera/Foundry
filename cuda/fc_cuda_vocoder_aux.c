@@ -24,10 +24,10 @@ int fc_voc_act_ctx(fc_cuda_ctx *ctx, fc_buffer *x, fc_buffer *y, int n, int act,
 int fc_voc_axpbz_ctx(fc_cuda_ctx *ctx, fc_buffer *x, fc_buffer *z, fc_buffer *y, int n,
                      float a, float b)
 {
-    if (!x || !y || !fc_voc_ew_ok(ctx, n, x, y, z))
+    if (!y || !fc_voc_ew_ok(ctx, n, x, y, z))
         return fc_voc_refuse("voc_axpbz");
-    CUdeviceptr pz = fc_voc_ptr(z);
-    void *args[] = { &x->dptr, &pz, &y->dptr, &n, &a, &b };
+    CUdeviceptr px = fc_voc_ptr(x), pz = fc_voc_ptr(z);
+    void *args[] = { &px, &pz, &y->dptr, &n, &a, &b };
     return fc_voc_launch(ctx, FC_VK_AXPBZ, "voc_axpbz", fc_voc_blocks((size_t)n, FC_VOC_EW_THREADS),
                          1, 1, FC_VOC_EW_THREADS, 0, args);
 }

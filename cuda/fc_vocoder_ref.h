@@ -48,7 +48,7 @@ void fc_ref_instance_norm_gb(const float *x, float *y, int B, int C, int T, cons
 /* fc_vocoder_ref_aux.c (cuda_kernels/vocoder_aux.cuh) */
 float fc_ref_act1(float v, int act, float param);   /* FC_VA_* */
 void fc_ref_act(const float *x, float *y, size_t n, int act, float param);
-/* y = a x + b z (z NULL: a x + b), products and the sum each rounded. */
+/* y = a x + b z (z NULL: a x + b; x NULL: y = b), products and the sum each rounded. */
 void fc_ref_axpbz(const float *x, const float *z, float *y, size_t n, float a, float b);
 /* Per (b, t) over c ascending: mean, var (fmaf), inv = 1 / sqrt(var + eps), y = fmaf(gamma[c],
  * (x - mean) inv, beta[c]); x, y [B][C][T]; gamma / beta NULL: 1 / 0. */

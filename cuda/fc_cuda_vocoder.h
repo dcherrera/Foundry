@@ -82,7 +82,7 @@ int fc_attn_relpos_ctx(fc_cuda_ctx *ctx, fc_buffer *q, fc_buffer *k, fc_buffer *
  * cuda/fc_vocoder_ref_aux.c). y may be x for act, axpbz, layer_norm_cf and instance_norm_gb;
  * transpose, pad_reflect and upsample_nearest need separate buffers. */
 int fc_voc_act_ctx(fc_cuda_ctx *ctx, fc_buffer *x, fc_buffer *y, int n, int act, float param);
-/* y = a x + b z (z NULL: a x + b). */
+/* y = a x + b z (z NULL: a x + b; x NULL: y = b, e.g. zeroing a buffer). */
 int fc_voc_axpbz_ctx(fc_cuda_ctx *ctx, fc_buffer *x, fc_buffer *z, fc_buffer *y, int n,
                      float a, float b);
 /* LayerNorm over C of x [B][C][T] for each (b, t); gamma / beta [C] or NULL. */
