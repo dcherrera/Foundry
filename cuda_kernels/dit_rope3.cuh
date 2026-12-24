@@ -1,7 +1,11 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
 /* Copyright (C) 2026 David (Corey) Herrera */
-/*
- * dit_rope3.cuh — rotary embedding from a per-token angle table (dit_ops.cu)
+/**
+ * @file   dit_rope3.cuh
+ * @status complete
+ * @issues None
+ * @todo   None
+ * @brief  rotary embedding from a per-token angle table (dit_ops.cu)
  *
  * The 3-axis RoPE of a single-stream DiT (a (t, h, w) position per token, each axis its own
  * slice of the head dim and its own frequencies) is all in the table: cos_t / sin_t are

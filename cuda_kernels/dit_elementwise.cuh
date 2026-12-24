@@ -1,7 +1,11 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
 /* Copyright (C) 2026 David (Corey) Herrera */
-/*
- * dit_elementwise.cuh — row-wise elementwise kernels of a diffusion transformer and its VAE
+/**
+ * @file   dit_elementwise.cuh
+ * @status complete
+ * @issues None
+ * @todo   None
+ * @brief  row-wise elementwise kernels of a diffusion transformer and its VAE
  * (dit_ops.cu): adaLN modulate, gated residual add, SwiGLU, 2x nearest upsample and the
  * Q8_0 -> f32 weight dequant for the GEMM path.
  *

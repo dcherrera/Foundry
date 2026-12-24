@@ -1,7 +1,11 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
 /* Copyright (C) 2026 David (Corey) Herrera */
-/*
- * fc_attn_bidir.h — the shape of a bidirectional (non-causal) attention call, shared by the
+/**
+ * @file   fc_attn_bidir.h
+ * @status complete
+ * @issues None
+ * @todo   None
+ * @brief  the shape of a bidirectional (non-causal) attention call, shared by the
  * kernel launch (fc_attn_bidir_ctx, fc_cuda_encoder.h) and its C reference
  * (fc_ref_attn_bidir, fc_encoder_ref.h). Plain C, no CUDA types.
  *

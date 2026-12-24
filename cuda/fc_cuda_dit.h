@@ -1,7 +1,11 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
 /* Copyright (C) 2026 David (Corey) Herrera */
-/*
- * fc_cuda_dit.h — diffusion-transformer and VAE kernels (cuda_kernels/dit_ops.cu). Included by
+/**
+ * @file   fc_cuda_dit.h
+ * @status complete
+ * @issues None
+ * @todo   None
+ * @brief  diffusion-transformer and VAE kernels (cuda_kernels/dit_ops.cu). Included by
  * fc_cuda.h.
  *
  * Every kernel here is bit-exact against its C reference (cuda/fc_dit_ref.h). Buffers are
