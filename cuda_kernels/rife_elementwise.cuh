@@ -15,6 +15,7 @@
  *   fc_pixel_shuffle2   PixelShuffle(2): x [4C][H][W] -> y [C][2H][2W],
  *                       y[k][2i+a][2j+b] = x[4k + 2a + b][i][j]. A copy.
  *   fc_sigmoid_blend    out[c][i] = a[c][i]*s + b[c][i]*(1 - s), s = fc_rife_sigmoid(mask[i]).
+ *   fc_fill_f32         y[0 .. n) = v (the time plane, zero padding).
  *
  * Every float operation is one round-to-nearest intrinsic in the order written here;
  * cuda/fc_rife_ref.c repeats it, so the results are bit-identical. One thread per output
@@ -125,4 +126,16 @@ __global__ void fc_sigmoid_blend(const float *a, const float *b, const float *ma
         out[at] = __fadd_rn(__fmul_rn(a[at], s), __fmul_rn(b[at], r));
 #endif
     }
+}
+
+__global__ void fc_fill_f32(float *y, float v, int n)
+{
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+#if FC_RIFE_RED == 11
+    if (i >= n - 1)   /* red: the last element left */
+#else
+    if (i >= n)
+#endif
+        return;
+    y[i] = v;
 }

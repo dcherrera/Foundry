@@ -13,11 +13,11 @@ static void fc_rife_load_kernels(fc_cuda_ctx *ctx)
 #ifdef FC_PTX_HAVE_RIFE_OPS
     const char *names[] = { "fc_resize_bilinear", "fc_warp_bilinear_border", "fc_bias_leaky_chw",
                             "fc_resconv_leaky", "fc_col2im_4x4s2", "fc_pixel_shuffle2",
-                            "fc_sigmoid_blend" };
+                            "fc_sigmoid_blend", "fc_fill_f32" };
     CUfunction *funcs[] = { &ctx->kern_rife_resize, &ctx->kern_rife_warp,
                             &ctx->kern_rife_bias_leaky, &ctx->kern_rife_resconv,
                             &ctx->kern_rife_col2im, &ctx->kern_rife_shuffle,
-                            &ctx->kern_rife_blend };
+                            &ctx->kern_rife_blend, &ctx->kern_rife_fill };
     int n = (int)(sizeof(funcs) / sizeof(funcs[0]));
     if (fc_load_ptx_module(FC_PTX_RIFE_OPS, &ctx->mod_rife, names, funcs, n) != 0) {
         fprintf(stderr, "[fc_cuda] RIFE PTX load failed (kernels unavailable)\n");
@@ -33,7 +33,7 @@ int fc_rife_available_ctx(fc_cuda_ctx *ctx)
 {
     return fc_cuda_ctx_available(ctx) && ctx->kern_rife_resize && ctx->kern_rife_warp &&
            ctx->kern_rife_bias_leaky && ctx->kern_rife_resconv && ctx->kern_rife_col2im &&
-           ctx->kern_rife_shuffle && ctx->kern_rife_blend;
+           ctx->kern_rife_shuffle && ctx->kern_rife_blend && ctx->kern_rife_fill;
 }
 
 /* One launch of total threads on ctx's stream; 0 when it went in. */
@@ -149,4 +149,12 @@ int fc_sigmoid_blend_ctx(fc_cuda_ctx *ctx, fc_buffer *a, fc_buffer *b, fc_buffer
         return fc_rife_refuse("sigmoid_blend");
     void *args[] = { &a->dptr, &b->dptr, &mask->dptr, &out->dptr, &C, &hw };
     return fc_rife_launch(ctx, ctx->kern_rife_blend, "sigmoid_blend", (size_t)hw, args);
+}
+
+int fc_fill_f32_ctx(fc_cuda_ctx *ctx, fc_buffer *y, float v, int n)
+{
+    if (!fc_rife_available_ctx(ctx) || !fc_rife_dims_ok(n, 1, 1) || !fc_rife_holds(y, (size_t)n, 0))
+        return fc_rife_refuse("fill_f32");
+    void *args[] = { &y->dptr, &v, &n };
+    return fc_rife_launch(ctx, ctx->kern_rife_fill, "fill_f32", (size_t)n, args);
 }

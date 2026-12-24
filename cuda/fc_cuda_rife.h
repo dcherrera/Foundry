@@ -50,4 +50,7 @@ int fc_pixel_shuffle2_ctx(fc_cuda_ctx *ctx, fc_buffer *x, fc_buffer *y, int C, i
 int fc_sigmoid_blend_ctx(fc_cuda_ctx *ctx, fc_buffer *a, fc_buffer *b, fc_buffer *mask,
                          fc_buffer *out, int C, int hw);
 
+/* y[0 .. n) = v. */
+int fc_fill_f32_ctx(fc_cuda_ctx *ctx, fc_buffer *y, float v, int n);
+
 #endif /* FC_CUDA_RIFE_H */

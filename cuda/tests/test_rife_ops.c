@@ -9,12 +9,12 @@
  * Bit-exact: resize (block 0 and 3 upsamples x16 / x2 of 13 channels, the 28-channel block-0
  * downsample, odd sizes), border warp (3 and 4 channels, flow +-20 px), conv epilogue, ResConv
  * (192 ch at 9x16, 32 ch at 144x256), col2im (Head 4 ch at 288x512, lastconv 52 ch at 144x256),
- * pixel shuffle (13 ch to 576x1024), sigmoid blend (3 ch at 576x1024).
+ * pixel shuffle (13 ch to 576x1024), sigmoid blend (3 ch at 576x1024), fill.
  * Bounded (cuBLAS sums in its own order): conv 3x3 = fc_im2col_3x3_ctx + fc_sgemm_nt_ctx +
  * fc_bias_leaky_chw_ctx and ConvTranspose 4x4 s2 = fc_sgemm_ctx + fc_col2im_4x4s2_ctx, each
  * element within (K + 4) * 2^-24 * (sum |w x| + |b|) of the double sum (K = the GEMM depth).
  *
- * Red proof: cuda/tests/run_rife_gate.sh rebuilds rife_ops.ptx with -DFC_RIFE_RED=1..10; each
+ * Red proof: cuda/tests/run_rife_gate.sh rebuilds rife_ops.ptx with -DFC_RIFE_RED=1..11; each
  * build must end "gate=FAIL".
  *
  * Build: make USE_CUDA=1 cuda/tests/test_rife_ops (no fast-math, no FMA contraction).
@@ -184,6 +184,12 @@ static void test_pointwise(int C, int hw, const char *tag)
     expect_same(nm, bo, r, n);
     snprintf(nm, sizeof nm, "resconv_%s", tag);
     TIME_IT(nm, 3 * n * 4, fc_resconv_leaky_ctx(g_ctx, by, bx, bbeta, bo, C, hw));
+    for (size_t i = 0; i < n; i++)
+        r[i] = 0.375f;
+    if (fc_fill_f32_ctx(g_ctx, bo, 0.375f, (int)n))
+        g_fail++;
+    snprintf(nm, sizeof nm, "fill %zu", n);
+    expect_same(nm, bo, r, n);
     fc_buffer_free(by), fc_buffer_free(bb), fc_buffer_free(bx), fc_buffer_free(bbeta),
         fc_buffer_free(bo);
     free(y), free(b), free(x), free(beta), free(r);

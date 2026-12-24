@@ -731,7 +731,7 @@ struct fc_cuda_ctx {
     CUfunction kern_voc[FC_VOC_N_KERNELS];
     /* Frame interpolation (rife_ops.ptx, fc_cuda_rife.c); NULL on an older PTX header. */
     CUfunction kern_rife_resize, kern_rife_warp, kern_rife_bias_leaky, kern_rife_resconv;
-    CUfunction kern_rife_col2im, kern_rife_shuffle, kern_rife_blend;
+    CUfunction kern_rife_col2im, kern_rife_shuffle, kern_rife_blend, kern_rife_fill;
 
     /* Lazily-allocated device scratch for fc_topk_logits_slots_ctx: the
      * fast path's chunk maxima and candidates, the fallback tree's two
