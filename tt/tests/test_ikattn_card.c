@@ -529,6 +529,49 @@ static int upload(const ft_tt_hardware_session *session, const problem *p, uint6
 
 static double g_worst_max_abs;
 static bool g_model_only;
+static unsigned g_shape_index;
+
+/** FT_TT_IKATTN_DUMP=DIR (on the card): each shape's group output as DIR/shape<k>.f32. FT_TT_IKATTN_CARD=DIR (model-only):
+ *  read them back and rank the hi / lo model's variants (ft_tt_ikattn_hilo_model.h FT_IKM_*) against the card. */
+static void shape_path(const char *dir, char *path, size_t cap)
+{
+    snprintf(path, cap, "%s/shape%u.f32", dir, g_shape_index);
+}
+
+static void compare_variants(const char *label, const problem *p)
+{
+    static const struct { const char *name; unsigned bits; } variants[] = {
+        {"model", 0u}, {"+lolo", FT_IKM_LOLO}, {"-ql", FT_IKM_NO_QL}, {"-kl", FT_IKM_NO_KL}, {"-vl", FT_IKM_NO_VL},
+        {"-pl", FT_IKM_NO_PL}, {"-sl", FT_IKM_NO_SL}, {"-rl", FT_IKM_NO_RL}, {"-bl", FT_IKM_NO_BL},
+        {"-sinkl", FT_IKM_NO_SINKL}, {"-cl", FT_IKM_NO_CL}, {"wide", FT_IKM_WIDE}, {"trunc", FT_IKM_TRUNC_LO},
+        {"expf", FT_IKM_EXPF}, {"wide+trunc", FT_IKM_WIDE | FT_IKM_TRUNC_LO}};
+    const size_t n = GROUP * HEAD_DIM;
+    const char *dir = getenv("FT_TT_IKATTN_CARD");
+    char path[512];
+    FILE *f;
+
+    if (!dir)
+        return;
+    shape_path(dir, path, sizeof path);
+    f = fopen(path, "rb");
+    if (!f || fread(g_actual, sizeof(float), n, f) != n) {
+        printf("      %s: no card output at %s\n", label, path);
+        if (f)
+            fclose(f);
+        return;
+    }
+    fclose(f);
+    printf("      %-44s card vs:", label);
+    for (size_t i = 0; i < sizeof variants / sizeof variants[0]; i++) {
+        for (uint32_t h = 0; h < GROUP; h++) {
+            const ft_ikm_head m = head_of(p, h);
+
+            ft_ikm_hilo_x(&m, g_block_tiles * TILE_DIM, variants[i].bits, g_modelll + h * HEAD_DIM);
+        }
+        printf(" %s %.3g/%zu", variants[i].name, mean_abs(g_modelll, g_actual, n), same_bits(g_modelll, g_actual, n));
+    }
+    printf("\n");
+}
 
 /** FT_TT_IKATTN_MODEL_ONLY=1 (no card): the models against the definition on the same inputs, so the bars can be
  *  set from the models before a card run. */
@@ -551,6 +594,7 @@ static void model_score(const char *label, problem p, uint64_t seed, float dead,
     ll = mean_abs(g_modelll, g_model, n);
     if (max_abs > g_worst_max_abs)
         g_worst_max_abs = max_abs;
+    compare_variants(label, &p);
     snprintf(text, sizeof text, "%s: the hi / lo model passes the card's bars vs fp64", label);
     ft_tt_test_check_fmt(text, pcc >= 0.99999 && max_abs < 0.003, "pcc %.9f max-abs %.6f", pcc, max_abs);
     printf("      %-44s hi/lo: pcc %.9f max-abs %.6f mean-abs %.3g | bf16 points: pcc %.9f max-abs %.6f, "
@@ -569,6 +613,7 @@ static void run_and_score(const ft_tt_hardware_session *session, const char *lab
     char text[200];
     int rc;
 
+    g_shape_index++;
     if (g_model_only) {
         model_score(label, p, seed, dead, outlier, sink_level);
         return;
@@ -598,6 +643,17 @@ static void run_and_score(const ft_tt_hardware_session *session, const char *lab
     for (uint32_t h = 0; h < GROUP; h++)
         row_from_tiles(g_output_tiles, first_tile + h * DIM_TILES, DIM_TILES,
                        ft_tt_op_memory_position_row(p.pos), g_actual + h * HEAD_DIM);
+    if (getenv("FT_TT_IKATTN_DUMP")) {
+        char path[512];
+        FILE *f;
+
+        shape_path(getenv("FT_TT_IKATTN_DUMP"), path, sizeof path);
+        f = fopen(path, "wb");
+        if (f) {
+            (void)fwrite(g_actual, sizeof(float), GROUP * HEAD_DIM, f);
+            fclose(f);
+        }
+    }
 
     reference(&p, g_expected);
     pcc = ft_tt_attention_pcc(g_expected, g_actual, GROUP * HEAD_DIM);

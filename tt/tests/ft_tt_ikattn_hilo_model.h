@@ -16,6 +16,7 @@
  * fp32, merged onto the carried (hi + lo) x c and split again; out = bf16(O / l [x sigmoid(g)]). The SFPU steps (the
  * adds, multiplies, exp, reciprocal, FTZ) are tests/ft_tt_inkling_swiglu_model.h's, bit for bit. `with_lolo` adds the
  * three lo x lo products the card drops (the CPU probe's hi / lo form): about 2^-18 of each score and P . V term.
+ * The FT_IKM_* variant bits drop one lo term each, or change one step, to localise a card / model difference.
  * A position outside the window gets P = 0 (the card's exp of -1e30 is clamped to exp(-80) ~ 1.8e-35: invisible at a
  * bf16 output).
  */
@@ -31,6 +32,21 @@
 #include "ft_tt_inkling_swiglu_model.h"
 
 #define FT_IKM_REL 16u
+
+/* ft_ikm_hilo_x variants */
+#define FT_IKM_LOLO     1u    /* + the lo x lo products */
+#define FT_IKM_NO_QL    2u    /* Q's lo dropped */
+#define FT_IKM_NO_KL    4u    /* K's lo */
+#define FT_IKM_NO_VL    8u    /* V's lo */
+#define FT_IKM_NO_PL    16u   /* P's lo */
+#define FT_IKM_NO_SL    32u   /* the scores' lo */
+#define FT_IKM_NO_RL    64u   /* R's lo */
+#define FT_IKM_NO_BL    128u  /* the bias table's lo */
+#define FT_IKM_NO_SINKL 256u  /* the sink's lo (seed 1) */
+#define FT_IKM_WIDE     512u  /* each 32-wide pass summed exactly, then added in fp32 (a wide FPU accumulator) */
+#define FT_IKM_NO_CL    1024u /* c's lo */
+#define FT_IKM_TRUNC_LO 2048u /* the lo halves truncated, not rounded (a truncating packer) */
+#define FT_IKM_EXPF     4096u /* libm expf for P instead of the SFPU exp */
 
 typedef struct {
     const float *q;        /**< [hd], unscaled */
@@ -78,11 +94,33 @@ static inline float ft_ikm_recip(float a)
     return ft_inksw_model_float(ft_inksw_model_reciprocal(ft_inksw_model_bits(a)));
 }
 
+static unsigned ft_ikm_variant; /* the FT_IKM_* bits the next ft_ikm_hilo_x applies to its splits */
+
+static inline float ft_ikm_trunc(float x)
+{
+    return ft_inksw_model_float(ft_inksw_model_bits(x) & 0xFFFF0000u);
+}
+
 /** The SFPU split: hi = bf16(x), lo = bf16(x - hi) as the packer rounds it. */
 static inline void ft_ikm_split(float x, float *hi, float *lo)
 {
     *hi = ft_ikm_bf(x);
-    *lo = ft_ikm_bf(ft_ikm_add(x, -*hi));
+    *lo = (ft_ikm_variant & FT_IKM_TRUNC_LO) ? ft_ikm_trunc(ft_ikm_add(x, -*hi)) : ft_ikm_bf(ft_ikm_add(x, -*hi));
+}
+
+/** acc + the sum of n products a[i] * b[i] (stride sa / sb): fp32 sequential, or with FT_IKM_WIDE exact then one add. */
+static inline float ft_ikm_pass(float acc, const float *a, size_t sa, const float *b, size_t sb, uint32_t n)
+{
+    if (ft_ikm_variant & FT_IKM_WIDE) {
+        double t = 0.0;
+
+        for (uint32_t i = 0; i < n; i++)
+            t += (double)a[i * sa] * (double)b[i * sb];
+        return acc + (float)t;
+    }
+    for (uint32_t i = 0; i < n; i++)
+        acc += a[i * sa] * b[i * sb];
+    return acc;
 }
 
 static inline bool ft_ikm_masked(const ft_ikm_head *h, uint32_t j)
@@ -149,28 +187,35 @@ static inline float ft_ikm_normalise(float o, float l, const float *gate, uint32
     return ft_ikm_bf(y);
 }
 
-/** The card's hi / lo arithmetic over blocks of `block` positions (block_tiles x 32). out [hd]. */
-static inline void ft_ikm_hilo(const ft_ikm_head *h, uint32_t block, bool with_lolo, float *out)
+/** The card's hi / lo arithmetic over blocks of `block` positions (block_tiles x 32), with the FT_IKM_* variant bits
+ *  `v`. out [hd]. */
+static inline void ft_ikm_hilo_x(const ft_ikm_head *h, uint32_t block, unsigned v, float *out)
 {
     const uint32_t hd = h->hd;
     const float scale = 1.0f / sqrtf((float)hd);
     float *qh = malloc(hd * sizeof(float)), *ql = malloc(hd * sizeof(float));
+    float *kh = malloc(hd * sizeof(float)), *kl = malloc(hd * sizeof(float));
+    float *vh = malloc((size_t)block * hd * sizeof(float)), *vl = malloc((size_t)block * hd * sizeof(float));
     float *oh = calloc(hd, sizeof(float)), *ol = calloc(hd, sizeof(float));
     float *sh = malloc(block * sizeof(float)), *sl = malloc(block * sizeof(float));
     bool *dead = malloc(block * sizeof(bool));
-    float rh[FT_IKM_REL], rl[FT_IKM_REL], m, lh, ll;
+    float rh[FT_IKM_REL], rl[FT_IKM_REL], bh[FT_IKM_REL], bl[FT_IKM_REL], m, lh, ll;
 
-    if (!qh || !ql || !oh || !ol || !sh || !sl || !dead)
+    if (!qh || !ql || !kh || !kl || !vh || !vl || !oh || !ol || !sh || !sl || !dead)
         abort();
+    ft_ikm_variant = v;
     for (uint32_t e = 0; e < hd; e++) {
-        const float x = h->q[e] * scale;
-
-        qh[e] = ft_ikm_bf(x), ql[e] = ft_ikm_lo(x);
+        ft_ikm_split(h->q[e] * scale, &qh[e], &ql[e]);
+        if (v & FT_IKM_NO_QL)
+            ql[e] = 0.0f;
     }
-    for (uint32_t t = 0; t < FT_IKM_REL; t++)
-        rh[t] = ft_ikm_bf(h->r[t]), rl[t] = ft_ikm_lo(h->r[t]);
+    for (uint32_t t = 0; t < FT_IKM_REL; t++) {
+        ft_ikm_split(h->r[t], &rh[t], &rl[t]);
+        if (v & FT_IKM_NO_RL)
+            rl[t] = 0.0f;
+    }
     m = ft_ikm_bf(h->sink);
-    ft_ikm_split(ft_ikm_exp(ft_ikm_lo(h->sink)), &lh, &ll);
+    ft_ikm_split(ft_ikm_exp((v & FT_IKM_NO_SINKL) ? 0.0f : ft_ikm_lo(h->sink)), &lh, &ll);
     for (uint32_t b0 = 0; b0 < h->n; b0 += block) {
         const uint32_t nb = h->n - b0 < block ? h->n - b0 : block;
         float mb = m, c, ch, cl, lsum = 0.0f;
@@ -183,65 +228,96 @@ static inline void ft_ikm_hilo(const ft_ikm_head *h, uint32_t block, bool with_l
             dead[t] = ft_ikm_masked(h, j);
             if (dead[t])
                 continue;
+            for (uint32_t e = 0; e < hd; e++) {
+                ft_ikm_split(kr[e], &kh[e], &kl[e]);
+                if (v & FT_IKM_NO_KL)
+                    kl[e] = 0.0f;
+            }
             for (uint32_t d0 = 0; d0 < hd; d0 += 32u) {
-                for (uint32_t e = d0; e < d0 + 32u; e++)
-                    acc += qh[e] * ft_ikm_bf(kr[e]);
-                for (uint32_t e = d0; e < d0 + 32u; e++)
-                    acc += qh[e] * ft_ikm_lo(kr[e]);
-                for (uint32_t e = d0; e < d0 + 32u; e++)
-                    acc += ql[e] * ft_ikm_bf(kr[e]);
-                if (with_lolo)
-                    for (uint32_t e = d0; e < d0 + 32u; e++)
-                        acc += ql[e] * ft_ikm_lo(kr[e]);
+                acc = ft_ikm_pass(acc, qh + d0, 1, kh + d0, 1, 32u);
+                acc = ft_ikm_pass(acc, qh + d0, 1, kl + d0, 1, 32u);
+                acc = ft_ikm_pass(acc, ql + d0, 1, kh + d0, 1, 32u);
+                if (v & FT_IKM_LOLO)
+                    acc = ft_ikm_pass(acc, ql + d0, 1, kl + d0, 1, 32u);
             }
             if (ft_ikm_biased(h, j)) {
                 const float *br = h->rel_bias + ((size_t)h->pos - j) * FT_IKM_REL;
 
-                for (uint32_t t2 = 0; t2 < FT_IKM_REL; t2++)
-                    acc += rh[t2] * ft_ikm_bf(br[t2]);
-                for (uint32_t t2 = 0; t2 < FT_IKM_REL; t2++)
-                    acc += rh[t2] * ft_ikm_lo(br[t2]);
-                for (uint32_t t2 = 0; t2 < FT_IKM_REL; t2++)
-                    acc += rl[t2] * ft_ikm_bf(br[t2]);
-                if (with_lolo)
-                    for (uint32_t t2 = 0; t2 < FT_IKM_REL; t2++)
-                        acc += rl[t2] * ft_ikm_lo(br[t2]);
+                for (uint32_t t2 = 0; t2 < FT_IKM_REL; t2++) {
+                    ft_ikm_split(br[t2], &bh[t2], &bl[t2]);
+                    if (v & FT_IKM_NO_BL)
+                        bl[t2] = 0.0f;
+                }
+                acc = ft_ikm_pass(acc, rh, 1, bh, 1, FT_IKM_REL);
+                acc = ft_ikm_pass(acc, rh, 1, bl, 1, FT_IKM_REL);
+                acc = ft_ikm_pass(acc, rl, 1, bh, 1, FT_IKM_REL);
+                if (v & FT_IKM_LOLO)
+                    acc = ft_ikm_pass(acc, rl, 1, bl, 1, FT_IKM_REL);
             }
             ft_ikm_split(acc, &sh[t], &sl[t]);
+            if (v & FT_IKM_NO_SL)
+                sl[t] = 0.0f;
             mb = fmaxf(mb, sh[t]);
         }
         for (uint32_t t = 0; t < nb; t++) {
+            float x;
+
             if (dead[t]) {
                 sh[t] = sl[t] = 0.0f;
                 continue;
             }
-            ft_ikm_split(ft_ikm_exp(ft_ikm_add(ft_ikm_add(sh[t], -mb), sl[t])), &sh[t], &sl[t]);
-            lsum += sh[t];
+            x = ft_ikm_add(ft_ikm_add(sh[t], -mb), sl[t]);
+            ft_ikm_split((v & FT_IKM_EXPF) ? expf(x) : ft_ikm_exp(x), &sh[t], &sl[t]);
+            if (v & FT_IKM_NO_PL)
+                sl[t] = 0.0f;
         }
         for (uint32_t t = 0; t < nb; t++)
-            lsum += sl[t];
+            for (uint32_t e = 0; e < hd; e++) {
+                ft_ikm_split(h->v[(size_t)(b0 + t) * hd + e], &vh[(size_t)t * hd + e], &vl[(size_t)t * hd + e]);
+                if (v & FT_IKM_NO_VL)
+                    vl[(size_t)t * hd + e] = 0.0f;
+            }
+        {
+            static const float one = 1.0f;
+
+            for (uint32_t t0 = 0; t0 < nb; t0 += 32u) {
+                const uint32_t n = nb - t0 < 32u ? nb - t0 : 32u;
+
+                lsum = ft_ikm_pass(lsum, sh + t0, 1, &one, 0, n);
+                lsum = ft_ikm_pass(lsum, sl + t0, 1, &one, 0, n);
+            }
+        }
         ft_ikm_split(ft_ikm_exp(ft_ikm_add(m, -mb)), &ch, &cl);
+        if (v & FT_IKM_NO_CL)
+            cl = 0.0f;
         c = ft_ikm_add(ch, cl);
         ft_ikm_split(ft_ikm_add(ft_ikm_mul(ft_ikm_add(lh, ll), c), lsum), &lh, &ll);
         for (uint32_t e = 0; e < hd; e++) {
             float pv = 0.0f;
 
-            for (uint32_t t = 0; t < nb; t++)
-                pv += sh[t] * ft_ikm_bf(h->v[(size_t)(b0 + t) * hd + e]);
-            for (uint32_t t = 0; t < nb; t++)
-                pv += sh[t] * ft_ikm_lo(h->v[(size_t)(b0 + t) * hd + e]);
-            for (uint32_t t = 0; t < nb; t++)
-                pv += sl[t] * ft_ikm_bf(h->v[(size_t)(b0 + t) * hd + e]);
-            if (with_lolo)
-                for (uint32_t t = 0; t < nb; t++)
-                    pv += sl[t] * ft_ikm_lo(h->v[(size_t)(b0 + t) * hd + e]);
+            for (uint32_t t0 = 0; t0 < nb; t0 += 32u) {
+                const uint32_t n = nb - t0 < 32u ? nb - t0 : 32u;
+
+                pv = ft_ikm_pass(pv, sh + t0, 1, vh + (size_t)t0 * hd + e, hd, n);
+                pv = ft_ikm_pass(pv, sh + t0, 1, vl + (size_t)t0 * hd + e, hd, n);
+                pv = ft_ikm_pass(pv, sl + t0, 1, vh + (size_t)t0 * hd + e, hd, n);
+                if (v & FT_IKM_LOLO)
+                    pv = ft_ikm_pass(pv, sl + t0, 1, vl + (size_t)t0 * hd + e, hd, n);
+            }
             ft_ikm_split(ft_ikm_add(ft_ikm_mul(ft_ikm_add(oh[e], ol[e]), c), pv), &oh[e], &ol[e]);
         }
         m = mb;
     }
     for (uint32_t e = 0; e < hd; e++)
         out[e] = ft_ikm_normalise(ft_ikm_add(oh[e], ol[e]), ft_ikm_add(lh, ll), h->gate, e);
-    free(qh), free(ql), free(oh), free(ol), free(sh), free(sl), free(dead);
+    ft_ikm_variant = 0u;
+    free(qh), free(ql), free(kh), free(kl), free(vh), free(vl), free(oh), free(ol), free(sh), free(sl), free(dead);
+}
+
+/** The card's hi / lo arithmetic (ft_ikm_hilo_x with no variant, or + the lo x lo products). out [hd]. */
+static inline void ft_ikm_hilo(const ft_ikm_head *h, uint32_t block, bool with_lolo, float *out)
+{
+    ft_ikm_hilo_x(h, block, with_lolo ? FT_IKM_LOLO : 0u, out);
 }
 
 /** The build-10 kernel's arithmetic (the bf16 points): bf16(bf16(q) x bf16(scale)), K / V / r / the table / the
