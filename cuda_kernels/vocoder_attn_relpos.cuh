@@ -1,7 +1,11 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
 /* Copyright (C) 2026 David (Corey) Herrera */
-/*
- * vocoder_attn_relpos.cuh — conformer relative-position attention (ESPnet
+/**
+ * @file   vocoder_attn_relpos.cuh
+ * @status complete
+ * @issues None
+ * @todo   None
+ * @brief  conformer relative-position attention (ESPnet
  * RelPositionMultiHeadedAttention after rel_shift) (vocoder_ops.cu)
  *
  * Meaning: cuda/fc_vocoder_shapes.h fc_attn_relpos_shape. grid (ceil(T / 64), n_heads),

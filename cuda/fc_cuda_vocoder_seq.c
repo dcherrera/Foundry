@@ -1,7 +1,11 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
 /* Copyright (C) 2026 David (Corey) Herrera */
-/*
- * fc_cuda_vocoder_seq.c — launches for the vocoder's LSTM, harmonic source, STFT / iSTFT and
+/**
+ * @file   fc_cuda_vocoder_seq.c
+ * @status complete
+ * @issues None
+ * @todo   None
+ * @brief  launches for the vocoder's LSTM, harmonic source, STFT / iSTFT and
  * relative-position attention (fc_cuda_vocoder.h). Included by fc_cuda_vocoder.c.
  */
 

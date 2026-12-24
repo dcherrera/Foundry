@@ -1,7 +1,11 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
 /* Copyright (C) 2026 David (Corey) Herrera */
-/*
- * fc_vocoder_shapes.h — shapes and parameters of the vocoder (TTS) kernels, shared by the
+/**
+ * @file   fc_vocoder_shapes.h
+ * @status complete
+ * @issues None
+ * @todo   None
+ * @brief  shapes and parameters of the vocoder (TTS) kernels, shared by the
  * CUDA launches (cuda/fc_cuda_vocoder.h) and the C references (cuda/fc_vocoder_ref.h)
  *
  * Tensors are fp32, channel-first [B][C][T] (PyTorch's NCT, batches contiguous) unless a

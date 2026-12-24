@@ -1,7 +1,11 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
 /* Copyright (C) 2026 David (Corey) Herrera */
-/*
- * vocoder_conv1d.cuh — 1-D convolution (tiled implicit GEMM and a direct form for groups)
+/**
+ * @file   vocoder_conv1d.cuh
+ * @status complete
+ * @issues None
+ * @todo   None
+ * @brief  1-D convolution (tiled implicit GEMM and a direct form for groups)
  * and transposed convolution (vocoder_ops.cu)
  *
  * Shapes and meaning: cuda/fc_vocoder_shapes.h fc_conv1d_shape. Every output is one fma

@@ -5,7 +5,7 @@
 # run_vocoder_gate.sh — vocoder (TTS) kernel gate on ONE die (CUDA 11.4, sm_37).
 #
 # 1. regenerates cuda/fc_cuda_ptx.h (make -C cuda_kernels); every module but the ones not yet
-#    in the tree's header (audio_encoder, dit_ops, vocoder_ops) must come out byte-identical
+#    in the tree's header (vocoder_ops) must come out byte-identical
 #    to the header the tree came with (up to nvcc's register numbering); ptxas -v for vocoder_ops (registers, stack frame,
 #    spills);
 # 2. host tests: test-vocoder-math, test-vocoder-ref;
@@ -44,7 +44,7 @@ build "" vocoder_ops || fail "green build (see make_ptx.txt / make_test.txt)"
 cp cuda/fc_cuda_ptx.h "$OUT/fc_cuda_ptx.h"
 note "fc_cuda_ptx.h md5 $(md5sum cuda/fc_cuda_ptx.h | cut -d' ' -f1)"
 strip_new() {
-    awk '/^#define FC_PTX_HAVE_(AUDIO_ENCODER|DIT_OPS|VOCODER_OPS)/{skip=1}
+    awk '/^#define FC_PTX_HAVE_(VOCODER_OPS)/{skip=1}
          skip && /^    ;$/{skip=0; getline; next} !skip' "$1"
 }
 strip_new cuda/fc_cuda_ptx.h > "$OUT/header_without_new.h"
@@ -63,7 +63,7 @@ else
 fi
 # The header to commit: the base header's modules as they are, plus the new blocks.
 { sed '/^#endif \/\* FC_CUDA_PTX_H \*\//d' "$OUT/base_without_new.h"
-  awk '/^#define FC_PTX_HAVE_(AUDIO_ENCODER|DIT_OPS|VOCODER_OPS)/{on=1} on' cuda/fc_cuda_ptx.h; } > "$OUT/fc_cuda_ptx.commit.h"
+  awk '/^#define FC_PTX_HAVE_(VOCODER_OPS)/{on=1} on' cuda/fc_cuda_ptx.h; } > "$OUT/fc_cuda_ptx.commit.h"
 note "commit header md5 $(md5sum "$OUT/fc_cuda_ptx.commit.h" | cut -d' ' -f1)"
 "$CUDA/bin/ptxas" -arch=sm_37 -v -o "$OUT/vocoder_ops.cubin" cuda_kernels/vocoder_ops.ptx \
     > "$OUT/ptxas_vocoder_ops.txt" 2>&1 || fail "ptxas vocoder_ops"
