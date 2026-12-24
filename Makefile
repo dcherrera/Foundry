@@ -949,12 +949,16 @@ pth: pth/pth.o
 pth/pth.o: pth/pth.c pth/pth.h
 	$(CC) $(CFLAGS) -c $< -o $@
 
-test-pth: pth/tests/test_pth
+test-pth: pth/tests/test_pth pth/tests/test_pth_fixture
 	./pth/tests/test_pth
+	./pth/tests/test_pth_fixture
+	sh pth/tests/mutants_pth.sh
 
 pth/tests/test_pth: pth/tests/test_pth.c pth/pth.c pth/pth.h safetensors/safetensors.c safetensors/safetensors.h
 	$(CC) $(CFLAGS) -o $@ pth/tests/test_pth.c pth/pth.c safetensors/safetensors.c -lm
 
+pth/tests/test_pth_fixture: pth/tests/test_pth_fixture.c pth/pth.c pth/pth.h safetensors/safetensors.c safetensors/safetensors.h
+	$(CC) $(CFLAGS) -o $@ pth/tests/test_pth_fixture.c pth/pth.c safetensors/safetensors.c -lm
 examples/pth_convert: examples/pth_convert.c pth/pth.c pth/pth.h safetensors/safetensors.c safetensors/safetensors.h
 	$(CC) $(CFLAGS) -o $@ examples/pth_convert.c pth/pth.c safetensors/safetensors.c -lm
 
