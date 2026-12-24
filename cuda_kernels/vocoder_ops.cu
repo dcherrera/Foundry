@@ -33,7 +33,7 @@
 #endif
 
 #include "vocoder_math.h"
-#include "../cuda/fc_vocoder_shapes.h"
+#include "vocoder_shapes.h"
 
 extern "C" {
 

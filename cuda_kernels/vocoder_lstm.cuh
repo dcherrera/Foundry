@@ -10,7 +10,7 @@
  *
  * grid ndir (block d = direction d: 0 forward, 1 reverse), block FC_VL_THREADS = 32 warps;
  * dynamic shared memory 5 H floats (h, then the 4H gate pre-activations). Layouts:
- * cuda/fc_vocoder_shapes.h fc_lstm_shape; the input half of the gates (W_ih x + b_ih) comes
+ * cuda_kernels/vocoder_shapes.h fc_lstm_shape; the input half of the gates (W_ih x + b_ih) comes
  * precomputed (a 1x1 conv over the whole sequence). Per step, in this order (the reference
  * cuda/fc_vocoder_ref_seq.c walks the same):
  *   warp w takes gate rows r = w, w + 32, ...; lane l sums w_hh[r][l + 32i] h[l + 32i]

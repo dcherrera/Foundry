@@ -8,7 +8,7 @@
  * @brief  1-D convolution (tiled implicit GEMM and a direct form for groups)
  * and transposed convolution (vocoder_ops.cu)
  *
- * Shapes and meaning: cuda/fc_vocoder_shapes.h fc_conv1d_shape. Every output is one fma
+ * Shapes and meaning: cuda_kernels/vocoder_shapes.h fc_conv1d_shape. Every output is one fma
  * chain in a fixed order, so cuda/fc_vocoder_ref.c reproduces the bits whatever the tiling:
  * acc = 0; for ci ascending, k ascending: acc = fma(w, x, acc) (conv1d: every tap, padding
  * as 0, which leaves a sum started at +0 unchanged; transposed: the valid taps only); then

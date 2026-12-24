@@ -8,7 +8,7 @@
  * @brief  direct-DFT STFT and iSTFT for the vocoders' small n_fft (16, 20)
  * (vocoder_ops.cu)
  *
- * Meaning: cuda/fc_vocoder_shapes.h fc_stft_shape / fc_istft_shape. All math is double,
+ * Meaning: cuda_kernels/vocoder_shapes.h fc_stft_shape / fc_istft_shape. All math is double,
  * each output rounded once; twiddles are fc_vm_twiddle (exact at the quarter turns).
  *   fc_stft_small: one thread per (b, k, f): re = sum_n fma(w x, cos, re), im = sum_n
  *     fma(w x, -sin, im) (n ascending, w x exact in double; im stays 0 for bins 0 and

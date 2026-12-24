@@ -8,7 +8,7 @@
  * @brief  harmonic source of an NSF vocoder: SineGen + the linear merge and
  * tanh of SourceModuleHnNSF (vocoder_ops.cu)
  *
- * Meaning: cuda/fc_vocoder_shapes.h fc_sinegen_params. Two launches:
+ * Meaning: cuda_kernels/vocoder_shapes.h fc_sinegen_params. Two launches:
  *   fc_sinegen_scan (1 block of 32): FC_SINEGEN_KOKORO: thread h < n_harm sums
  *     frac((h+1) f0[i] / sr) over frames in double, cum[h][i] inclusive;
  *     FC_SINEGEN_HIFT: thread 0 writes inc[i] = round(f0[i] / sr * 2^40) and base[i] = the

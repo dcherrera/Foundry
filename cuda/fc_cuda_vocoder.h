@@ -9,7 +9,7 @@
  * fc_cuda.h.
  *
  * Every kernel here is bit-exact against its C reference (cuda/fc_vocoder_ref.h); shapes and
- * the meaning of each parameter are in cuda/fc_vocoder_shapes.h. Buffers are fp32 device
+ * the meaning of each parameter are in cuda_kernels/vocoder_shapes.h. Buffers are fp32 device
  * buffers. Calls return 0 when launched, -1 (stderr) on bad arguments or when the kernels
  * are absent (an fc_cuda_ptx.h built before vocoder_ops.cu); probe fc_vocoder_available_ctx
  * first. Launches are async on ctx's stream. Optional buffers are NULL.
@@ -17,7 +17,7 @@
 #ifndef FC_CUDA_VOCODER_H
 #define FC_CUDA_VOCODER_H
 
-#include "cuda/fc_vocoder_shapes.h"
+#include "cuda_kernels/vocoder_shapes.h"
 
 /* Are the vocoder kernels loaded on ctx? */
 int fc_vocoder_available_ctx(fc_cuda_ctx *ctx);
