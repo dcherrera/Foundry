@@ -1,7 +1,11 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
 /* Copyright (C) 2026 David (Corey) Herrera */
-/*
- * dit_ops.cu — kernels for a single-stream diffusion transformer (adaLN modulate, gated
+/**
+ * @file   dit_ops.cu
+ * @status complete
+ * @issues None
+ * @todo   None
+ * @brief  kernels for a single-stream diffusion transformer (adaLN modulate, gated
  * residual, SwiGLU, 3-axis RoPE from a table) and its convolutional VAE (GroupNorm + SiLU,
  * 2x nearest upsample), plus the Q8_0 -> f32 dequant that feeds cuBLAS SGEMM.
  *

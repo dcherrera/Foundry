@@ -1,7 +1,11 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
 /* Copyright (C) 2026 David (Corey) Herrera */
-/*
- * dit_group_norm.cuh — GroupNorm over a [C][HW] (NCHW, batch 1) tensor, two-pass statistics,
+/**
+ * @file   dit_group_norm.cuh
+ * @status complete
+ * @issues None
+ * @todo   None
+ * @brief  GroupNorm over a [C][HW] (NCHW, batch 1) tensor, two-pass statistics,
  * optional SiLU after the affine (dit_ops.cu)
  *
  * Group g is channels [g*C/G, (g+1)*C/G): a contiguous run of n_g = (C/G)*HW floats. The

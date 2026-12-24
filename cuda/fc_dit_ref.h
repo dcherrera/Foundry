@@ -1,7 +1,11 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
 /* Copyright (C) 2026 David (Corey) Herrera */
-/*
- * fc_dit_ref.h — C references of the diffusion-transformer / VAE kernels (cuda_kernels/dit_ops.cu)
+/**
+ * @file   fc_dit_ref.h
+ * @status complete
+ * @issues None
+ * @todo   None
+ * @brief  C references of the diffusion-transformer / VAE kernels (cuda_kernels/dit_ops.cu)
  *
  * Each function gives the bits its kernel gives (same operation order, same tanh / SiLU from
  * cuda_kernels/dit_math.h), so a test can demand equality and a CPU backend can use them

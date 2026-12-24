@@ -1,7 +1,11 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
 /* Copyright (C) 2026 David (Corey) Herrera */
-/*
- * dit_math.h — deterministic SiLU and f16 -> f32 for the diffusion-transformer kernels
+/**
+ * @file   dit_math.h
+ * @status complete
+ * @issues None
+ * @todo   None
+ * @brief  deterministic SiLU and f16 -> f32 for the diffusion-transformer kernels
  * (dit_ops.cu) and their C references (cuda/fc_dit_ref.c)
  *
  * Built on encoder_math.h (its exp, tanh and IEEE-op macros), for the same reason: the CUDA

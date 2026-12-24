@@ -1,7 +1,11 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
 /* Copyright (C) 2026 David (Corey) Herrera */
-/*
- * fc_dit_ref.c — C references of the diffusion-transformer / VAE kernels, bit for bit
+/**
+ * @file   fc_dit_ref.c
+ * @status complete
+ * @issues None
+ * @todo   None
+ * @brief  C references of the diffusion-transformer / VAE kernels, bit for bit
  *
  * Each loop below walks its kernel's own order: per-thread partial sums and the halving tree
  * of GroupNorm over the same fixed chunks, one rounding per float operation where the kernel
