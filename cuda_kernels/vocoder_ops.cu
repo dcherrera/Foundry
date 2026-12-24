@@ -5,10 +5,12 @@
  * 1-D convolution and transposed convolution, instance norm + AdaIN with a fused snake or
  * leaky ReLU, snake / snake_beta, Mish, a persistent bidirectional LSTM, the NSF harmonic
  * source, small-n_fft STFT / iSTFT, conformer relative-position attention and the
- * classifier-free-guidance combine. One kernel family per .cuh file.
+ * classifier-free-guidance combine, and the table's remaining ops (vocoder_aux.cuh: generic
+ * activation, axpbz, channel-first LayerNorm, instance norm with given gamma / beta,
+ * transpose, reflect pad, nearest upsample). One kernel family per .cuh file.
  *
  * Every kernel is bit-exact against its C reference (cuda/fc_vocoder_ref.c,
- * cuda/fc_vocoder_ref_seq.c): fixed reduction orders, each float operation spelled with a
+ * cuda/fc_vocoder_ref_seq.c, cuda/fc_vocoder_ref_aux.c): fixed reduction orders, each float operation spelled with a
  * round-to-nearest intrinsic, and exp / tanh / sin / atan2 from encoder_math.h and
  * vocoder_math.h instead of the CUDA math library. Large GEMMs (linear layers, the LSTM's
  * input projection as a 1x1 conv when bit-exactness is wanted) are the caller's.
@@ -16,12 +18,16 @@
  * Target: sm_37 (K80). fp32 storage and math; the transcendental functions and the STFT
  * compute in fp64.
  *
- * Red proof (cuda/tests/test_vocoder_ops.c, test_vocoder_seq.c): build the PTX with
+ * Red proof (cuda/tests/test_vocoder_ops.c, test_vocoder_seq.c, test_vocoder_aux.c): build the PTX with
  * NVCCFLAGS_EXTRA=-DFC_VOC_RED=N: 1 (tiled conv taps reversed), 2 (transposed conv drops
  * each output's first tap), 3 (instance norm variance unfused), 4 (snake through sinf),
  * 5 (Mish through the library), 6 (CFG contracted to an fma), 7 (LSTM i / f gates
  * swapped), 8 (HiFT phase cumsum exclusive), 9 (STFT phase through atan2f), 10 (iSTFT
- * leaves out the last covering frame), 11 (rel-pos row one off); each must fail.
+ * leaves out the last covering frame), 11 (rel-pos row one off), 12 (GELU-tanh through the
+ * library), 13 (axpbz contracted), 14 (channel-first LayerNorm without eps), 15 (instance
+ * norm gb adds 1 to gamma), 16 (transpose tile read untransposed), 17 (reflect pad repeats
+ * the edge), 18 (LSTM reverse-only flag ignored); each must fail (12 .. 17:
+ * test_vocoder_aux.c, 18: test_vocoder_seq.c).
  */
 
 #ifndef FC_VOC_RED
@@ -40,5 +46,6 @@ extern "C" {
 #include "vocoder_sinegen.cuh"
 #include "vocoder_stft.cuh"
 #include "vocoder_attn_relpos.cuh"
+#include "vocoder_aux.cuh"
 
 } /* extern "C" */

@@ -253,7 +253,7 @@ static void test_refusals(void)
     s.groups = 1;
     s.T_out = 100000;
     ASSERT_TRUE(fc_conv1d_ctx(g_ctx, a, b, NULL, NULL, b, &s) == -1);   /* y too small */
-    fc_lstm_shape ls = { 4, 48, 1, 0, 4, 1, 4, 1 };
+    fc_lstm_shape ls = { 4, 48, 1, 0, 4, 1, 4, 1, 0 };
     ASSERT_TRUE(fc_lstm_seq_ctx(g_ctx, a, b, NULL, a, &ls) == -1);      /* H % 32 */
     fc_stft_shape st = { 1, 100, 15, 5, FC_STFT_RE_IM };
     ASSERT_TRUE(fc_stft_small_ctx(g_ctx, a, b, a, &st) == -1);          /* odd n_fft */

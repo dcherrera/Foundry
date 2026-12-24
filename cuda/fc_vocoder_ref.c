@@ -165,6 +165,22 @@ void fc_ref_instance_norm_adain(const float *x, float *y, int B, int C, int T,
         }
 }
 
+void fc_ref_instance_norm_gb(const float *x, float *y, int B, int C, int T, const float *gamma,
+                             const float *beta, int ld, float eps)
+{
+    for (int b = 0; b < B; b++)
+        for (int c = 0; c < C; c++) {
+            const float *xr = x + ((size_t)b * C + c) * T;
+            float *yr = y + ((size_t)b * C + c) * T;
+            float mean, inv;
+            ref_row_stats(xr, T, eps, &mean, &inv);
+            float g = gamma ? gamma[(size_t)b * ld + c] : 1.0f;
+            float be = beta ? beta[(size_t)b * ld + c] : 0.0f;
+            for (int t = 0; t < T; t++)
+                yr[t] = fmaf(g, (xr[t] - mean) * inv, be);
+        }
+}
+
 void fc_ref_snake(const float *x, float *y, const float *alpha, const float *beta,
                   const fc_snake_shape *s)
 {

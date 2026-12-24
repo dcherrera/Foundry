@@ -62,7 +62,7 @@ void fc_ref_lstm_seq(const float *gx, const float *w_hh, const float *b_hh, floa
         memset(h, 0, (size_t)H * sizeof(float));
         memset(c, 0, (size_t)H * sizeof(float));
         for (int step = 0; step < s->T; step++) {
-            int t = d == 0 ? step : s->T - 1 - step;
+            int t = d == 0 && !s->reverse ? step : s->T - 1 - step;
             for (int r = 0; r < G; r++) {
                 float pre = lstm_row_dot(w + (size_t)r * H, h, H);
                 if (bh)

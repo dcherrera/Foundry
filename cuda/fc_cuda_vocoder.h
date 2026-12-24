@@ -52,8 +52,9 @@ int fc_mish_ctx(fc_cuda_ctx *ctx, fc_buffer *x, fc_buffer *y, int n);
 int fc_cfg_combine_ctx(fc_cuda_ctx *ctx, fc_buffer *c, fc_buffer *u, fc_buffer *out,
                        fc_buffer *x, int n, float w, float dt, int form);
 
-/* Whole-sequence LSTM, ndir directions in one launch (fc_lstm_shape). gx: the input half of
- * the gates; w_hh [ndir][4H][H]; b_hh [ndir][4H]. H % 32 == 0, H <= 1024. */
+/* Whole-sequence LSTM, ndir directions in one launch (fc_lstm_shape; reverse = 1 with
+ * ndir 1 runs the one direction from the end). gx: the input half of the gates; w_hh
+ * [ndir][4H][H]; b_hh [ndir][4H]. H % 32 == 0, H <= 1024. */
 int fc_lstm_seq_ctx(fc_cuda_ctx *ctx, fc_buffer *gx, fc_buffer *w_hh, fc_buffer *b_hh,
                     fc_buffer *y, const fc_lstm_shape *s);
 
@@ -76,5 +77,29 @@ int fc_istft_small_ctx(fc_cuda_ctx *ctx, fc_buffer *x, fc_buffer *window, fc_buf
 int fc_attn_relpos_ctx(fc_cuda_ctx *ctx, fc_buffer *q, fc_buffer *k, fc_buffer *v,
                        fc_buffer *p, fc_buffer *bias_u, fc_buffer *bias_v, fc_buffer *out,
                        const fc_attn_relpos_shape *s);
+
+/* The table's remaining ops (cuda_kernels/vocoder_aux.cuh; references in
+ * cuda/fc_vocoder_ref_aux.c). y may be x for act, axpbz, layer_norm_cf and instance_norm_gb;
+ * transpose, pad_reflect and upsample_nearest need separate buffers. */
+int fc_voc_act_ctx(fc_cuda_ctx *ctx, fc_buffer *x, fc_buffer *y, int n, int act, float param);
+/* y = a x + b z (z NULL: a x + b). */
+int fc_voc_axpbz_ctx(fc_cuda_ctx *ctx, fc_buffer *x, fc_buffer *z, fc_buffer *y, int n,
+                     float a, float b);
+/* LayerNorm over C of x [B][C][T] for each (b, t); gamma / beta [C] or NULL. */
+int fc_layer_norm_cf_ctx(fc_cuda_ctx *ctx, fc_buffer *x, fc_buffer *y, fc_buffer *gamma,
+                         fc_buffer *beta, int B, int C, int T, float eps);
+/* Instance norm over T, then y = gamma[b*ld + c] tn + beta[b*ld + c] (gamma as given: pass
+ * 1 + the AdaIN gamma); either NULL for 1 / 0. */
+int fc_instance_norm_gb_ctx(fc_cuda_ctx *ctx, fc_buffer *x, fc_buffer *y, int B, int C, int T,
+                            fc_buffer *gamma, fc_buffer *beta, int ld, float eps);
+/* y[b][c][r] = x[b][r][c]. */
+int fc_voc_transpose_ctx(fc_cuda_ctx *ctx, fc_buffer *x, fc_buffer *y, int batch, int rows,
+                         int cols);
+/* ReflectionPad1d((left, right)) of rows of T: y [rows][T + left + right]; left, right < T. */
+int fc_voc_pad_reflect_ctx(fc_cuda_ctx *ctx, fc_buffer *x, fc_buffer *y, int rows, int T,
+                           int left, int right);
+/* y[r][j] = x[r][j / factor], y [rows][T * factor]. */
+int fc_voc_upsample_nearest_ctx(fc_cuda_ctx *ctx, fc_buffer *x, fc_buffer *y, int rows, int T,
+                                int factor);
 
 #endif /* FC_CUDA_VOCODER_H */

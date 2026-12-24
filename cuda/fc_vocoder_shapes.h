@@ -28,6 +28,19 @@ typedef struct {
 #define FC_VOC_ACT_SNAKE 1   /* x + 1/alpha * sin^2(alpha x), alpha per channel */
 #define FC_VOC_ACT_LEAKY 2   /* x > 0 ? x : slope x */
 
+/* Standalone activation (fc_voc_act): y = f(x), y may be x. Numbering as a vocoder op table
+ * enum; FC_VA_NONE copies. */
+#define FC_VA_NONE 0
+#define FC_VA_LEAKY_RELU 1   /* param = slope */
+#define FC_VA_RELU 2
+#define FC_VA_TANH 3
+#define FC_VA_SIGMOID 4
+#define FC_VA_MISH 5         /* x tanh(softplus(x)) */
+#define FC_VA_GELU_ERF 6
+#define FC_VA_GELU_TANH 7    /* PyTorch approximate = "tanh" */
+#define FC_VA_EXP 8
+#define FC_VA_SIN 9
+
 /* Snake over a [C][T] view: element (c, t) of batch b at x[b*sb + c*sc + t*st] (channel-first
  * [B][C][T]: sb = C*T, sc = T, st = 1; time-major [T][C] with row stride ld: sc = 1, st = ld).
  * logscale: a = exp(alpha[c]), b = exp(beta[c]); else a = alpha[c], b = beta[c]; beta NULL
@@ -40,6 +53,8 @@ typedef struct {
 } fc_snake_shape;
 
 /* LSTM over a whole sequence, ndir = 1 (forward) or 2 (forward + reverse, one launch).
+ * reverse = 1 with ndir = 1 runs the one direction from the end (its w_hh / b_hh / gx / y are
+ * direction 0's).
  * gx: the input half of the gates, W_ih x_t + b_ih, row r of [4H] (i, f, g, o) at time t of
  *     direction d at gx[d*gx_ds + r*gx_rs + t*gx_ts]. w_hh [ndir][4H][H], b_hh [ndir][4H] or
  *     NULL. Output h_t of direction d, unit j at y[(d*H + j)*y_rs + t*y_ts]. h0 = c0 = 0. */
@@ -47,6 +62,7 @@ typedef struct {
     int T, H, ndir;
     long long gx_ds, gx_rs, gx_ts;
     long long y_rs, y_ts;
+    int reverse;
 } fc_lstm_shape;
 
 /* Harmonic source (SineGen + SourceModuleHnNSF's linear merge and tanh) from frame-rate f0.
