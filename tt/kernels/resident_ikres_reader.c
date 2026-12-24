@@ -5,10 +5,9 @@
  *   of a descriptor, so the next descriptor's reads (on this processor, in order) always see this one's writes.
  *   CONV: the constants, x gathered from its row-0 strip into the dense layout (and written over the oldest history
  *   row), the history, the taps, cur; then the output vector's pieces back to the pool. ADD: cur, v, the output. MIX:
- *   the constants, the rows assembled row-stacked at hi / lo (row r of tile t = dense row t % 32 of tile t / 32 of row
- *   r's vector) and their dense h / m pieces pushed as read (CB_STAGE: the compute's O), the queries, gamma one dense
- *   tile at a time (norm), and each output's dense tiles scattered to row 0 of its strip (dense row p of tile d is
- *   strip tile 32 d + p).
+ *   the constants, the rows' dense h / m pieces pushed as read (CB_STAGE: the compute's G, D and O), the queries'
+ *   dense three pieces, gamma one dense tile at a time (norm), and each output's dense tiles scattered to row 0 of its
+ *   strip (dense row p of tile d is strip tile 32 d + p).
  * @status New 2026-12-24 (Inkling p150: the residual stream on the card).
  * @issues None
  * @todo None
@@ -194,16 +193,14 @@ static bool read_stream(ftq_context *ctx, volatile FTQ_L1_PTR uint32_t *w, const
     return write_vector(ctx, w, s, out);
 }
 
-/** CB_A: the rows row-stacked, hi tiles then lo (the vectors' h and m pieces): each row's two pieces read whole into
- *  CB_STAGE, then every dense line copied into its row by the RISC-V. CB_STAGE is then pushed whole (row r's piece p,
- *  dense tile d at page (2 r + p) dt + d; rows past nr stale), so it advances by its size every descriptor. */
-static bool assemble_rows(ftq_context *ctx, volatile FTQ_L1_PTR uint32_t *w, const fir_shape *s)
+/** The rows' h and m pieces read whole into CB_STAGE, pushed whole (row r's piece p, dense tile d at page (2 r + p) dt + d;
+ *  rows past nr stale), so it advances by its size every descriptor. */
+static bool stage_rows(ftq_context *ctx, volatile FTQ_L1_PTR uint32_t *w, const fir_shape *s)
 {
-    const uint32_t T = s->strip_tiles, dt = s->dense_tiles;
+    const uint32_t dt = s->dense_tiles;
     uint32_t stage;
 
-    if (!ftq_cb_reserve_back_stoppable(ctx, (int32_t)CB_STAGE, (int32_t)(2u * dt * kIrMaxRows), WAIT_MODE) ||
-        !ftq_cb_reserve_back_stoppable(ctx, (int32_t)CB_A, (int32_t)(2u * T), WAIT_MODE))
+    if (!ftq_cb_reserve_back_stoppable(ctx, (int32_t)CB_STAGE, (int32_t)(2u * dt * kIrMaxRows), WAIT_MODE))
         return false;
     stage = ft_tensix_cb_write_pointer(CB_STAGE);
     for (uint32_t r = 0; r < s->nr; r++)
@@ -213,16 +210,6 @@ static bool assemble_rows(ftq_context *ctx, volatile FTQ_L1_PTR uint32_t *w, con
     if (s->red & kIrRedNoLo)
         for (uint32_t r = 0; r < s->nr; r++)
             zero_words(stage + (r * 2u + 1u) * dt * TILE_BYTES, dt * TILE_BYTES);
-    for (uint32_t p = 0; p < 2u; p++)
-        for (uint32_t r = 0; r < s->nr; r++) {
-            const uint32_t v = stage + (r * 2u + p) * dt * TILE_BYTES;
-
-            for (uint32_t t = 0; t < T; t++)
-                for (uint32_t half = 0; half < 2u; half++)
-                    copy_half_row(v + (t / 32u) * TILE_BYTES + fir_row_offset(t % 32u, half),
-                                  ft_tensix_cb_write_pointer(CB_A) + (p * T + t) * TILE_BYTES + fir_row_offset(r, half));
-        }
-    ft_tensix_cb_push_back(CB_A, (int32_t)(2u * T));
     ft_tensix_cb_push_back(CB_STAGE, (int32_t)(2u * dt * kIrMaxRows));
     return true;
 }
@@ -237,7 +224,7 @@ static bool read_mix(ftq_context *ctx, volatile FTQ_L1_PTR uint32_t *w, const fi
     if (!read_consts(ctx, w, (s->red & kIrRedMask) ? (uint32_t)kIrMaxRows : s->nr))
         return false;
     IKR_MARK(ctx, 0x21);
-    if (!assemble_rows(ctx, w, s) || !read_pages(ctx, CB_Q, w[kIrACoord], w[kIrABase], 2u * T))
+    if (!stage_rows(ctx, w, s) || !read_pages(ctx, CB_Q, w[kIrACoord], w[kIrABase], 3u * s->dense_tiles * s->nq))
         return false;
     /* per output j, per dense tile d (the compute's order): gamma's three pieces of tile d (norm), then the output
      * tile's rows p < 32 with 32 d + p < T into row 0 of strip tile 32 d + p */
@@ -302,9 +289,9 @@ void kernel_main(void)
         ftq_status_set(&ctx, kStateExit);
         return;
     }
-    /* Rows past a descriptor's nr keep an earlier descriptor's (finite) values, or these zeros: every page of CB_A is
-     * rewritten at the same place each descriptor (it pushes and pops all of them). */
-    zero_words(ft_tensix_cb(CB_A)->fifo_limit - ft_tensix_cb(CB_A)->fifo_size, ft_tensix_cb(CB_A)->fifo_size);
+    /* Rows past a descriptor's nr keep an earlier descriptor's (finite) values, or these zeros: every page of CB_STAGE
+     * is rewritten at the same place each descriptor (a MIX pushes and pops all of them; a CONV only stages there). */
+    zero_words(ft_tensix_cb(CB_STAGE)->fifo_limit - ft_tensix_cb(CB_STAGE)->fifo_size, ft_tensix_cb(CB_STAGE)->fifo_size);
     ctx.cursor = ctx.control[kFieldCompletedCount];
 
     while (running) {

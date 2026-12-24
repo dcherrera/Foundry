@@ -96,7 +96,7 @@ static float g_vec[NVEC][E];
 static uint16_t g_vec_tiles[VT * TILE_ELEMENTS];
 static uint16_t g_const[64u * TILE_ELEMENTS];
 static uint16_t g_taps_tiles[12u * DT * TILE_ELEMENTS];
-static uint16_t g_q_tiles[2u * T * TILE_ELEMENTS];
+static uint16_t g_q_tiles[3u * 4u * ((T + 31u) / 32u) * TILE_ELEMENTS]; /* four queries' dense pieces */
 static uint16_t g_g_tiles[3u * T * TILE_ELEMENTS];
 static uint16_t g_strip[T * TILE_ELEMENTS];
 static uint16_t g_dense[DT * TILE_ELEMENTS];
@@ -439,6 +439,17 @@ static void mix_reference(const uint32_t *rows, uint32_t nr, uint32_t nq, const 
 
 /* ===== the localiser: step-model variants against a card dump ========================== */
 
+/** The step model's kernel form: FT_TT_IKRES_OLD=1 (or FT_TT_IKRES_KIND=old) build 14's, FT_TT_IKRES_KIND=new build
+ *  15's first (the dump of j-20261224-10222), else this kernel's (the SFPU dots). */
+static int steps_kind(void)
+{
+    const char *k = getenv("FT_TT_IKRES_KIND");
+
+    if (getenv("FT_TT_IKRES_OLD") || (k && strcmp(k, "old") == 0))
+        return FT_IKS_KIND_OLD;
+    return k && strcmp(k, "new") == 0 ? FT_IKS_KIND_NEW : FT_IKS_KIND_DOT;
+}
+
 static void rank_case(const char *label, const float *const *rp, uint32_t nr, uint32_t nq, const float *gamma,
                       float eps, const float *card)
 {
@@ -450,9 +461,9 @@ static void rank_case(const char *label, const float *const *rp, uint32_t nr, ui
     static const unsigned steps[] = {FT_IKS_S1, FT_IKS_S6, FT_IKS_S7, FT_IKS_S9, FT_IKS_ALL};
     static const char *const step_name[] = {"s1", "s6", "s7", "s9", "all"};
     static float v[4u * E];
-    const int kind = getenv("FT_TT_IKRES_OLD") ? FT_IKS_KIND_OLD : FT_IKS_KIND_NEW;
+    const int kind = steps_kind();
 
-    printf("      RANK %s (%s kernel)\n", label, kind == FT_IKS_KIND_NEW ? "build-15" : "build-14");
+    printf("      RANK %s (%s kernel)\n", label, kind == FT_IKS_KIND_DOT ? "build-15b" : kind == FT_IKS_KIND_NEW ? "build-15a" : "build-14");
     for (int rs = 0; rs < 2; rs++) {
         const ft_iks_config cfg = {{FT_IKS_EXACT, 24}, 0u, kind, rs};
         size_t same = 0;
@@ -538,9 +549,9 @@ static void mix_case(const ft_tt_hardware_session *s, const char *label, uint32_
     }
     if (g_rank && !red)
         rank_case(label, rp, nr, nq, norm ? g_gamma : NULL, eps, got);
-    { /* against the card's own steps, exact sums (tests/ft_tt_ikres_steps_model.h, the build-15 kernel) */
+    { /* against the card's own steps, exact sums (tests/ft_tt_ikres_steps_model.h, this kernel's kind) */
         static float st[4u * E];
-        const ft_iks_config cfg = {{FT_IKS_EXACT, 24}, 0u, FT_IKS_KIND_NEW, 1};
+        const ft_iks_config cfg = {{FT_IKS_EXACT, 24}, 0u, steps_kind(), 1};
 
         ft_iks_mix(&cfg, rp, (int)nr, g_q, (int)nq, (int)E, norm ? g_gamma : NULL, eps, st);
         same_steps = 0;

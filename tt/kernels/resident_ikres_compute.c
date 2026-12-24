@@ -9,9 +9,10 @@
  * CONV / ADD, per dense tile: every operand into Dst (bf16 -> fp32 exactly; a three-piece value summed back to its fp32
  * exactly), the CPU's steps one IEEE multiply or add each (ft_tensix_sfpu_ikres.h), the result split into its three
  * pieces: the host's fp32 bit for bit.
- * MIX: A the rows row-stacked (hi tiles 0 .. T-1, lo T .. 2T-1), Q the queries the same way, C one tile, the rows'
- *   dense h / m pieces in CB_STAGE (the reader's):
- *   1. G = A . A^T and D = Q . A^T over the T strip tiles (hh + hl + lh each), in fp32 Dst; G's diagonal kept (x IDENT)
+ * MIX: the rows' dense h / m pieces in CB_STAGE (the reader's), the queries' dense three pieces in CB_Q, C one tile:
+ *   1. G_r = x_r . x_r and D_jr = q_j . x_r as SFPU fp32 dot products: per dense tile, x = h + m (exact), G's lanes
+ *   += x x, D's += q_p x for the query's pieces h, m, l (each product exact); each tile of partial sums reduced in the
+ *   tile (ft_tensix_math_ikr_reduce_place's fixed order) and placed at (r, r) / (j, r) by ROW . ROW^T; both split
  *   2. inv = rsqrt(ONES . diag / E + eps_mix): column r of every row holds row r's (the diagonal broadcast down)
  *   3. S = D inv / sqrt(E) + MASK_nr, hi / lo        4. m = rowmax(S hi) (column 0)
  *   5. P = exp((S hi - m) + S lo), hi / lo
@@ -19,9 +20,9 @@
  *   7. per output j, dense tile d: O = sum_r F_jr (x_r h + x_r m) on the SFPU in fp32, F_jr = COL_j . Y_r (c_jr in
  *   every element); without the norm out = bf16(O); with it, O at hi / lo, then 8. Z = sum_d O_d^2 (SFPU, per
  *   element), 9. inv_j = rsqrt(ONES . (Z . ONES) / E + eps_norm), 10. out_d = bf16((O_d inv) gamma_d).
- *   Past step 1, every FPU matmul has one nonzero term in each 16-term inner sum (ROW / COL / ONES . diag), so it is
- *   exact: the FPU's multi-term sums keep about 11 bits (build 15, the step model's ranking); the sums of many terms
- *   are SFPU fp32 adds. Step 9's ONES sums are of positive terms (Z >= 0).
+ *   Every FPU matmul but step 9's has one nonzero term in each 16-term inner sum (ROW / COL / ONES . diag), so it is
+ *   exact: the FPU's multi-term sums keep about 11-13 bits (the step model's ranking); the sums of many terms are SFPU
+ *   fp32 adds. Step 9's ONES sums are of positive terms (Z >= 0). The mask red mixes in every pool row (r < 8).
  *   Dst: four fp32 tiles a section (half sync, 32-bit accumulation), never more.
  *
  *   Compiled three times (FT_TRISC_UNPACK / MATH / PACK); every hardware statement sits in one FT_TENSIX_<thread>(...)
@@ -154,14 +155,6 @@ static __attribute__((noinline)) void mm(uint32_t in0, uint32_t in1, uint32_t i0
     (void)dst;
     FT_TENSIX_UNPACK(ft_tensix_unpack_ab_matmul(in0, in1, i0, i1, 1 /* ct_dim */));
     FT_TENSIX_MATH(ft_tensix_math_matmul(dst));
-}
-
-/** The three products of two hi / lo operands: in0 hi / lo at (i0, j0), in1 hi / lo at (i1, j1). */
-static void mm3(uint32_t in0, uint32_t i0, uint32_t j0, uint32_t in1, uint32_t i1, uint32_t j1, uint32_t dst)
-{
-    mm(in0, in1, i0, i1, dst);
-    mm(in0, in1, i0, j1, dst);
-    mm(in0, in1, j0, i1, dst);
 }
 
 static __attribute__((noinline)) void copy_init(uint32_t cb)
@@ -331,6 +324,17 @@ static bool compute_stream(ftq_context *ctx, const fir_shape *s)
 
 /* ===== MIX ============================================================================== */
 
+/** Dst 0 += the total of Dst 1's partial sums at element (a, b) (ft_tensix_math_ikr_reduce_place): Dst 3 = ROW_a .
+ *  ROW_b^T, 32 there and 0 elsewhere (each output one nonzero term: exact). */
+static void place(uint32_t a, uint32_t b)
+{
+    copy_init(cb_const);
+    cp(cb_const, kMixZero, 3);
+    matmul_init(cb_const, cb_const, 1u /* in1 transposed */);
+    mm(cb_const, cb_const, kMixRow(a), kMixRow(b), 3);
+    SFPU(ft_tensix_math_ikr_reduce_place());
+}
+
 /** Dst 0 = rsqrt(Dst 0 / E + the eps at CB_CONST page `eps`), split into 0 / 1, to cb_inv (hi, lo). */
 static void inverse_rms(ftq_context *ctx, uint32_t eps)
 {
@@ -346,31 +350,59 @@ static void inverse_rms(ftq_context *ctx, uint32_t eps)
 
 static bool compute_mix(ftq_context *ctx, const fir_shape *s)
 {
-    const uint32_t T = s->strip_tiles;
+    const uint32_t dt = s->dense_tiles;
     const bool norm = (s->flags & kIrFlagNorm) != 0u;
-    const uint32_t four[4] = {cb_t0, cb_t1, cb_t2, cb_t3};
+    /* the mask red mixes every pool row in (CB_STAGE's rows past nr are stale) */
+    const uint32_t nr = (s->red & kIrRedMask) ? (uint32_t)kIrMaxRows : s->nr;
 
     IKR_MARK(ctx, 0x40);
     (void)wait_front(ctx, cb_const, kIrConstPushed);
-    (void)wait_front(ctx, cb_a, 2u * T);
-    (void)wait_front(ctx, cb_q, 2u * T);
+    (void)wait_front(ctx, cb_stage, 2u * dt * kIrMaxRows);
+    (void)wait_front(ctx, cb_q, 3u * dt * s->nq);
     IKR_MARK(ctx, 0x41);
 
-    /* 1. G (Dst 0) and D (Dst 2); G's diagonal; both split. */
+    /* 1. G_r (at (r, r)) and D_jr (at (j, r)): SFPU fp32 dot products over the dense tiles, each reduced in the tile
+     * and placed by ROW_j . ROW_r^T (32 at one element: one nonzero term a sum); both split. */
     begin();
-    matmul_init(cb_a, cb_a, 1u /* in1 transposed */);
-    for (uint32_t t = 0; t < T; t++) {
-        mm3(cb_a, t, T + t, cb_a, t, T + t, 0);
-        mm3(cb_q, t, T + t, cb_a, t, T + t, 2);
-    }
     copy_init(cb_const);
-    cp(cb_const, kMixIdent, 1);
-    SFPU(ft_tensix_math_ikr_mul());
+    cp(cb_const, kMixZero, 0);
+    for (uint32_t r = 0; r < nr; r++) {
+        copy_init(cb_const);
+        cp(cb_const, kMixZero, 1);
+        for (uint32_t d = 0; d < dt; d++) {
+            copy_init(cb_stage);
+            cp(cb_stage, 2u * r * dt + d, 2);
+            cp(cb_stage, (2u * r + 1u) * dt + d, 3);
+            SFPU(ft_tensix_math_ikr_x23());
+            SFPU(ft_tensix_math_ikr_gacc());
+        }
+        place(r, r);
+    }
     SFPU(ft_tensix_math_ikx_split());
-    SFPU(ft_tensix_math_ikr_split_2_3());
-    commit(ctx, four, 4);
-    pop(cb_q, 2u * T);
-    pop(cb_a, 2u * T);
+    commit2(ctx, cb_t0, cb_t1);
+    begin();
+    copy_init(cb_const);
+    cp(cb_const, kMixZero, 0);
+    for (uint32_t j = 0; j < s->nq; j++)
+        for (uint32_t r = 0; r < nr; r++) {
+            copy_init(cb_const);
+            cp(cb_const, kMixZero, 1);
+            for (uint32_t d = 0; d < dt; d++) {
+                copy_init(cb_stage);
+                cp(cb_stage, 2u * r * dt + d, 2);
+                cp(cb_stage, (2u * r + 1u) * dt + d, 3);
+                SFPU(ft_tensix_math_ikr_x23());
+                copy_init(cb_q);
+                for (uint32_t p = 0; p < 3u; p++) {
+                    cp(cb_q, (3u * j + p) * dt + d, 3);
+                    SFPU(ft_tensix_math_ikr_dacc());
+                }
+            }
+            place(j, r);
+        }
+    SFPU(ft_tensix_math_ikx_split());
+    commit2(ctx, cb_t2, cb_t3);
+    pop(cb_q, 3u * dt * s->nq);
 
     IKR_MARK(ctx, 0x42);
     /* 2. inv, the diagonal broadcast down every column. */
@@ -446,7 +478,7 @@ static bool compute_mix(ftq_context *ctx, const fir_shape *s)
     (void)wait_front(ctx, cb_t3, 1);
     begin();
     matmul_init(cb_t2, cb_const, 0u);
-    for (uint32_t r = 0; r < s->nr; r++) {
+    for (uint32_t r = 0; r < nr; r++) {
         mm(cb_t2, cb_const, 0, kMixRow(r), 0);
         mm(cb_t3, cb_const, 0, kMixRow(r), 0);
     }
@@ -483,7 +515,7 @@ static bool compute_mix(ftq_context *ctx, const fir_shape *s)
             begin();
             copy_init(cb_const);
             cp(cb_const, kMixZero, 0);
-            for (uint32_t r = 0; r < s->nr; r++) {
+            for (uint32_t r = 0; r < nr; r++) {
                 /* F_jr = COL_j . Y_r into Dst 2 / 3 (zeroed: the matmul adds) */
                 copy_init(cb_const);
                 cp(cb_const, kMixZero, 2);

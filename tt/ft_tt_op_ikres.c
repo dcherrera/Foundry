@@ -53,8 +53,8 @@ static void page_counts(const ft_tt_op_ikres_residency *r, uint32_t pages[FT_TT_
     pages[2] = 3u * dt;                            /* history (ADD: v) */
     pages[3] = 12u * dt;                           /* taps */
     pages[4] = 3u * dt;                            /* cur */
-    pages[5] = 2u * T;                             /* A */
-    pages[6] = 2u * T;                             /* Q */
+    pages[5] = 1u;                                 /* A: unused since the SFPU dots (build 15) */
+    pages[6] = 3u * dt * FT_TT_OP_IKRES_MAX_QUERIES; /* Q: the queries' dense pieces */
     pages[7] = 6u;                                 /* gamma, two dense tiles ahead */
     pages[8] = pages[9] = pages[10] = pages[11] = 2u; /* t0 - t3 */
     pages[12] = 4u;                                /* 12 inv: hi, lo */
@@ -290,17 +290,10 @@ void ft_tt_op_ikres_build_taps(const float *w, uint32_t strip_tiles, uint16_t *o
 
 void ft_tt_op_ikres_build_queries(const float *q, uint32_t nq, uint32_t strip_tiles, uint16_t *out)
 {
-    const size_t lo = (size_t)strip_tiles * FT_TT_OP_IKRES_TILE_VALUES;
+    const size_t vector = 3u * (size_t)ft_tt_op_ikres_dense_tiles(strip_tiles) * FT_TT_OP_IKRES_TILE_VALUES;
 
-    memset(out, 0, 2u * lo * sizeof(uint16_t));
     for (uint32_t j = 0; j < nq; j++)
-        for (uint32_t c = 0; c < strip_tiles * TILE_DIM; c++) {
-            const float x = q[(size_t)j * strip_tiles * TILE_DIM + c];
-            const size_t i = (size_t)(c / TILE_DIM) * FT_TT_OP_IKRES_TILE_VALUES + ft_tt_tile_face_index(j, c % TILE_DIM);
-
-            out[i] = ft_bf16_from_float(x);
-            out[lo + i] = ft_bf16_from_float(x - bf_value(x));
-        }
+        ft_tt_op_ikres_build_vector(q + (size_t)j * strip_tiles * TILE_DIM, strip_tiles, out + j * vector);
 }
 
 void ft_tt_op_ikres_build_gamma(const float *gamma, uint32_t strip_tiles, uint16_t *out)

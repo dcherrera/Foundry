@@ -70,10 +70,16 @@ int main(void)
     ft_tt_test_check_fmt("a pool vector round-trips exactly", wrong == 0u, "%zu of %u differ", wrong, E);
     ft_tt_test_check("value 1000 is dense tile 0 row 31 column 8", g_tiles[ft_tt_tile_face_index(31, 8)] == ft_bf16_from_float(g_x[1000]), "");
     ft_tt_op_ikres_build_queries(g_x, 2, T, g_tiles);
-    ft_tt_test_check("query 1's value 33 is tile 1 row 1 column 1, its lo at tile T + 1", g_tiles[1024u + ft_tt_tile_face_index(1, 1)] == ft_bf16_from_float(g_x[E + 33u]) &&
-                         ft_float_from_bf16(g_tiles[1024u + ft_tt_tile_face_index(1, 1)]) +
-                                 ft_float_from_bf16(g_tiles[(T + 1u) * 1024u + ft_tt_tile_face_index(1, 1)]) !=
-                             0.0f, "");
+    { /* query 1 is the second dense three-piece vector: tiles 9-17 at E = 2304 (dt = 3); its value 33 is dense tile 0
+       * row 1 column 1 of each piece, the three pieces summing to it exactly */
+        const size_t q1 = 9u * 1024u, at = ft_tt_tile_face_index(1, 1);
+        const float sum = (ft_float_from_bf16(g_tiles[q1 + at]) + ft_float_from_bf16(g_tiles[q1 + 3u * 1024u + at])) +
+                          ft_float_from_bf16(g_tiles[q1 + 6u * 1024u + at]);
+
+        ft_tt_test_check("query 1's value 33 is its dense tile 0 row 1 column 1, its pieces summing to it exactly",
+                         g_tiles[q1 + at] == ft_bf16_from_float(g_x[E + 33u]) && memcmp(&sum, &g_x[E + 33u], sizeof(float)) == 0,
+                         "");
+    }
     ft_tt_test_check_fmt("the circular buffers fit the arena",
                          ft_tt_op_ikres_place_cbs(&r, placed, g_cb, sizeof(g_cb), &mask) == FT_TT_OK &&
                              ft_tt_op_ikres_l1_bytes(&r) <= (size_t)(FT_TT_OP_CB_ARENA_END - FT_TT_OP_CB_ARENA_BASE),

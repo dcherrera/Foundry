@@ -15,8 +15,8 @@
  * each Dst element. The ISA leaves the precision of those 16-term sums open. A rule here says how one sum is formed
  * from its 16 exact partial products; Dst += is fp32 nearest-even. EXACT is the CPU model's assumption.
  *
- * THE STEPS mirror compute_mix: (1) G = A.A^T, D = Q.A^T over the strip tiles (hh + hl + lh), G's diagonal, both
- * split hi / lo; (2) the diagonal broadcast (ONES . diag: one nonzero term), inv = rsqrt(G / E + eps); (3) S = D inv
+ * THE STEPS mirror compute_mix: (1) G = A.A^T, D = Q.A^T over the strip tiles (hh + hl + lh), G's diagonal (KIND_DOT:
+ * the SFPU dots, exact in the card's order), both split hi / lo; (2) the diagonal broadcast (ONES . diag: one nonzero term), inv = rsqrt(G / E + eps); (3) S = D inv
  * scale + mask; (4) m = rowmax(S hi); (5) P = exp((S hi - m) + S lo); (6) L = P . ONES (KIND_OLD) or one-hot
  * P . E_r summed in Dst (KIND_NEW), c = (P inv) / L; (7) O = C . A (KIND_OLD) or the SFPU's
  * sum_r c_r (x_h + x_m) in fp32 (KIND_NEW); (8-10) the norm. SFPU steps are the card's IEEE adds / multiplies
@@ -46,8 +46,9 @@ typedef struct {
 
 /** Which steps take the rule (the others EXACT). */
 enum { FT_IKS_S1 = 1, FT_IKS_S6 = 2, FT_IKS_S7 = 4, FT_IKS_S9 = 8, FT_IKS_ALL = 15 };
-/** The kernel's form: KIND_OLD build 14's, KIND_NEW build 15's (steps 6 and 7). */
-enum { FT_IKS_KIND_OLD = 0, FT_IKS_KIND_NEW = 1 };
+/** The kernel's form: KIND_OLD build 14's, KIND_NEW build 15's first (steps 6 and 7), KIND_DOT its second (step 1
+ *  too: the SFPU dots, ft_ikr_dot_card; the S1 rule then moves nothing). */
+enum { FT_IKS_KIND_OLD = 0, FT_IKS_KIND_NEW = 1, FT_IKS_KIND_DOT = 2 };
 
 typedef struct {
     ft_iks_rule rule;
@@ -199,8 +200,15 @@ static inline void ft_iks_mix(const ft_iks_config *cfg, const float *const *rows
 
     memset(g, 0, sizeof(g));
     memset(d, 0, sizeof(d));
-    /* 1. G, D over the strip tiles */
-    for (int t = 0; t < T; t++) {
+    /* 1. G, D: the SFPU dots (KIND_DOT), or over the strip tiles on the FPU */
+    if (cfg->kind == FT_IKS_KIND_DOT) {
+        for (int r = 0; r < nr; r++) {
+            g[r][r] = ft_ikr_dot_card(NULL, rows[r], E, r / 2);
+            for (int j = 0; j < nq; j++)
+                d[j][r] = ft_ikr_dot_card(q + (size_t)j * (size_t)E, rows[r], E, r / 2);
+        }
+    }
+    for (int t = 0; t < T && cfg->kind != FT_IKS_KIND_DOT; t++) {
         memset(ah, 0, sizeof(ah)), memset(al, 0, sizeof(al)), memset(qh, 0, sizeof(qh)), memset(ql, 0, sizeof(ql));
         for (int c = 0; c < FT_IKS_DIM; c++) {
             for (int r = 0; r < nr; r++) {

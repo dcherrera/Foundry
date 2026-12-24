@@ -140,6 +140,28 @@ static FT_BH_INLINE void ft_sfpu_ikr_split3(void)
     });
 }
 
+/** Tile 2 = tile 2 + tile 3: a row's h + m, its 16-bit value, exactly. */
+static FT_BH_INLINE void ft_sfpu_ikr_x23(void)
+{
+    FT_IKR_FACE(FT_IKR_ST(2, ft_inksw_add(FT_IKR_LD(2), FT_IKR_LD(3))));
+}
+
+/** Tile 1 = tile 1 + tile 3 x tile 2 (a bf16 query piece times a 16-bit row value: exact; then one IEEE add). */
+static FT_BH_INLINE void ft_sfpu_ikr_dacc(void)
+{
+    FT_IKR_FACE(FT_IKR_ST(1, ft_inksw_add(FT_IKR_LD(1), ft_inksw_mul(FT_IKR_LD(3), FT_IKR_LD(2)))));
+}
+
+/** Tile 1 = tile 1 + tile 2 x tile 2 (a row value squared, one IEEE multiply, then one IEEE add). */
+static FT_BH_INLINE void ft_sfpu_ikr_gacc(void)
+{
+    FT_IKR_FACE({
+        const ft_sfpu_vector x = FT_IKR_LD(2);
+
+        FT_IKR_ST(1, ft_inksw_add(FT_IKR_LD(1), ft_inksw_mul(x, x)));
+    });
+}
+
 #define FT_IKR_TILES(body)                                                                           \
     do {                                                                                             \
         ft_tensix_math_sfpu_start(0);                                                                \
@@ -165,6 +187,59 @@ static __attribute__((noinline)) void ft_tensix_math_ikr_rsqrt(void)
 static __attribute__((noinline)) void ft_tensix_math_ikr_coef_split(void) { FT_IKR_TILES(ft_sfpu_ikr_coef_split()); }
 static __attribute__((noinline)) void ft_tensix_math_ikr_rne(void) { FT_IKR_TILES(ft_sfpu_ikr_rne()); }
 static __attribute__((noinline)) void ft_tensix_math_ikr_split3(void) { FT_IKR_TILES(ft_sfpu_ikr_split3()); }
+
+
+/**
+ * THE DOT'S REDUCE: tile 1's 1024 partial sums to one total, then tile 0 += total x tile 3 / 32 (tile 3 is 32 at one
+ * element and 0 elsewhere, ROW_j . ROW_r^T: the total lands there exactly, every other element of tile 0 unchanged).
+ * The order (tests/ft_tt_ikres_model.h ft_ikr_dot_card mirrors it): each lane sums its 32 registers in Dst order
+ * (face 0-3, register 0-7) from register 0's value; SFPTRANSP of four copies, so register i holds lane row i in every
+ * row, summed ((0 + 1) + 2) + 3; then in each row of eight lanes t + ror1(t), u + ror2(u), u + ror4(u) (SFPSHFT2
+ * SHFLROR1: lane c takes lane c - 1 mod 8). The total placed is lane c = column / 2 of the target's (face 0) column.
+ * Each add one IEEE add (SFPADD); the / 32 a power of two. The placement may issue as one SFPMAD: its product is exact
+ * and its addend +0 at the target (each element placed once), so it is exact there and leaves the rest unchanged. The
+ * sum is unrolled: this SFPI cannot carry a vector through a loop it keeps.
+ */
+static __attribute__((noinline)) void ft_tensix_math_ikr_reduce_place(void)
+{
+    ft_sfpu_vector s, t, u;
+    int i;
+
+    /* seeded with register 0 */
+    ft_tensix_math_sfpu_start(0);
+    s = FT_IKR_LD(1);
+    ft_sfpu_dst_advance(1);
+    _Pragma("GCC unroll 32") for (i = 1; i < 32; i++)
+    {
+        s = ft_sfpu_float_add(s, FT_IKR_LD(1));
+        ft_sfpu_dst_advance(1);
+        if ((i & 7) == 7)
+            ft_tensix_math_sfpu_increment_dst_face_address();
+    }
+    ft_tensix_math_sfpu_done();
+    {
+        __auto_type tr = __builtin_rvtt_sfptransp(s, s, s, s);
+
+        t = ft_sfpu_float_add(ft_sfpu_float_add(ft_sfpu_float_add(__builtin_rvtt_sfpselect4(tr, 0), __builtin_rvtt_sfpselect4(tr, 1)),
+                                      __builtin_rvtt_sfpselect4(tr, 2)),
+                         __builtin_rvtt_sfpselect4(tr, 3));
+    }
+    u = ft_sfpu_float_add(t, __builtin_rvtt_sfpshft2_subvec_shfl1(t, FT_SFPU_SHFT2_MOD1_SUBVEC_SHFLROR1));
+    t = __builtin_rvtt_sfpshft2_subvec_shfl1(u, FT_SFPU_SHFT2_MOD1_SUBVEC_SHFLROR1);
+    u = ft_sfpu_float_add(u, __builtin_rvtt_sfpshft2_subvec_shfl1(t, FT_SFPU_SHFT2_MOD1_SUBVEC_SHFLROR1));
+    t = __builtin_rvtt_sfpshft2_subvec_shfl1(u, FT_SFPU_SHFT2_MOD1_SUBVEC_SHFLROR1);
+    t = __builtin_rvtt_sfpshft2_subvec_shfl1(t, FT_SFPU_SHFT2_MOD1_SUBVEC_SHFLROR1);
+    t = __builtin_rvtt_sfpshft2_subvec_shfl1(t, FT_SFPU_SHFT2_MOD1_SUBVEC_SHFLROR1);
+    u = ft_sfpu_float_add(u, __builtin_rvtt_sfpshft2_subvec_shfl1(t, FT_SFPU_SHFT2_MOD1_SUBVEC_SHFLROR1));
+    u = ft_sfpu_float_mul(u, ft_inksw_k(0x3D000000u)); /* 2^-5 */
+    ft_tensix_math_sfpu_start(0);
+    FT_TENSIX_MATH_SFPU_APPLY_VECTOR_MODE_RC(
+        FT_IKR_FACE(FT_IKR_ST(0, ft_sfpu_float_add(FT_IKR_LD(0), ft_sfpu_float_mul(u, FT_IKR_LD(3))))));
+    ft_tensix_math_sfpu_done();
+}
+static __attribute__((noinline)) void ft_tensix_math_ikr_x23(void) { FT_IKR_TILES(ft_sfpu_ikr_x23()); }
+static __attribute__((noinline)) void ft_tensix_math_ikr_dacc(void) { FT_IKR_TILES(ft_sfpu_ikr_dacc()); }
+static __attribute__((noinline)) void ft_tensix_math_ikr_gacc(void) { FT_IKR_TILES(ft_sfpu_ikr_gacc()); }
 
 #endif /* FT_TRISC_MATH */
 

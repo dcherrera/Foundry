@@ -50,6 +50,9 @@ typedef unsigned __attribute__((vector_size(sizeof(unsigned) * 32))) ft_sfpu_vec
 #define FT_SFPU_STORE_ADDR_MODE_NOINC 7u
 #define FT_SFPU_DST_REGISTER_STRIDE 2u
 
+/* SFPSHFT2: in each row of eight lanes, rotate right by one (lane c takes lane c - 1 mod 8; SFPSHFT2.md). */
+#define FT_SFPU_SHFT2_MOD1_SUBVEC_SHFLROR1 3u
+
 /* SFPLOADI: immediate is a bf16 (upper half of an fp32). */
 #define FT_SFPU_LOADI_FMT_FLOAT16B 0u
 

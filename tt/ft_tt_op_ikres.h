@@ -88,7 +88,8 @@ void ft_tt_op_ikres_build_vector(const float *x, uint32_t strip_tiles, uint16_t 
 void ft_tt_op_ikres_read_vector(const uint16_t *tiles, uint32_t strip_tiles, float *out);
 /** The conv taps w [E][4] (the model's layout) as 4 x 3 x dense tiles. */
 void ft_tt_op_ikres_build_taps(const float *w, uint32_t strip_tiles, uint16_t *out);
-/** nq queries [nq][E] row-stacked at hi / lo: 2 * strip_tiles tiles. */
+/** nq queries [nq][E], each a dense three-piece vector (ft_tt_op_ikres_build_vector's layout): 3 * nq * dense_tiles
+ *  tiles. */
 void ft_tt_op_ikres_build_queries(const float *q, uint32_t nq, uint32_t strip_tiles, uint16_t *out);
 /** gamma [E] as a dense three-piece vector (ft_tt_op_ikres_build_vector's layout): 3 * dense_tiles tiles. */
 void ft_tt_op_ikres_build_gamma(const float *gamma, uint32_t strip_tiles, uint16_t *out);
