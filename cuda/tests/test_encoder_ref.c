@@ -7,10 +7,13 @@
  * test_audio_encoder.c proves the kernels equal these references bit for bit; this test
  * proves the references themselves against plain double-precision math: LayerNorm (two-pass
  * mean / variance), attention (exact two-pass softmax, block-diagonal windows), im2col
- * (col x W equals a direct 3x3 stride-2 pad-1 conv), and the bias period.
+ * (col x W equals a direct 3x3 stride-2 pad-1 conv), the bias period, and the general forms:
+ * attention at head dim 128 / 512 with a key mask, GQA, cross and a sliding radius, im2col
+ * at stride 1 / 2 with asymmetric padding and row chunks.
  *
  * Red proof: build with -DFC_REF_RED=1 (the reference attention reads keys from the whole
- * sequence instead of the window) or 2 (im2col taps offset by one row); each must fail.
+ * sequence instead of the window) or 2 (im2col taps offset by one row), 3 (the general attention one
+ * radius wider) or 4 (the general im2col with the other top pad); each must fail.
  *
  * Build: make test-encoder-ref (compiled -fno-fast-math -ffp-contract=off).
  */
@@ -187,6 +190,148 @@ static void test_im2col_row_orders_agree(void)
                                K * sizeof(float)) == 0);
 }
 
+/* Exact attention in double for the general shape (cuda/fc_attn_bidir.h): visible keys of
+ * the window (radius, mask), two-pass softmax; a query with no visible key must be 0. */
+static double attn_bidir_worst_error(const float *q, const float *k, const float *v,
+                                     const float *out, const fc_attn_bidir_shape *s,
+                                     const unsigned char *mask, const int *cu_q,
+                                     const int *cu_k, int n_win)
+{
+    double worst = 0.0, *sc = malloc(sizeof(double) * (size_t)s->n_k);
+    int D = s->head_dim, per = s->n_heads / s->n_kv_heads;
+    for (int w = 0; w < n_win; w++) {
+        int qs = cu_q ? cu_q[w] : 0, qe = cu_q ? cu_q[w + 1] : s->n_q;
+        int k0 = cu_k ? cu_k[w] : 0, ke = cu_k ? cu_k[w + 1] : s->n_k;
+        for (int h = 0; h < s->n_heads; h++)
+            for (int i = qs; i < qe; i++) {
+                double mx = -1e300, l = 0.0;
+                for (int j = k0; j < ke; j++) {
+                    int vis = (!mask || mask[j]) &&
+                              (s->radius == 0 || abs((j - k0) - (i - qs)) <= s->radius);
+                    sc[j] = -1e300;
+                    if (!vis)
+                        continue;
+                    double d = 0.0;
+                    for (int e = 0; e < D; e++)
+                        d += (double)q[(size_t)i * s->ld_q + h * D + e] *
+                             k[(size_t)j * s->ld_k + (h / per) * D + e];
+                    sc[j] = d * s->scale;
+                    mx = sc[j] > mx ? sc[j] : mx;
+                }
+                for (int j = k0; j < ke; j++)
+                    l += sc[j] > -1e299 ? (sc[j] = exp(sc[j] - mx)) : (sc[j] = 0.0);
+                for (int e = 0; e < D; e++) {
+                    double o = 0.0;
+                    for (int j = k0; j < ke; j++)
+                        o += sc[j] * v[(size_t)j * s->ld_v + (h / per) * D + e];
+                    o = l > 0 ? o / l : 0.0;
+                    double err = fabs(out[(size_t)i * s->ld_out + h * D + e] - o);
+                    worst = err > worst ? err : worst;
+                }
+            }
+    }
+    free(sc);
+    return worst;
+}
+
+/* One general-attention case: random q / k / v, the reference, the double check. */
+static double attn_bidir_case(fc_attn_bidir_shape s, const unsigned char *mask,
+                              const int *cu_q, const int *cu_k, int n_win)
+{
+    float *q = malloc(sizeof(float) * (size_t)s.n_q * s.ld_q);
+    float *k = malloc(sizeof(float) * (size_t)s.n_k * s.ld_k);
+    float *v = malloc(sizeof(float) * (size_t)s.n_k * s.ld_v);
+    float *o = calloc((size_t)s.n_q * s.ld_out, sizeof(float));
+    fill(q, (size_t)s.n_q * s.ld_q, 0.0f, 1.5f);
+    fill(k, (size_t)s.n_k * s.ld_k, 0.0f, 1.5f);
+    fill(v, (size_t)s.n_k * s.ld_v, 0.0f, 2.0f);
+    fc_attn_bidir_shape ran = s;
+#if defined(FC_REF_RED) && FC_REF_RED == 3
+    ran.radius = s.radius ? s.radius + 1 : 0;   /* red: radius one wider */
+#endif
+    fc_ref_attn_bidir(q, k, v, o, &ran, mask, cu_q, cu_k, n_win);
+    double worst = attn_bidir_worst_error(q, k, v, o, &s, mask, cu_q, cu_k, n_win);
+    free(q), free(k), free(v), free(o);
+    return worst;
+}
+
+static void test_attn_bidir_general_matches_double(void)
+{
+    /* DiT: head dim 128, a key mask (pads), one window */
+    unsigned char mask[300];
+    for (int j = 0; j < 300; j++)
+        mask[j] = (j % 7) != 3;
+    fc_attn_bidir_shape dit = { 3, 3, 128, 150, 150, 3 * 128, 3 * 128, 3 * 128, 3 * 128, 0, 0,
+                                0.08838834764f };
+    double e1 = attn_bidir_case(dit, mask, NULL, NULL, 1);
+    /* GQA 4 / 2, cross (37 queries over 53 cached keys) */
+    fc_attn_bidir_shape cross = { 4, 2, 128, 37, 53, 4 * 128, 2 * 128 + 8, 2 * 128, 4 * 128, 0,
+                                  0, 0.08838834764f };
+    double e2 = attn_bidir_case(cross, NULL, NULL, NULL, 1);
+    /* sliding radius 5 in two windows; window 2's queries all masked out -> 0 */
+    const int cu[] = { 0, 40, 61 };
+    unsigned char m2[61];
+    for (int j = 0; j < 61; j++)
+        m2[j] = j < 40;
+    fc_attn_bidir_shape slide = { 2, 1, 128, 61, 61, 2 * 128, 128, 128, 2 * 128, 5, 40,
+                                  0.08838834764f };
+    double e3 = attn_bidir_case(slide, m2, cu, cu, 2);
+    /* VAE mid: one head of 512 */
+    fc_attn_bidir_shape vae = { 1, 1, 512, 70, 70, 512, 512, 512, 512, 0, 0, 0.04419417382f };
+    double e4 = attn_bidir_case(vae, NULL, NULL, NULL, 1);
+    printf("    attn_bidir: worst |ref - double| dit %.3g cross %.3g slide %.3g vae %.3g\n", e1,
+           e2, e3, e4);
+    ASSERT_TRUE(e1 < 1e-5 && e2 < 1e-5 && e3 < 1e-5 && e4 < 1e-5);
+}
+
+/* The general im2col: stride 1 pad 1, and the VAE downsample (stride 2, pad 0 top / left,
+ * 1 bottom / right), each vs a direct conv; two row chunks == the whole grid. */
+static void test_im2col_general(void)
+{
+    enum { C = 3, H = 8, W = 6, CO = 2 };
+    const int K = C * 9;
+    static float x[C * H * W], wt[CO * C * 9], col[H * W * C * 9], part[H * W * C * 9];
+    fill(x, sizeof x / sizeof x[0], 0.0f, 1.0f);
+    fill(wt, sizeof wt / sizeof wt[0], 0.0f, 1.0f);
+    const int cfg[2][3] = { { 1, 1, 1 }, { 2, 0, 1 } };   /* stride, pad_t = pad_l, pad_b */
+    double worst = 0.0;
+    for (int ci = 0; ci < 2; ci++) {
+        int st = cfg[ci][0], pt = cfg[ci][1], pb = cfg[ci][2];
+        int ho_n = (H + pt + pb - 3) / st + 1, wo_n = (W + pt + pb - 3) / st + 1;
+        int ran_pt = pt;
+#if defined(FC_REF_RED) && FC_REF_RED == 4
+        ran_pt = 1 - pt;   /* red: the other top pad */
+#endif
+        fc_ref_im2col_3x3(x, col, 1, C, H, W, C * H * W, H * W, W, 1, 0, st, ran_pt, pt, 0,
+                          ho_n, wo_n);
+        for (int ho = 0; ho < ho_n; ho++)
+            for (int wo = 0; wo < wo_n; wo++)
+                for (int co = 0; co < CO; co++) {
+                    double direct = 0.0, via = 0.0;
+                    for (int c = 0; c < C; c++)
+                        for (int kh = 0; kh < 3; kh++)
+                            for (int kw = 0; kw < 3; kw++) {
+                                int h = st * ho - pt + kh, w = st * wo - pt + kw;
+                                if (h >= 0 && h < H && w >= 0 && w < W)
+                                    direct += (double)wt[(co * C + c) * 9 + kh * 3 + kw] *
+                                              x[(c * H + h) * W + w];
+                            }
+                    for (int k = 0; k < K; k++)
+                        via += (double)col[(size_t)(ho * wo_n + wo) * K + k] * wt[co * K + k];
+                    worst = fabs(direct - via) > worst ? fabs(direct - via) : worst;
+                }
+        int split = ho_n / 2;
+        fc_ref_im2col_3x3(x, part, 1, C, H, W, C * H * W, H * W, W, 1, 0, st, pt, pt, 0, split,
+                          wo_n);
+        fc_ref_im2col_3x3(x, part + (size_t)split * wo_n * K, 1, C, H, W, C * H * W, H * W, W,
+                          1, 0, st, pt, pt, split, ho_n - split, wo_n);
+        ASSERT_TRUE(memcmp(part, col, sizeof(float) * (size_t)ho_n * wo_n * K) == 0 ||
+                    ran_pt != pt);
+    }
+    printf("    im2col general: worst |col x W - direct conv| %.3g\n", worst);
+    ASSERT_TRUE(worst < 1e-12);
+}
+
 int main(void)
 {
     printf("encoder references vs double math\n");
@@ -195,6 +340,8 @@ int main(void)
     RUN_TEST(attention_matches_double);
     RUN_TEST(im2col_is_the_conv);
     RUN_TEST(im2col_row_orders_agree);
+    RUN_TEST(attn_bidir_general_matches_double);
+    RUN_TEST(im2col_general);
     TEST_REPORT();
     return __ft_failed ? 1 : 0;
 }
