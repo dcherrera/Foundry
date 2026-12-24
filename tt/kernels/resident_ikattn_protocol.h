@@ -2,7 +2,7 @@
 /**
  * @file resident_ikattn_protocol.h
  * @brief The device half of ft_tt_op_ikattn.h: the biased, sinked flash-decode attention's words.
- * @status New 2026-12-18 (Inkling p150 attention on the card).
+ * @status New 2026-12-18 (Inkling p150 attention on the card); 2026-12-23 every input at hi / lo (§5).
  * @issues None
  * @todo None
  */
@@ -27,23 +27,25 @@
 //   dimension's. R is the packed relative query (row h = r_h in columns 0..15, 1.0 in column
 //   16, zero elsewhere); B_t is the bias table's 32 rows for position tile t, each row
 //   [16 relative weights, the mask column, 15 zeros]. The mask column carries 0 or -1e30, so a
-//   sliding window is a table property, not a kernel branch. The table is ROW-MAJOR, 64 B a
-//   row, in the constants operand after its kIkConstTiles standard tiles; the reader stages
-//   block_tiles * 32 rows with ONE read and scatters them into face layout (two face rows a
-//   row). The host makes `bias_row0 + j` the row of position j's distance, so one table serves
+//   sliding window is a table property, not a kernel branch. The table is ROW-MAJOR, 128 B a
+//   row (that row's hi, then its lo: §5), in the constants operand after its kIkConstTiles
+//   standard tiles; the reader stages block_tiles * 32 rows with ONE read and scatters them into
+//   face layout (two face rows a half row). The host makes `bias_row0 + j` the row of position j's distance, so one table serves
 //   every position of a visit.
 // - THE SINK is the softmax's first block: the running max starts at sink_h, the running sum
 //   at 1 and the output at 0, so every block takes the merge path. That is the CPU's
 //   `max(0, s - sink)` / `+ exp(0 - max)` rewritten unshifted (they are the same softmax).
 // - Q heads are q_first .. q_first + q_rows - 1 (q_rows <= 32): the reader finds each one's
 //   relative query and sink in the AUX operand by that index.
+// - EVERY INPUT IS HI / LO (§5): two bf16 values whose sum carries the fp32 value to 2^-17.
 //
 // ===========================================================================
 // 2. THE AUX OPERAND (on Q's DRAM coordinate)
 // ===========================================================================
-// Tile 0: the sinks, logical row 0, column h = head h (h < 32). Tiles 1..: the relative
-// queries, logical row 0, head h's 16 values at columns 16h .. 16h + 15 of the flat row, i.e.
-// tile 1 + h / 2, face column half h % 2: one 32-byte face row each.
+// Logical tile 0: the sinks, logical row 0, column h = head h (h < 32). Logical tiles 1..: the
+// relative queries, logical row 0, head h's 16 values at columns 16h .. 16h + 15 of the flat row,
+// i.e. logical tile 1 + h / 2, face column half h % 2: one 32-byte face row each. Logical tile i
+// is the PAIR of tiles 2i (hi) and 2i + 1 (lo) (§5).
 //
 // ===========================================================================
 // 3. THE WORDS
@@ -66,7 +68,7 @@ enum { kIkFlagGate = 1 };
 enum { kIkTiles = 1 };
 enum { kIkKvPositions = 2 };
 enum { kIkCapacityTiles = 3 };
-/** The bias table's row for cache position 0 of this descriptor (table rows of 64 B). */
+/** The bias table's row for cache position 0 of this descriptor (table rows of kIkBiasRowBytes). */
 enum { kIkBiasRow0 = 4 };
 /** Byte address of the AUX operand (§2), on Q's coordinate. */
 enum { kIkAuxBase = 5 };
@@ -87,8 +89,10 @@ enum { kIkWords = 16 };
 /** Standard constant tiles before the bias table (scaler, scale, the 32 tail masks, the 32
  *  causal tiles: the plain op's builder, unchanged). */
 enum { kIkConstTiles = kAttnConstTiles };
-/** Bytes of one bias-table row: 32 bf16 (16 weights, the mask column, zeros). */
-enum { kIkBiasRowBytes = 64 };
+/** Bytes of one bias-table row: its hi half (32 bf16: 16 weights, the mask column, zeros), then its lo half (the
+ *  16 weights' lo, zeros). */
+enum { kIkBiasRowBytes = 128 };
+enum { kIkBiasHalfBytes = 64 };
 /** Relative weights a head carries, and the column of the mask weight. */
 enum { kIkRelDim = 16 };
 enum { kIkMaskColumn = 16 };
@@ -97,7 +101,9 @@ enum { kIkMaskColumn = 16 };
 enum { kIkSeedMax = 0 };
 enum { kIkSeedOnes = 1 };
 enum { kIkSeedZero = 2 };
-enum { kIkSeedPages = 3 };
+/** Row h = sink_h - bf16(sink_h) (the sink's lo) in every column: the first sum is exp of it (§5). */
+enum { kIkSeedLo = 3 };
+enum { kIkSeedPages = 4 };
 
 // ===========================================================================
 // 4. PRE MODE (the `ikattn_pre` program, -DIKATTN_PRE): the group's pre-ops in the reader
@@ -109,7 +115,8 @@ enum { kIkSeedPages = 3 };
 // (bf16, nearest even) into the cache and its k, v inputs into the history ring, then packs Q, R and the sinks
 // from its own values. The aux operand (word 5) is unused. The PRE constants live in the constants operand at
 // byte offset kIkxPreOff: kIkPreHeaderBytes of header (fp32 qk_clip, fp32 rel_clip, fp32 eps, u32 conv), then
-// k_conv [kd][conv], v_conv [kd][conv], q_clip [qd], rel_clip [n_head * 16], all fp32.
+// k_conv [kd][conv], v_conv [kd][conv], q_clip [qd], rel_clip [n_head * 16], all fp32. Header word 4 is the fp32
+// score scale (1 / sqrt(head_dim)), folded into q in fp32 before q is split (§5).
 // The 16 extension words follow the descriptor's own 16 (the next parameter slot):
 enum { kIkxK = 0, kIkxV = 1, kIkxR = 2, kIkxSink = 3, kIkxTk = 4, kIkxTv = 5 }; /* raw-strip tile offsets */
 enum { kIkxGroup = 6 };      /* the KV head */
@@ -124,6 +131,25 @@ enum { kIkxWords = 16 };
 enum { kIkPreHeaderBytes = 64 };
 enum { kIkFlagGlobal = 1 };
 enum { kIkConv = 4 };        /* the short conv's length (3 past inputs + this one) */
+
+// ===========================================================================
+// 5. HI / LO (2026-12-23)
+// ===========================================================================
+// Every attention input reaches the compute as hi = bf16_rne(x) and lo = bf16_rne(x - hi):
+// - K / V: a cache position tile holds 2 * dim_tiles tiles, its dim tiles' hi then their lo
+//   (ft_tt_op_memory.h's layout at twice the head dim); a block is 2 * block_tiles * dim_tiles tiles.
+// - Q: the compute takes Qs = q x scale (the scale folded in fp32), CB_Q pages 0 .. dim_tiles - 1
+//   its hi and dim_tiles .. 2 dim_tiles - 1 its lo, the gate (or an empty push) after: CB_Q cycles
+//   3 * dim_tiles pages a descriptor. In the plain program the host folds the scale: the Q strip
+//   holds 2 * dim_tiles tiles a head (hi, then lo) and the Q base is the group's first head's.
+//   In PRE mode the reader folds the header's scale.
+// - R and the bias: CB_R holds R's hi then lo (lo's mask column 0); a bias block is block_tiles
+//   hi tiles then block_tiles lo tiles (each table row's two halves).
+// - The sink: the first max is its hi, and the first sum is exp(lo) (kIkSeedLo), exact.
+// The compute then forms S = qh.kh + qh.kl + ql.kh + rh.bh + rh.bl + rl.bh in fp32 Dst and packs it
+// hi / lo; m = max(sink hi, rowmax S hi) (bf16, exact); P = exp((S hi - m) + S lo) packed hi / lo;
+// P . V = ph.vh + ph.vl + pl.vh and the sum ph.1 + pl.1, onto the fp32 carry. The lo x lo products
+// (about 2^-18) are the only terms dropped.
 
 typedef struct fik_shape {
     fta_shape base; /**< in the plain op's terms: flags 0, positions 1 */

@@ -2,7 +2,8 @@
 # Copyright (C) 2026 David (Corey) Herrera
 # Makefile.ikattn — the biased, sinked flash-decode attention (ft_tt_op_ikattn.h):
 #   make -f Makefile.ikattn all              -> build-ikattn/test_ikattn_ops (off-hardware: the words, the table)
-#   make -f Makefile.ikattn PHASE1B=1 card   -> build-ikattn-card/test_ikattn_card (on the card)
+#   make -f Makefile.ikattn PHASE1B=1 card   -> build-ikattn-card/test_ikattn_card (on the card; with
+#                                              FT_TT_IKATTN_MODEL_ONLY=1 its models alone, no card)
 CC      ?= cc
 SRC_DIR := ..
 include hardware_session_sources.mk
@@ -48,7 +49,8 @@ $(TARGET): test_ikattn_ops.c $(BACKEND) $(CONVERT_SRC) $(SUPPORT) | $(BUILD)
 	$(CC) $(CFLAGS) $(DEPFLAGS) -o $@ $< $(BACKEND) $(CONVERT_SRC) $(SUPPORT) $(LDLIBS)
 
 $(CARD_TARGET): test_ikattn_card.c $(BACKEND) $(CONVERT_SRC) $(SUPPORT) $(CARD_SUPPORT) | $(CARD_BUILD)
-	$(CC) $(CFLAGS) $(DEPFLAGS) -o $@ $< $(BACKEND) $(CONVERT_SRC) $(SUPPORT) $(CARD_SUPPORT) $(LDLIBS)
+	$(CC) $(CFLAGS) -ffp-contract=off -fno-fast-math $(DEPFLAGS) -o $@ $< $(BACKEND) $(CONVERT_SRC) $(SUPPORT) \
+	    $(CARD_SUPPORT) $(LDLIBS)
 
 clean:
 	rm -rf $(BUILD) $(CARD_BUILD)

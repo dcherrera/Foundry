@@ -4,13 +4,14 @@
  * @file ft_tt_op_ikattn.c
  * @brief The biased, sinked flash-decode attention's host driver (see ft_tt_op_ikattn.h). Pure:
  *   no device access, no allocation.
- * @status New 2026-12-18; the fp32 carry's pages and the fused gate 2026-12-19.
+ * @status New 2026-12-18; the fp32 carry's pages and the fused gate 2026-12-19; hi / lo inputs 2026-12-23.
  * @issues None
  * @todo None
  */
 
 #include "ft_tt_op_ikattn.h"
 
+#include <math.h>
 #include <string.h>
 
 #include "convert/ft_float_convert.h"
@@ -18,9 +19,9 @@
 #include "ft_tt_op_l1_layout.h"
 
 #define IKATTN_KV_BLOCKS 2u
-/** QSTAGE holds the group's raw Q tiles, then the aux tiles it spans (up to 1 + 16), or in the `ikattn_pre` program
- *  the raw projections (q, k, v, r, the sink, two tap tiles: 25 at Inkling's shape). */
-#define IKATTN_AUX_STAGE_MAX 32u
+/** QSTAGE holds the group's Q tiles (hi and lo), then the aux pairs it spans (up to 2 x (1 + 17)), or in the
+ *  `ikattn_pre` program the raw projections (q, k, v, r, the sink, two tap tiles: 25 at Inkling's shape). */
+#define IKATTN_AUX_STAGE_MAX 36u
 
 static uint32_t pack_coordinate(const ft_tt_op_operand *operand)
 {
@@ -38,34 +39,34 @@ static bool residency_is_valid(const ft_tt_op_ikattn_residency *residency)
 static void page_counts(const ft_tt_op_ikattn_residency *r, uint32_t pages[FT_TT_OP_IKATTN_CB_COUNT],
                         unsigned index[FT_TT_OP_IKATTN_CB_COUNT])
 {
-    const uint32_t depth = r->block_tiles * r->dim_tiles;
-    const uint32_t stage = r->q_rows * r->dim_tiles > IKATTN_AUX_STAGE_MAX ? r->q_rows * r->dim_tiles
-                                                                           : IKATTN_AUX_STAGE_MAX;
+    const uint32_t depth = 2u * r->block_tiles * r->dim_tiles; /* a K / V block, hi and lo */
+    const uint32_t stage = 2u * r->q_rows * r->dim_tiles > IKATTN_AUX_STAGE_MAX ? 2u * r->q_rows * r->dim_tiles
+                                                                                : IKATTN_AUX_STAGE_MAX;
     unsigned n = 0;
 
 #define IKATTN_CB(i, p) (index[n] = (i), pages[n++] = (p))
-    IKATTN_CB(FT_TT_OP_ATTENTION_CB_Q, 2u * r->dim_tiles); /* Q, then a fused gate's tiles */
-    IKATTN_CB(FT_TT_OP_ATTENTION_CB_QS, r->dim_tiles);
+    IKATTN_CB(FT_TT_OP_ATTENTION_CB_Q, 3u * r->dim_tiles); /* Q hi, Q lo, then a fused gate's tiles */
+    IKATTN_CB(FT_TT_OP_ATTENTION_CB_QS, 1u);               /* unused */
     IKATTN_CB(FT_TT_OP_ATTENTION_CB_K, IKATTN_KV_BLOCKS * depth);
     IKATTN_CB(FT_TT_OP_ATTENTION_CB_V, IKATTN_KV_BLOCKS * depth);
     IKATTN_CB(FT_TT_OP_ATTENTION_CB_CONST, FT_TT_OP_ATTENTION_CONST_PAGES);
     IKATTN_CB(FT_TT_OP_ATTENTION_CB_S, r->block_tiles);
-    IKATTN_CB(FT_TT_OP_ATTENTION_CB_SCRATCH, 1u);
+    IKATTN_CB(FT_TT_OP_ATTENTION_CB_SCRATCH, 1u); /* unused */
     IKATTN_CB(FT_TT_OP_ATTENTION_CB_M_A, 1u);
     IKATTN_CB(FT_TT_OP_ATTENTION_CB_M_B, 1u);
-    /* the carried state (resident_ikattn_compute.c): c's lo, an unused page, c's hi, then the output tiles and
-     * the sum as acc hi / lo */
+    /* the carried state (resident_ikattn_compute.c): c's lo, the scores' / P's lo, c's hi, then the output tiles
+     * and the sum as acc hi / lo */
     IKATTN_CB(FT_TT_OP_ATTENTION_CB_L, 1u);
-    IKATTN_CB(FT_TT_OP_ATTENTION_CB_LSUM, 1u);
+    IKATTN_CB(FT_TT_OP_ATTENTION_CB_LSUM, r->block_tiles);
     IKATTN_CB(FT_TT_OP_ATTENTION_CB_C, 1u);
     IKATTN_CB(FT_TT_OP_ATTENTION_CB_O, r->dim_tiles + 1u);
     IKATTN_CB(FT_TT_OP_ATTENTION_CB_PV, r->dim_tiles + 1u);
     IKATTN_CB(FT_TT_OP_ATTENTION_CB_QSTAGE, stage);
     IKATTN_CB(FT_TT_OP_ATTENTION_CB_OUT, 2u * r->dim_tiles);
-    IKATTN_CB(FT_TT_OP_IKATTN_CB_R, 1u);
-    IKATTN_CB(FT_TT_OP_IKATTN_CB_B, IKATTN_KV_BLOCKS * r->block_tiles);
+    IKATTN_CB(FT_TT_OP_IKATTN_CB_R, 2u);
+    IKATTN_CB(FT_TT_OP_IKATTN_CB_B, IKATTN_KV_BLOCKS * 2u * r->block_tiles);
     IKATTN_CB(FT_TT_OP_IKATTN_CB_SEED, FT_TT_OP_IKATTN_SEED_PAGES);
-    IKATTN_CB(FT_TT_OP_IKATTN_CB_BSTAGE, r->block_tiles);
+    IKATTN_CB(FT_TT_OP_IKATTN_CB_BSTAGE, 2u * r->block_tiles);
 #undef IKATTN_CB
 }
 
@@ -163,6 +164,12 @@ int ft_tt_op_ikattn_parameters(const ft_tt_op_ikattn_request *request,
     return FT_TT_OK;
 }
 
+void ft_tt_op_ikattn_hilo(float x, uint16_t *hi, uint16_t *lo)
+{
+    *hi = ft_bf16_from_float(x);
+    *lo = ft_bf16_from_float(x - ft_float_from_bf16(*hi));
+}
+
 void ft_tt_op_ikattn_build_table(const float *rel_bias, uint32_t rel_rows, uint32_t window,
                                  int64_t d_at_row0, uint32_t rows, uint16_t *out)
 {
@@ -177,8 +184,24 @@ void ft_tt_op_ikattn_build_table(const float *rel_bias, uint32_t rel_rows, uint3
             row[FT_TT_OP_IKATTN_MASK_COLUMN] = mask;
         else if (d >= 0 && d < (int64_t)rel_rows)
             for (uint32_t k = 0; k < FT_TT_OP_IKATTN_REL_DIM; k++)
-                row[k] = ft_bf16_from_float(rel_bias[(size_t)d * FT_TT_OP_IKATTN_REL_DIM + k]);
+                ft_tt_op_ikattn_hilo(rel_bias[(size_t)d * FT_TT_OP_IKATTN_REL_DIM + k], &row[k],
+                                     &row[FT_TT_OP_IKATTN_BIAS_HALF_VALUES + k]);
     }
+}
+
+int ft_tt_op_ikattn_kv_layout_init(uint32_t kv_heads, uint32_t head_dim, uint32_t capacity_positions,
+                                   ft_tt_kv_cache_layout *out_layout)
+{
+    if (head_dim == 0u || head_dim > 0x7FFFFFFFu)
+        return FT_TT_EINVAL;
+    return ft_tt_kv_cache_layout_init(kv_heads, 2u * head_dim, capacity_positions, FT_TT_OP_TILE_BYTES_BF16,
+                                      out_layout);
+}
+
+uint64_t ft_tt_op_ikattn_kv_tile_offset(const ft_tt_kv_cache_layout *layout, uint32_t head, uint32_t position,
+                                        uint32_t dim_tile, uint32_t lo)
+{
+    return ft_tt_kv_cache_tile_offset(layout, head, position, (lo ? layout->dim_tiles / 2u : 0u) + dim_tile);
 }
 
 uint32_t ft_tt_op_ikattn_bias_row0(int64_t d_at_row0, uint32_t pos, uint32_t first)
@@ -243,6 +266,7 @@ void ft_tt_op_ikattn_build_pre(float qk_clip, float rel_clip, float eps, const f
     f[1] = rel_clip;
     f[2] = eps;
     memcpy(&f[3], &conv, sizeof(conv));
+    f[4] = 1.0f / sqrtf((float)(qd / n_head)); /* the score scale, folded into q in fp32 by the reader */
     f += FT_TT_OP_IKATTN_PRE_HEADER_BYTES / 4u;
     memcpy(f, k_conv, (size_t)kd * FT_TT_OP_IKATTN_CONV * sizeof(float));
     f += (size_t)kd * FT_TT_OP_IKATTN_CONV;

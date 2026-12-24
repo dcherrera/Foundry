@@ -4,23 +4,24 @@
  * @file test_ikattn_card.c
  * @brief ON-CARD acceptance for the biased, sinked flash-decode attention (`ikattn`,
  *   ft_tt_op_ikattn.h) at Inkling 2's shape (24 Q heads, 8 KV heads, head_dim 128, relative
- *   dim 16): PCC and max-abs against a CPU fp32 reference from the definition, over the values
- *   the card sees (bf16), with the bias, the sink, a sliding window, stale cache past the live
- *   end and a late outlier; then the two controls that prove the gate can fail (the card
- *   against the reference WITHOUT the bias, and WITHOUT the sink: both must disagree by far
- *   more than the card's own error), a byte check of the other groups' output tiles, and the
- *   ms per descriptor. The fused gate (kIkFlagGate): sigmoid(gate) x attention against the same
- *   reference, and its control (the ungated reference must disagree). The running state: the card
- *   against two models of its rounding (scores and P bf16 in both; the sum, c and the output fp32
- *   in one, bf16 between steps in the other, the kernel before the fp32 carry): it must sit nearer
- *   the fp32 one.
+ *   dim 16): PCC and max-abs against the fp64 definition over fp32 inputs (q, r, the sinks, K, V
+ *   and the relative bias NOT bf16: every input has a lo, which the card takes as hi / lo), with
+ *   the bias, the sink, a sliding window, stale cache past the live end and a late outlier; then
+ *   the two controls that prove the gate can fail (the card against the reference WITHOUT the
+ *   bias, and WITHOUT the sink: both must disagree by far more than the card's own error), a byte
+ *   check of the other groups' output tiles, and the ms per descriptor. The fused gate
+ *   (kIkFlagGate): sigmoid(gate) x attention against the same reference, and its control (the
+ *   ungated reference must disagree). The arithmetic (tests/ft_tt_ikattn_hilo_model.h): the card
+ *   against its hi / lo model (the lo x lo products dropped) and the bf16-point model (the build-10
+ *   kernel): it must sit on the hi / lo one (bars registered before the run: Nex-n2 g5_bars.md,
+ *   build 13 U1).
  *
  * Environment: FT_TT_TENSIX_INDEX (the core), FT_TT_FIRMWARE_DIR (the program directory's
  *   fw_*.elf), FT_TT_ATTN_BLOCK_TILES (default 8).
  * Usage: FT_TT_FIRMWARE_DIR=<prog>/ikattn FT_TT_TENSIX_INDEX=76 ./build-ikattn/test_ikattn_card
  *   <prog>/ikattn
  *
- * @status New 2026-12-18; the gate and the running-state models 2026-12-19.
+ * @status New 2026-12-18; the gate and the running-state models 2026-12-19; hi / lo inputs 2026-12-23.
  * @issues None
  * @todo None
  */
@@ -46,6 +47,7 @@
 #include "../ft_tt_watchdog.h"
 #include "ft_tt_attention_reference.h"
 #include "ft_tt_hardware_session.h"
+#include "ft_tt_ikattn_hilo_model.h"
 #include "ft_tt_program_directory.h"
 #include "ft_tt_test_report.h"
 
@@ -62,7 +64,7 @@
 #define DIM_TILES (HEAD_DIM / TILE_DIM)
 #define GROUP     (Q_HEADS / KV_HEADS)
 #define REL       FT_TT_OP_IKATTN_REL_DIM
-#define AUX_TILES (1u + Q_HEADS * REL / TILE_DIM)
+#define AUX_TILES (1u + Q_HEADS * REL / TILE_DIM) /* logical: each a hi / lo pair */
 /** NOT group 0: a Q or aux offset that ignored the group would read head 0 and still look
  *  plausible. Group 5 = heads 15..17, whose relative queries straddle two aux tiles. */
 #define TEST_GROUP 5u
@@ -115,10 +117,13 @@ static float g_expected[GROUP * HEAD_DIM];
 static float g_actual[GROUP * HEAD_DIM];
 static float g_control[GROUP * HEAD_DIM];
 static float g_model[GROUP * HEAD_DIM];
-static uint16_t g_query_tiles[Q_HEADS * DIM_TILES * TILE_ELEMENTS];
-static uint16_t g_aux_tiles[AUX_TILES * TILE_ELEMENTS];
+static float g_model16[GROUP * HEAD_DIM];
+static float g_modelll[GROUP * HEAD_DIM];
+static uint16_t g_query_tiles[Q_HEADS * 2u * DIM_TILES * TILE_ELEMENTS]; /* a head: its hi tiles, its lo tiles */
+static uint16_t g_aux_tiles[2u * AUX_TILES * TILE_ELEMENTS];
+static uint16_t g_aux_half[AUX_TILES * TILE_ELEMENTS];
 static uint16_t g_output_tiles[Q_HEADS * DIM_TILES * TILE_ELEMENTS];
-static uint16_t g_region_tiles[MAX_KV_TILES * DIM_TILES * TILE_ELEMENTS];
+static uint16_t g_region_tiles[MAX_KV_TILES * 2u * DIM_TILES * TILE_ELEMENTS];
 static uint16_t g_constants[FT_TT_OP_ATTENTION_CONST_TILES * TILE_ELEMENTS];
 
 static int device_write(const ft_tt_noc_access *noc, ft_tt_noc_coord where, uint32_t address,
@@ -187,18 +192,23 @@ static void row_from_tiles(const uint16_t *tiles, uint32_t first_tile, uint32_t 
                 tiles[(size_t)(first_tile + tile) * TILE_ELEMENTS + ft_tt_tile_face_index(row, col)]);
 }
 
+/** One head's cache (ft_tt_op_ikattn_kv_layout_init: a position tile's hi dim tiles, then its lo). */
 static void build_kv_region(const float *rows, uint32_t positions, uint16_t *out)
 {
     memset(out, 0, (size_t)g_cache.capacity_tiles * g_cache.dim_tiles * TILE_ELEMENTS * sizeof(out[0]));
     for (uint32_t p = 0; p < positions; p++)
-        for (uint32_t e = 0; e < HEAD_DIM; e++)
-            out[ft_tt_kv_cache_tile_offset(&g_cache, 0u, p, e / TILE_DIM) / sizeof(out[0]) +
-                ft_tt_tile_face_index(ft_tt_op_memory_position_row(p), e % TILE_DIM)] =
-                ft_bf16_from_float(rows[(size_t)p * HEAD_DIM + e]);
+        for (uint32_t e = 0; e < HEAD_DIM; e++) {
+            const size_t face = ft_tt_tile_face_index(ft_tt_op_memory_position_row(p), e % TILE_DIM);
+            uint16_t hi, lo;
+
+            ft_tt_op_ikattn_hilo(rows[(size_t)p * HEAD_DIM + e], &hi, &lo);
+            out[ft_tt_op_ikattn_kv_tile_offset(&g_cache, 0u, p, e / TILE_DIM, 0u) / sizeof(out[0]) + face] = hi;
+            out[ft_tt_op_ikattn_kv_tile_offset(&g_cache, 0u, p, e / TILE_DIM, 1u) / sizeof(out[0]) + face] = lo;
+        }
 }
 
 /* ================================================================
- * The reference: the definition, over the card's bf16 values
+ * The reference and the models (tests/ft_tt_ikattn_hilo_model.h), over the fp32 inputs
  * ================================================================ */
 
 typedef struct {
@@ -211,116 +221,58 @@ typedef struct {
     bool gated;         /* the fused gate */
 } problem;
 
-/** One head's output, fp64 accumulation. */
+static ft_ikm_head head_of(const problem *p, uint32_t h)
+{
+    const uint32_t head = TEST_GROUP * GROUP + h;
+    ft_ikm_head m;
+
+    m.q = g_query + head * HEAD_DIM;
+    m.r = g_rel + head * REL;
+    m.k = g_keys;
+    m.v = g_values;
+    m.rel_bias = g_rel_bias;
+    m.gate = p->gated ? g_gate + head * HEAD_DIM : NULL;
+    m.sink = g_sink[head];
+    m.n = p->kv;
+    m.hd = HEAD_DIM;
+    m.pos = p->pos;
+    m.window = p->window;
+    m.rel_rows = p->rel_rows;
+    m.bias = p->bias;
+    m.sink_on = p->sink;
+    return m;
+}
+
+/** The group's output, fp64. */
 static void reference(const problem *p, float *out)
 {
-    const float scale = bf((float)(1.0 / sqrt((double)HEAD_DIM)));
-    static double s[MAX_KV];
-
     for (uint32_t h = 0; h < GROUP; h++) {
-        const uint32_t head = TEST_GROUP * GROUP + h;
-        double mx = p->sink ? (double)bf(g_sink[head]) : -HUGE_VAL, total;
+        const ft_ikm_head m = head_of(p, h);
 
-        for (uint32_t j = 0; j < p->kv; j++) {
-            const int64_t d = (int64_t)p->pos - (int64_t)j;
-            double dot = 0.0;
-
-            for (uint32_t e = 0; e < HEAD_DIM; e++)
-                dot += (double)bf(g_query[head * HEAD_DIM + e] * scale) * (double)g_keys[(size_t)j * HEAD_DIM + e];
-            if (p->window && d >= (int64_t)p->window) {
-                s[j] = -HUGE_VAL;
-                continue;
-            }
-            if (p->bias && d >= 0 && d < (int64_t)p->rel_rows)
-                for (uint32_t k = 0; k < REL; k++)
-                    dot += (double)bf(g_rel[head * REL + k]) * (double)bf(g_rel_bias[(size_t)d * REL + k]);
-            s[j] = dot;
-            if (dot > mx)
-                mx = dot;
-        }
-        total = p->sink ? exp((double)bf(g_sink[head]) - mx) : 0.0;
-        for (uint32_t j = 0; j < p->kv; j++)
-            total += s[j] == -HUGE_VAL ? 0.0 : exp(s[j] - mx);
-        for (uint32_t e = 0; e < HEAD_DIM; e++) {
-            double acc = 0.0;
-
-            for (uint32_t j = 0; j < p->kv; j++)
-                if (s[j] != -HUGE_VAL)
-                    acc += exp(s[j] - mx) * (double)g_values[(size_t)j * HEAD_DIM + e];
-            out[h * HEAD_DIM + e] = (float)(acc / total);
-            if (p->gated)
-                out[h * HEAD_DIM + e] = (float)((acc / total) / (1.0 + exp(-(double)g_gate[head * HEAD_DIM + e])));
-        }
+        ft_ikm_reference(&m, out + h * HEAD_DIM);
     }
 }
 
-/**
- * The card's rounding, modelled: the flash decode over its blocks with the scores, the max and P
- * bf16 (packed between steps in both kernels). `carry32`: the sum, c and the output fp32 to the
- * end, one rounding (this kernel); else each packed bf16 between steps (the kernel before it).
- */
-static void model(const problem *p, bool carry32, float *out)
+/** The group's output under a model: 0 the card's hi / lo, 1 hi / lo with the lo x lo products, 2 the bf16 points. */
+static void model(const problem *p, int which, float *out)
 {
-    const float scale = bf((float)(1.0 / sqrt((double)HEAD_DIM)));
-    const uint32_t block = g_block_tiles * TILE_DIM;
-    static float s[MAX_KV];
-    float qs[HEAD_DIM], o[HEAD_DIM];
-
     for (uint32_t h = 0; h < GROUP; h++) {
-        const uint32_t head = TEST_GROUP * GROUP + h;
-        float m = bf(g_sink[head]), l = 1.0f;
+        const ft_ikm_head m = head_of(p, h);
 
-        for (uint32_t e = 0; e < HEAD_DIM; e++) {
-            qs[e] = bf(g_query[head * HEAD_DIM + e] * scale);
-            o[e] = 0.0f;
-        }
-        for (uint32_t b0 = 0; b0 < p->kv; b0 += block) {
-            const uint32_t b1 = b0 + block < p->kv ? b0 + block : p->kv;
-            float mb = m, lsum = 0.0f, c;
-
-            for (uint32_t j = b0; j < b1; j++) {
-                const int64_t d = (int64_t)p->pos - (int64_t)j;
-                float dot = 0.0f;
-
-                if (p->window && d >= (int64_t)p->window) {
-                    s[j] = -HUGE_VALF;
-                    continue;
-                }
-                for (uint32_t e = 0; e < HEAD_DIM; e++)
-                    dot += qs[e] * g_keys[(size_t)j * HEAD_DIM + e];
-                if (d >= 0 && d < (int64_t)p->rel_rows)
-                    for (uint32_t k = 0; k < REL; k++)
-                        dot += bf(g_rel[head * REL + k]) * bf(g_rel_bias[(size_t)d * REL + k]);
-                s[j] = bf(dot);
-                mb = fmaxf(mb, s[j]);
-            }
-            for (uint32_t j = b0; j < b1; j++) {
-                s[j] = s[j] == -HUGE_VALF ? 0.0f : bf(expf(s[j] - mb));
-                lsum += s[j];
-            }
-            c = expf(m - mb);
-            if (!carry32) {
-                c = bf(c);
-                lsum = bf(lsum);
-            }
-            l = carry32 ? c * l + lsum : bf(bf(l * c) + lsum);
-            for (uint32_t e = 0; e < HEAD_DIM; e++) {
-                float pv = 0.0f;
-
-                for (uint32_t j = b0; j < b1; j++)
-                    pv += s[j] * g_values[(size_t)j * HEAD_DIM + e];
-                o[e] = carry32 ? c * o[e] + pv : bf(bf(o[e] * c) + bf(pv));
-            }
-            m = mb;
-        }
-        for (uint32_t e = 0; e < HEAD_DIM; e++) {
-            float y = carry32 ? o[e] / l : o[e] * bf(1.0f / l);
-
-            if (p->gated)
-                y *= 1.0f / (1.0f + expf(-g_gate[head * HEAD_DIM + e]));
-            out[h * HEAD_DIM + e] = bf(y);
-        }
+        if (which == 2)
+            ft_ikm_points16(&m, g_block_tiles * TILE_DIM, out + h * HEAD_DIM);
+        else
+            ft_ikm_hilo(&m, g_block_tiles * TILE_DIM, which == 1, out + h * HEAD_DIM);
     }
+}
+
+static size_t same_bits(const float *a, const float *b, size_t n)
+{
+    size_t same = 0;
+
+    for (size_t i = 0; i < n; i++)
+        same += ft_inksw_model_bits(a[i]) == ft_inksw_model_bits(b[i]);
+    return same;
 }
 
 static double mean_abs(const float *a, const float *b, size_t n)
@@ -429,7 +381,7 @@ static int run_one(const ft_tt_hardware_session *session, const problem *p)
     r.capacity_tiles = g_cache.capacity_tiles;
     r.query_row = ft_tt_op_memory_position_row(p->pos);
     r.bias_row0 = ft_tt_op_ikattn_bias_row0(p->d_at_row0, p->pos, 0u);
-    operand(&r.query, DRAM_BANK_Q, DRAM_BASE + TEST_GROUP * GROUP * DIM_TILES * TILE_BYTES);
+    operand(&r.query, DRAM_BANK_Q, DRAM_BASE + TEST_GROUP * GROUP * 2u * DIM_TILES * TILE_BYTES);
     r.aux_address = DRAM_AUX_BASE;
     operand(&r.keys, DRAM_BANK_K, DRAM_BASE);
     operand(&r.values, DRAM_BANK_V, DRAM_BASE);
@@ -464,62 +416,94 @@ static int run_one(const ft_tt_hardware_session *session, const problem *p)
                                       &completed);
 }
 
-/** Random q, r, sinks, K, V (stale `dead` past the live end), a late outlier key, the bias
- *  table, all uploaded; the output poisoned. */
-static int upload(const ft_tt_hardware_session *session, const problem *p, uint64_t seed, float dead,
-                  float outlier, float sink_level)
+/** The aux operand's logical tiles as hi / lo pairs: `logical` [32 x AUX_TILES * 32] row-major fp32. */
+static void aux_pairs(const float *logical, uint16_t *out)
+{
+    static float half[TILE_DIM * AUX_TILES * TILE_DIM];
+
+    for (int lo = 0; lo < 2; lo++) {
+        for (size_t i = 0; i < TILE_DIM * AUX_TILES * TILE_DIM; i++)
+            half[i] = lo ? logical[i] - bf(logical[i]) : logical[i];
+        to_tiles(half, TILE_DIM, AUX_TILES * TILE_DIM, g_aux_half);
+        for (uint32_t t = 0; t < AUX_TILES; t++)
+            memcpy(out + (size_t)(2u * t + (uint32_t)lo) * TILE_ELEMENTS, g_aux_half + (size_t)t * TILE_ELEMENTS,
+                   TILE_ELEMENTS * sizeof(out[0]));
+    }
+}
+
+/** Random fp32 q, r, sinks, K, V (stale `dead` past the live end), a late outlier key and the
+ *  relative bias; the gate bf16. */
+static void generate(const problem *p, uint64_t seed, float dead, float outlier, float sink_level)
 {
     const uint32_t padded = ft_tt_op_attention_padded_tiles(p->kv, g_block_tiles) * TILE_DIM;
-    const size_t region_bytes = (size_t)g_cache.capacity_tiles * g_cache.dim_tiles * TILE_BYTES;
-    static float activation[TILE_DIM * Q_HEADS * HEAD_DIM];
-    static float aux[TILE_DIM * AUX_TILES * TILE_DIM];
-    const uint32_t width = Q_HEADS * HEAD_DIM, row = ft_tt_op_memory_position_row(p->pos);
-    int rc;
 
     ft_tt_attention_seed(seed);
     for (uint32_t i = 0; i < Q_HEADS * HEAD_DIM; i++)
-        g_query[i] = bf(4.0f * ft_tt_attention_random());
+        g_query[i] = 4.0f * ft_tt_attention_random();
     for (uint32_t i = 0; i < Q_HEADS * REL; i++)
-        g_rel[i] = bf(ft_tt_attention_random());
+        g_rel[i] = ft_tt_attention_random();
     for (uint32_t i = 0; i < Q_HEADS; i++)
-        g_sink[i] = bf(sink_level + ft_tt_attention_random());
+        g_sink[i] = sink_level + ft_tt_attention_random();
     for (uint32_t i = 0; i < 2048u * REL; i++)
         g_rel_bias[i] = ft_tt_attention_random();
     for (uint32_t i = 0; i < padded * HEAD_DIM; i++) {
         const bool is_dead = i / HEAD_DIM >= p->kv;
 
-        g_keys[i] = bf(is_dead ? dead : ft_tt_attention_random());
-        g_values[i] = bf(is_dead ? dead : ft_tt_attention_random());
+        g_keys[i] = is_dead ? dead : ft_tt_attention_random();
+        g_values[i] = is_dead ? dead : ft_tt_attention_random();
     }
     if (outlier != 0.0f && p->kv > TILE_DIM)
         for (uint32_t e = 0; e < HEAD_DIM; e++)
-            g_keys[(size_t)(p->kv - 1u) * HEAD_DIM + e] = bf(outlier);
-
-    for (uint32_t i = 0; i < TILE_DIM * width; i++)
-        activation[i] = bf(ft_tt_attention_random());
-    memcpy(activation + (size_t)row * width, g_query, width * sizeof(float));
-    to_tiles(activation, TILE_DIM, width, g_query_tiles);
-    rc = device_write(&session->noc, g_dram[DRAM_BANK_Q], DRAM_BASE, g_query_tiles, sizeof(g_query_tiles));
-
-    /* the gate strip: Q's layout, the values in the query's row (the reader packs it as Q) */
+            g_keys[(size_t)(p->kv - 1u) * HEAD_DIM + e] = outlier + 0.001f * ft_tt_attention_random();
     for (uint32_t i = 0; i < Q_HEADS * HEAD_DIM; i++)
         g_gate[i] = bf(3.0f * ft_tt_attention_random());
+}
+
+/** generate(), then everything uploaded hi / lo (Q scaled by the host in fp32), the table, the output poisoned. */
+static int upload(const ft_tt_hardware_session *session, const problem *p, uint64_t seed, float dead,
+                  float outlier, float sink_level)
+{
+    const uint32_t padded = ft_tt_op_attention_padded_tiles(p->kv, g_block_tiles) * TILE_DIM;
+    const size_t region_bytes = (size_t)g_cache.capacity_tiles * g_cache.dim_tiles * TILE_BYTES;
+    const float scale = 1.0f / sqrtf((float)HEAD_DIM);
+    static float activation[TILE_DIM * Q_HEADS * 2u * HEAD_DIM];
+    static float aux[TILE_DIM * AUX_TILES * TILE_DIM];
+    const uint32_t width = Q_HEADS * HEAD_DIM, row = ft_tt_op_memory_position_row(p->pos);
+    int rc;
+
+    generate(p, seed, dead, outlier, sink_level);
+
+    /* Q: head h's 2 * DIM_TILES tiles, Qs = q x scale's hi then its lo, in the query's row */
+    for (uint32_t i = 0; i < TILE_DIM * 2u * width; i++)
+        activation[i] = bf(ft_tt_attention_random());
+    for (uint32_t h = 0; h < Q_HEADS; h++)
+        for (uint32_t e = 0; e < HEAD_DIM; e++) {
+            const float x = g_query[h * HEAD_DIM + e] * scale;
+            float *at = activation + (size_t)row * 2u * width + (size_t)h * 2u * HEAD_DIM + e;
+
+            at[0] = bf(x);
+            at[HEAD_DIM] = x - bf(x);
+        }
+    to_tiles(activation, TILE_DIM, 2u * width, g_query_tiles);
+    rc = device_write(&session->noc, g_dram[DRAM_BANK_Q], DRAM_BASE, g_query_tiles, sizeof(g_query_tiles));
+
+    /* the gate strip: Q's plain layout (one plane), bf16 values in the query's row (the reader packs it as Q) */
     for (uint32_t i = 0; i < TILE_DIM * width; i++)
         activation[i] = bf(ft_tt_attention_random());
     memcpy(activation + (size_t)row * width, g_gate, width * sizeof(float));
     to_tiles(activation, TILE_DIM, width, g_query_tiles);
     if (rc == FT_TT_OK)
         rc = device_write(&session->noc, g_dram[DRAM_BANK_Q], DRAM_GATE_BASE, g_query_tiles,
-                          sizeof(g_query_tiles));
+                          (size_t)Q_HEADS * DIM_TILES * TILE_BYTES);
 
-    /* aux: row 0 = the sinks (tile 0), then the relative queries; rows 1..31 noise */
+    /* aux: row 0 = the sinks (logical tile 0), then the relative queries; rows 1..31 noise; hi / lo pairs */
     for (uint32_t i = 0; i < TILE_DIM * AUX_TILES * TILE_DIM; i++)
         aux[i] = bf(ft_tt_attention_random());
     for (uint32_t i = 0; i < TILE_DIM; i++)
         aux[i] = i < Q_HEADS ? g_sink[i] : 7.0f;
     for (uint32_t i = 0; i < Q_HEADS * REL; i++)
         aux[TILE_DIM + i] = g_rel[i];
-    to_tiles(aux, TILE_DIM, AUX_TILES * TILE_DIM, g_aux_tiles);
+    aux_pairs(aux, g_aux_tiles);
     if (rc == FT_TT_OK)
         rc = device_write(&session->noc, g_dram[DRAM_BANK_Q], DRAM_AUX_BASE, g_aux_tiles, sizeof(g_aux_tiles));
 
@@ -544,6 +528,36 @@ static int upload(const ft_tt_hardware_session *session, const problem *p, uint6
 }
 
 static double g_worst_max_abs;
+static bool g_model_only;
+
+/** FT_TT_IKATTN_MODEL_ONLY=1 (no card): the models against the definition on the same inputs, so the bars can be
+ *  set from the models before a card run. */
+static void model_score(const char *label, problem p, uint64_t seed, float dead, float outlier, float sink_level)
+{
+    const size_t n = GROUP * HEAD_DIM;
+    double pcc, max_abs, pcc16, max16, near16, ll;
+    char text[200];
+
+    generate(&p, seed, dead, outlier, sink_level);
+    reference(&p, g_expected);
+    model(&p, 0, g_model);
+    model(&p, 1, g_modelll);
+    model(&p, 2, g_model16);
+    pcc = ft_tt_attention_pcc(g_expected, g_model, n);
+    max_abs = ft_tt_attention_max_abs(g_expected, g_model, n);
+    pcc16 = ft_tt_attention_pcc(g_expected, g_model16, n);
+    max16 = ft_tt_attention_max_abs(g_expected, g_model16, n);
+    near16 = mean_abs(g_model16, g_model, n);
+    ll = mean_abs(g_modelll, g_model, n);
+    if (max_abs > g_worst_max_abs)
+        g_worst_max_abs = max_abs;
+    snprintf(text, sizeof text, "%s: the hi / lo model passes the card's bars vs fp64", label);
+    ft_tt_test_check_fmt(text, pcc >= 0.99999 && max_abs < 0.003, "pcc %.9f max-abs %.6f", pcc, max_abs);
+    printf("      %-44s hi/lo: pcc %.9f max-abs %.6f mean-abs %.3g | bf16 points: pcc %.9f max-abs %.6f, "
+           "%.3g from hi/lo | lolo moves %.3g (%zu/%zu same)\n",
+           label, pcc, max_abs, mean_abs(g_expected, g_model, n), pcc16, max16, near16, ll,
+           same_bits(g_modelll, g_model, n), n);
+}
 
 /** Upload, run, score; and the two controls on the same output. */
 static void run_and_score(const ft_tt_hardware_session *session, const char *label, problem p,
@@ -553,8 +567,13 @@ static void run_and_score(const ft_tt_hardware_session *session, const char *lab
     size_t disturbed = 0;
     double pcc, max_abs, no_bias, no_sink;
     char text[200];
-    int rc = upload(session, &p, seed, dead, outlier, sink_level);
+    int rc;
 
+    if (g_model_only) {
+        model_score(label, p, seed, dead, outlier, sink_level);
+        return;
+    }
+    rc = upload(session, &p, seed, dead, outlier, sink_level);
     if (rc == FT_TT_OK)
         rc = run_one(session, &p);
     snprintf(text, sizeof text, "%s: runs", label);
@@ -585,10 +604,10 @@ static void run_and_score(const ft_tt_hardware_session *session, const char *lab
     max_abs = ft_tt_attention_max_abs(g_expected, g_actual, GROUP * HEAD_DIM);
     if (max_abs > g_worst_max_abs)
         g_worst_max_abs = max_abs;
-    snprintf(text, sizeof text, "%s: PCC >= 0.999 vs the CPU fp64 reference", label);
-    ft_tt_test_check_fmt(text, pcc >= 0.999, "pcc %.9f max-abs %.6f", pcc, max_abs);
-    snprintf(text, sizeof text, "%s: max-abs < 0.03", label);
-    ft_tt_test_check_fmt(text, max_abs < 0.03, "max-abs %.6f", max_abs);
+    snprintf(text, sizeof text, "%s: PCC >= 0.99999 vs the fp64 definition", label);
+    ft_tt_test_check_fmt(text, pcc >= 0.99999, "pcc %.9f max-abs %.6f", pcc, max_abs);
+    snprintf(text, sizeof text, "%s: max-abs < 0.003", label);
+    ft_tt_test_check_fmt(text, max_abs < 0.003, "max-abs %.6f", max_abs);
     snprintf(text, sizeof text, "%s: no non-finite output", label);
     ft_tt_test_check_fmt(text, ft_tt_attention_non_finite(g_actual, GROUP * HEAD_DIM) == 0u, "%zu",
                          ft_tt_attention_non_finite(g_actual, GROUP * HEAD_DIM));
@@ -621,19 +640,28 @@ static void run_and_score(const ft_tt_hardware_session *session, const char *lab
                              max_abs);
     }
     {
-        double near32, near16;
+        const size_t n = GROUP * HEAD_DIM;
+        double near_hl, near_ll, near16, model_ref, ll_ref;
+        size_t same;
 
-        model(&p, true, g_model);
-        near32 = mean_abs(g_model, g_actual, GROUP * HEAD_DIM);
-        if (!p.gated) {
-            model(&p, false, g_model);
-            near16 = mean_abs(g_model, g_actual, GROUP * HEAD_DIM);
-            snprintf(text, sizeof text, "%s: the running state is the fp32 carry's (nearer its model)", label);
-            ft_tt_test_check_fmt(text, near32 < near16, "mean-abs %.3g vs the bf16 state's %.3g", near32, near16);
-        }
-        printf("      %-44s pcc %.9f max-abs %.6f mean-abs %.3g, vs the fp32-carry model %.3g (no bias %.4f, "
-               "no sink %.4f)\n",
-               label, pcc, max_abs, mean_abs(g_expected, g_actual, GROUP * HEAD_DIM), near32, no_bias, no_sink);
+        model(&p, 0, g_model);
+        model(&p, 1, g_modelll);
+        model(&p, 2, g_model16);
+        near_hl = mean_abs(g_model, g_actual, n);
+        near_ll = mean_abs(g_modelll, g_actual, n);
+        near16 = mean_abs(g_model16, g_actual, n);
+        model_ref = mean_abs(g_model, g_expected, n);
+        ll_ref = mean_abs(g_modelll, g_model, n);
+        same = same_bits(g_model, g_actual, n);
+        snprintf(text, sizeof text, "%s: the card is the hi / lo arithmetic (>= 10x nearer it than the bf16 points)",
+                 label);
+        ft_tt_test_check_fmt(text, near_hl * 10.0 <= near16, "mean-abs %.3g vs the bf16 points' %.3g", near_hl, near16);
+        snprintf(text, sizeof text, "%s: >= 95%% of the outputs equal the hi / lo model's bit for bit", label);
+        ft_tt_test_check_fmt(text, (double)same >= 0.95 * (double)n, "%zu of %zu", same, n);
+        printf("      %-44s pcc %.9f max-abs %.6f mean-abs %.3g | vs hi/lo %.3g (%zu/%zu same), +lolo %.3g, "
+               "bf16 points %.3g | model vs fp64 %.3g, lolo moves the model %.3g (no bias %.4f, no sink %.4f)\n",
+               label, pcc, max_abs, mean_abs(g_expected, g_actual, n), near_hl, same, n, near_ll, near16, model_ref,
+               ll_ref, no_bias, no_sink);
     }
 }
 
@@ -656,6 +684,21 @@ static problem gated(problem p)
 {
     p.gated = true;
     return p;
+}
+
+static void run_shapes(const ft_tt_hardware_session *session)
+{
+    ft_tt_test_step("shapes, each against the fp64 definition (bias, sink, window, stale cache)");
+    run_and_score(session, "kv=256, global (bias to 1024)", shape(256u, 0u, 1024u), 11u, 0.0f, 0.0f, 4.0f);
+    run_and_score(session, "kv=1000, a partial last tile", shape(1000u, 0u, 1024u), 12u, 0.0f, 0.0f, 8.0f);
+    run_and_score(session, "kv=33, stale cache past the end", shape(33u, 0u, 1024u), 13u, 50.0f, 0.0f, 3.0f);
+    run_and_score(session, "kv=1, one position, the sink", shape(1u, 0u, 1024u), 14u, 0.0f, 0.0f, 1.0f);
+    run_and_score(session, "kv=2000, sliding window 1024", shape(2000u, 1024u, 1024u), 15u, 0.0f, 0.0f, 8.0f);
+    run_and_score(session, "kv=1500, global, bias past 1024 is 0", shape(1500u, 0u, 1024u), 16u, 0.0f, 0.0f, 8.0f);
+    run_and_score(session, "kv=700, a late outlier key", shape(700u, 0u, 1024u), 17u, 0.0f, 3.0f, 8.0f);
+    run_and_score(session, "kv=1000, gated", gated(shape(1000u, 0u, 1024u)), 18u, 0.0f, 0.0f, 8.0f);
+    run_and_score(session, "kv=2000, window 1024, gated", gated(shape(2000u, 1024u, 1024u)), 19u, 0.0f, 0.0f, 8.0f);
+    run_and_score(session, "kv=64, gated", gated(shape(64u, 0u, 1024u)), 20u, 0.0f, 0.0f, 4.0f);
 }
 
 static void stage_timing(const ft_tt_hardware_session *session)
@@ -700,11 +743,18 @@ int main(int argc, char **argv)
         g_block_tiles = (uint32_t)v;
     }
     ft_tt_test_step("ikattn — biased, sinked flash decode ON THE CARD, block_tiles=%u", g_block_tiles);
-    rc = ft_tt_kv_cache_layout_init(1u, HEAD_DIM, MAX_KV, TILE_BYTES, &g_cache);
+    rc = ft_tt_op_ikattn_kv_layout_init(1u, HEAD_DIM, MAX_KV, &g_cache);
     if (rc == FT_TT_OK)
         rc = ft_tt_op_attention_build_constants(HEAD_DIM, TILE_BYTES, g_constants, sizeof(g_constants));
     if (rc != FT_TT_OK)
         return 1;
+    if (getenv("FT_TT_IKATTN_MODEL_ONLY")) { /* the models alone, no card */
+        g_model_only = true;
+        memset(&session, 0, sizeof(session));
+        run_shapes(&session);
+        printf("      worst max-abs %.6f (the hi / lo model)\n", g_worst_max_abs);
+        return ft_tt_test_finish();
+    }
     rc = ft_tt_hardware_session_open(&session);
     if (rc != FT_TT_OK)
         return 1;
@@ -743,17 +793,7 @@ int main(int argc, char **argv)
     if (rc != FT_TT_OK)
         goto release_program;
 
-    ft_tt_test_step("shapes, each against the CPU reference (bias, sink, window, stale cache)");
-    run_and_score(&session, "kv=256, global (bias to 1024)", shape(256u, 0u, 1024u), 11u, 0.0f, 0.0f, 4.0f);
-    run_and_score(&session, "kv=1000, a partial last tile", shape(1000u, 0u, 1024u), 12u, 0.0f, 0.0f, 8.0f);
-    run_and_score(&session, "kv=33, stale cache past the end", shape(33u, 0u, 1024u), 13u, 50.0f, 0.0f, 3.0f);
-    run_and_score(&session, "kv=1, one position, the sink", shape(1u, 0u, 1024u), 14u, 0.0f, 0.0f, 1.0f);
-    run_and_score(&session, "kv=2000, sliding window 1024", shape(2000u, 1024u, 1024u), 15u, 0.0f, 0.0f, 8.0f);
-    run_and_score(&session, "kv=1500, global, bias past 1024 is 0", shape(1500u, 0u, 1024u), 16u, 0.0f, 0.0f, 8.0f);
-    run_and_score(&session, "kv=700, a late outlier key", shape(700u, 0u, 1024u), 17u, 0.0f, 3.0f, 8.0f);
-    run_and_score(&session, "kv=1000, gated", gated(shape(1000u, 0u, 1024u)), 18u, 0.0f, 0.0f, 8.0f);
-    run_and_score(&session, "kv=2000, window 1024, gated", gated(shape(2000u, 1024u, 1024u)), 19u, 0.0f, 0.0f, 8.0f);
-    run_and_score(&session, "kv=64, gated", gated(shape(64u, 0u, 1024u)), 20u, 0.0f, 0.0f, 4.0f);
+    run_shapes(&session);
     printf("      worst max-abs %.6f\n", g_worst_max_abs);
     stage_timing(&session);
 

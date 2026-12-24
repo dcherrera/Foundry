@@ -4,7 +4,8 @@
  * @file ft_tensix_sfpu_ikattn.h
  * @brief The SFPU half of the ikattn running state (resident_ikattn_compute.c): fp32 arithmetic on Dst tiles 0-3,
  *   and the hi / lo split that carries an fp32 value between flash-decode steps as two bf16 tiles.
- * @status New 2026-12-19 (Inkling p150 build 10: the attention's running state off bf16).
+ * @status New 2026-12-19 (Inkling p150 build 10: the attention's running state off bf16); 2026-12-23 the scores and P
+ *   leave Dst split too (ft_sfpu_ikx_split, _add_split, _exp_split).
  * @issues None
  * @todo None
  *
@@ -68,6 +69,52 @@ static FT_BH_INLINE void ft_sfpu_ikx_add_1_to_2(void)
 #pragma GCC unroll 0
     for (iteration = 0; iteration < 8; iteration++) {
         FT_SFPU_DST_STORE_FLOAT(64, ft_inksw_add(FT_SFPU_DST_LOAD_FLOAT(64), FT_SFPU_DST_LOAD_FLOAT(32)));
+        ft_sfpu_dst_advance(1);
+    }
+}
+
+/** Tile 0 split into tiles 0 / 1 (the scores, hi / lo). */
+static FT_BH_INLINE void ft_sfpu_ikx_split(void)
+{
+    int iteration;
+
+#pragma GCC unroll 0
+    for (iteration = 0; iteration < 8; iteration++) {
+        const ft_sfpu_vector x = FT_SFPU_DST_LOAD_FLOAT(0);
+
+        FT_IKX_STORE_SPLIT(0, 1, x);
+        ft_sfpu_dst_advance(1);
+    }
+}
+
+/** x = tile 0 + tile 1 (the scores and a mask tile), split into tiles 0 / 1. */
+static FT_BH_INLINE void ft_sfpu_ikx_add_split(void)
+{
+    int iteration;
+
+#pragma GCC unroll 0
+    for (iteration = 0; iteration < 8; iteration++) {
+        const ft_sfpu_vector x = ft_inksw_add(FT_SFPU_DST_LOAD_FLOAT(0), FT_SFPU_DST_LOAD_FLOAT(32));
+
+        FT_IKX_STORE_SPLIT(0, 1, x);
+        ft_sfpu_dst_advance(1);
+    }
+}
+
+/** P = exp((tile 1 - tile 0) + tile 2) (the score's hi, the running max column-broadcast, the score's lo), split into
+ *  tiles 0 / 1. */
+static FT_BH_INLINE void ft_sfpu_ikx_exp_split(void)
+{
+    int iteration;
+
+#pragma GCC unroll 0
+    for (iteration = 0; iteration < 8; iteration++) {
+        const ft_sfpu_vector d = ft_inksw_add(
+            ft_inksw_add(FT_SFPU_DST_LOAD_FLOAT(32), ft_sfpu_float_neg(FT_SFPU_DST_LOAD_FLOAT(0))),
+            FT_SFPU_DST_LOAD_FLOAT(64));
+        const ft_sfpu_vector x = ft_inksw_exp(d);
+
+        FT_IKX_STORE_SPLIT(0, 1, x);
         ft_sfpu_dst_advance(1);
     }
 }
@@ -145,6 +192,21 @@ static FT_BH_INLINE void ft_tensix_math_ikx_add_1_to_0(void)
 static FT_BH_INLINE void ft_tensix_math_ikx_add_1_to_2(void)
 {
     FT_IKX_TILES(ft_sfpu_ikx_add_1_to_2());
+}
+
+static FT_BH_INLINE void ft_tensix_math_ikx_split(void)
+{
+    FT_IKX_TILES(ft_sfpu_ikx_split());
+}
+
+static FT_BH_INLINE void ft_tensix_math_ikx_add_split(void)
+{
+    FT_IKX_TILES(ft_sfpu_ikx_add_split());
+}
+
+static FT_BH_INLINE void ft_tensix_math_ikx_exp_split(void)
+{
+    FT_IKX_TILES(ft_sfpu_ikx_exp_split());
 }
 
 static FT_BH_INLINE void ft_tensix_math_ikx_rescale_split(void)
