@@ -24,8 +24,11 @@ ARCH = sm_37
 # audio_encoder.cu, one .cuh per kernel; C references in ../cuda/fc_encoder_ref.c.
 # Audio DiT / 1-D VAE kernels (im2col / col2im for Conv1d and ConvTranspose1d, FSQ dequant,
 # f16 -> f32 widening) live in dit_audio.cu; C references in ../cuda/fc_dit_audio_ref.c.
+# Vocoder / TTS kernels (1-D conv, instance norm + AdaIN, snake, Mish, LSTM, harmonic source,
+# small STFT / iSTFT, rel-pos attention, CFG) live in vocoder_ops.cu, one .cuh per family;
+# C references in ../cuda/fc_vocoder_ref.c and ../cuda/fc_vocoder_ref_seq.c.
 # The decode megakernel (megak_interp.cu) includes the kernel files whose bodies it runs.
-KERNELS = elementwise normalization matvec_q8 matvec_q3k matvec_kquants rope moe_routing moe_expert_group ssm_gated_delta fused_layer topk_logits attention ple_engram qsa_decode qsa_prefill hyper_conn moe_q80h ingot_decode megak_interp audio_encoder dit_audio
+KERNELS = elementwise normalization matvec_q8 matvec_q3k matvec_kquants rope moe_routing moe_expert_group ssm_gated_delta fused_layer topk_logits attention ple_engram qsa_decode qsa_prefill hyper_conn moe_q80h ingot_decode megak_interp audio_encoder dit_audio vocoder_ops
 PTX_FILES = $(KERNELS:=.ptx)
 PTX_HEADER = ../cuda/fc_cuda_ptx.h
 
@@ -89,6 +92,7 @@ qsa_decode.ptx moe_routing.ptx attention.ptx: megak_shared.cuh
 matvec_kquants.ptx matvec_q3k.ptx: matvec_nx_staging.cuh
 audio_encoder.ptx: encoder_math.h encoder_layer_norm.cuh encoder_gelu_bias.cuh encoder_im2col.cuh encoder_attn_window.cuh
 dit_audio.ptx: dit_audio_conv1d.cuh dit_audio_fsq.cuh dit_audio_f16.cuh
+vocoder_ops.ptx: encoder_math.h vocoder_math.h vocoder_shapes.h vocoder_conv1d.cuh vocoder_instance_norm.cuh vocoder_elementwise.cuh vocoder_lstm.cuh vocoder_sinegen.cuh vocoder_stft.cuh vocoder_attn_relpos.cuh
 
 # The megakernel compiles these kernel files as device functions (megak_prelude.cuh).
 MEGAK_SRC = elementwise.cu normalization.cu rope.cu matvec_kquants.cu matvec_q3k.cu ssm_gated_delta.cu \
