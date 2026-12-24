@@ -45,7 +45,9 @@ build() {
 # make must find every prerequisite of vocoder_ops.ptx and nvcc must preprocess it there.
 rm -rf "$OUT/kcopy" && cp -R cuda_kernels "$OUT/kcopy" && rm -f "$OUT/kcopy"/*.ptx || fail "copy cuda_kernels"
 make -C "$OUT/kcopy" -n NVCC="$CUDA/bin/nvcc" vocoder_ops.ptx > "$OUT/iso.txt" 2>&1 &&
-    (cd "$OUT/kcopy" && "$CUDA/bin/nvcc" -E -arch=sm_37 vocoder_ops.cu -o /dev/null) >> "$OUT/iso.txt" 2>&1 ||
+    iso_cmd=$(grep -- '-o vocoder_ops.ptx' "$OUT/iso.txt") && iso_cmd=${iso_cmd/ -ptx / -E } &&
+    iso_cmd=${iso_cmd/-o vocoder_ops.ptx/-o /dev/null} &&
+    (cd "$OUT/kcopy" && eval "$iso_cmd") >> "$OUT/iso.txt" 2>&1 ||
     { tail -5 "$OUT/iso.txt" >> "$OUT/summary.txt"; fail "vocoder_ops.cu needs files outside cuda_kernels/"; }
 rm -rf "$OUT/kcopy"
 note "vocoder_ops builds from cuda_kernels/ alone"
