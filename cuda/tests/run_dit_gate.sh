@@ -49,7 +49,12 @@ strip_new() {
 }
 strip_new cuda/fc_cuda_ptx.h > "$OUT/header_without_new.h"
 strip_new "$OUT/base_header.h" > "$OUT/base_without_new.h"
-cmp -s "$OUT/header_without_new.h" "$OUT/base_without_new.h" || fail "other modules' PTX changed"
+if ! cmp -s "$OUT/header_without_new.h" "$OUT/base_without_new.h"; then
+    grep -n '^#define FC_PTX_HAVE' cuda/fc_cuda_ptx.h "$OUT/base_header.h" >> "$OUT/summary.txt"
+    diff "$OUT/header_without_new.h" "$OUT/base_without_new.h" | head -40 | cut -c1-160 \
+        >> "$OUT/summary.txt"
+    fail "other modules' PTX changed"
+fi
 note "every other module byte-identical to the base header"
 for m in audio_encoder dit_ops; do
     "$CUDA/bin/ptxas" -arch=sm_37 -v -o "$OUT/$m.cubin" "cuda_kernels/$m.ptx" > "$OUT/ptxas_$m.txt" 2>&1 ||
