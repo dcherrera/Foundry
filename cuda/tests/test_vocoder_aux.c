@@ -5,7 +5,8 @@
  * bit-exact against their C references (cuda/fc_vocoder_ref_aux.c, fc_ref_instance_norm_gb)
  * on ONE K80 die, at Kokoro-82M shapes
  *
- * Every FC_VA_* activation over [-30, 30] (in place once); axpbz with and without z; the
+ * Every FC_VA_* activation over [-30, 30] (in place once); axpbz with and without z, and as
+ * a fill; the
  * predictor's AdaLayerNorm (512 channels over up to 510 phonemes) and a 2-batch case;
  * instance norm with given gamma / beta at the decoder (1024 x 400) and generator (256 x
  * 8000) shapes; ALBERT's [510][768] rows to channel-first and odd sizes; the generator's
@@ -57,6 +58,10 @@ static void test_axpbz(void)
     fc_ref_axpbz(x, NULL, ref, n, 1.0f, 1.0f);   /* 1 + gamma */
     ASSERT_TRUE(fc_voc_axpbz_ctx(g_ctx, dx, NULL, dx, (int)n, 1.0f, 1.0f) == 0);
     ASSERT_TRUE(check_buffer("axpbz no z, in place", dx, ref, n) == 0);
+    for (size_t i = 0; i < n; i++)
+        ref[i] = 0.0f;
+    ASSERT_TRUE(fc_voc_axpbz_ctx(g_ctx, NULL, NULL, dz, (int)n, 0.0f, 0.0f) == 0);   /* fill */
+    ASSERT_TRUE(check_buffer("axpbz fill", dz, ref, n) == 0);
     fc_buffer_free(dx); fc_buffer_free(dz); fc_buffer_free(dy);
     free(x); free(z); free(ref);
 }

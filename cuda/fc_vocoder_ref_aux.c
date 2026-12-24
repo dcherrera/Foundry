@@ -48,7 +48,7 @@ void fc_ref_act(const float *x, float *y, size_t n, int act, float param)
 void fc_ref_axpbz(const float *x, const float *z, float *y, size_t n, float a, float b)
 {
     for (size_t i = 0; i < n; i++)
-        y[i] = a * x[i] + (z ? b * z[i] : b);
+        y[i] = !x ? b : a * x[i] + (z ? b * z[i] : b);
 }
 
 void fc_ref_layer_norm_cf(const float *x, float *y, const float *gamma, const float *beta,
