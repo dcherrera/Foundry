@@ -9,7 +9,7 @@
  * activation, y = a x + b z, channel-first LayerNorm, instance norm with per-row gamma / beta,
  * a batched transpose, reflection padding and nearest upsampling along time
  *
- * fc_voc_act: one thread per element; FC_VA_* (fc_vocoder_shapes.h); y may be x.
+ * fc_voc_act: one thread per element; FC_VA_* (vocoder_shapes.h); y may be x.
  * fc_voc_axpbz: y = a x + b z (z NULL: a x + b; x NULL: y = b, a fill), each product and the
  *   sum rounded.
  * fc_layer_norm_cf: x [B][C][T], one thread per (b, t) column: sum over c ascending, mean =
