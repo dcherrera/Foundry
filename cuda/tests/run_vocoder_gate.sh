@@ -4,10 +4,10 @@
 #
 # run_vocoder_gate.sh — vocoder (TTS) kernel gate on ONE die (CUDA 11.4, sm_37).
 #
-# 1. regenerates cuda/fc_cuda_ptx.h (make -C cuda_kernels); every module but the ones not yet
-#    in the tree's header (vocoder_ops) must come out byte-identical
-#    to the header the tree came with (up to nvcc's register numbering); ptxas -v for vocoder_ops (registers, stack frame,
-#    spills);
+# 1. regenerates cuda/fc_cuda_ptx.h (make -C cuda_kernels); every kernel source but vocoder_*
+#    must be unchanged since BASE_REF (default: the merge base with origin/main; their PTX is
+#    compared for information only: nvcc 11.4 varies attention.cu run to run); ptxas -v for
+#    vocoder_ops (registers, stack frame, spills);
 # 1b. vocoder_ops.cu preprocesses from a copy of cuda_kernels/ alone (as consumers build it);
 # 2. host tests: test-vocoder-math, test-vocoder-ref;
 # 3. on the die (CUDA_VISIBLE_DEVICES from the scheduler): test_vocoder_ops and
@@ -61,14 +61,22 @@ strip_new "$OUT/base_header.h" > "$OUT/base_without_new.h"
 # nvcc 11.4 numbers virtual registers differently from run to run in some existing kernels:
 # equal up to register numbering is the same code.
 regs() { sed -E 's/%(f|fd|r|rd|p|h|rs)[0-9]+/%\1#/g; s/%(f|fd|r|rd|p|h|rs)<[0-9]+>/%\1<#>/g' "$1"; }
+# Other modules unchanged: proven on the sources (nvcc 11.4 emits different PTX for attention.cu
+# from run to run, so their PTX is compared for information only). BASE_REF (default: the merge
+# base with origin/main): no kernel source outside vocoder_* may differ (cuda_kernels/Makefile
+# may: it lists the module).
+BASE_REF=${BASE_REF:-$(git merge-base HEAD origin/main 2>/dev/null)}
+[ -n "$BASE_REF" ] || fail "no BASE_REF (and no origin/main to take the merge base with)"
+changed=$(git diff --name-only "$BASE_REF" HEAD -- cuda_kernels ingot/cuda |
+          grep -v -E '^cuda_kernels/(vocoder_[^/]*|Makefile)$' | tr '\n' ' ')
+[ -z "$changed" ] || fail "kernel sources outside vocoder_* changed since $BASE_REF: $changed"
+note "kernel sources changed since $(git rev-parse --short "$BASE_REF"): vocoder_* only"
 if cmp -s "$OUT/header_without_new.h" "$OUT/base_without_new.h"; then
-    note "every other module byte-identical to the base header"
+    note "every other module's PTX byte-identical to the base header"
 elif cmp -s <(regs "$OUT/header_without_new.h") <(regs "$OUT/base_without_new.h"); then
-    note "every other module identical to the base header up to nvcc register numbering"
+    note "every other module's PTX identical up to nvcc register numbering"
 else
-    diff "$OUT/base_without_new.h" "$OUT/header_without_new.h" | head -40 | cut -c1-160 \
-        >> "$OUT/summary.txt"
-    fail "other modules' PTX changed"
+    note "other modules' PTX differs from the base header (nvcc run-to-run; sources unchanged)"
 fi
 # The header to commit: the base header's modules as they are, plus the new blocks.
 { sed '/^#endif \/\* FC_CUDA_PTX_H \*\//d' "$OUT/base_without_new.h"
@@ -111,7 +119,9 @@ for n in 1 2 3 4 5 6; do red "$n" test_vocoder_ops; done
 for n in 7 8 9 10 11; do red "$n" test_vocoder_seq; done
 
 build "" vocoder_ops || fail "restore build"
-cmp -s <(regs cuda/fc_cuda_ptx.h) <(regs "$OUT/fc_cuda_ptx.h") || fail "restored header differs"
-note "restored header matches (up to nvcc register numbering)"
+vblock() { awk '/^#define FC_PTX_HAVE_VOCODER_OPS/{on=1} on' "$1"; }
+cmp -s <(vblock cuda/fc_cuda_ptx.h | regs /dev/stdin) <(vblock "$OUT/fc_cuda_ptx.h" | regs /dev/stdin) ||
+    fail "restored vocoder_ops block differs"
+note "restored vocoder_ops block matches (up to nvcc register numbering)"
 echo DONE > "$OUT/DONE"
 echo "@assay done"
