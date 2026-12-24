@@ -53,9 +53,9 @@ static void page_counts(const ft_tt_op_ikres_residency *r, uint32_t pages[FT_TT_
     pages[2] = 3u * dt;                            /* history (ADD: v) */
     pages[3] = 12u * dt;                           /* taps */
     pages[4] = 3u * dt;                            /* cur */
-    pages[5] = 2u * T;                             /* A */
-    pages[6] = 2u * T;                             /* Q */
-    pages[7] = 6u;                                 /* gamma, two strip tiles ahead */
+    pages[5] = 1u;                                 /* A: unused since the SFPU dots (build 15) */
+    pages[6] = 3u * dt * FT_TT_OP_IKRES_MAX_QUERIES; /* Q: the queries' dense pieces */
+    pages[7] = 6u;                                 /* gamma, two dense tiles ahead */
     pages[8] = pages[9] = pages[10] = pages[11] = 2u; /* t0 - t3 */
     pages[12] = 4u;                                /* 12 inv: hi, lo */
     pages[13] = 2u;                                /* 14 c0 */
@@ -63,7 +63,8 @@ static void page_counts(const ft_tt_op_ikres_residency *r, uint32_t pages[FT_TT_
     pages[15] = 6u;                                /* 16 out: CONV / ADD's blocks of 3, MIX's of 1 */
     pages[16] = 2u;                                /* 17 c1 */
     pages[17] = 2u;                                /* 18 max */
-    pages[18] = pages[19] = T;                     /* 19 / 20 O hi / lo */
+    pages[18] = 2u * dt;                           /* 19 O hi / lo, one query's dense tiles */
+    pages[19] = 2u * FT_TT_OP_IKRES_MAX_ROWS;      /* 20 Y_r hi / lo, every r */
 }
 
 size_t ft_tt_op_ikres_l1_bytes(const ft_tt_op_ikres_residency *residency)
@@ -222,6 +223,12 @@ void ft_tt_op_ikres_build_constants(uint32_t strip_tiles, float eps_mix, float e
             for (uint32_t col = 0; col < TILE_DIM; col++)
                 t[ft_tt_tile_face_index(row, col)] = ft_bf16_from_float(col < r ? 0.0f : -1e30f);
     }
+    for (uint32_t r = 0; r < (uint32_t)kIrMaxRows; r++)
+        for (uint32_t col = 0; col < TILE_DIM; col++)
+            out[(kIrConstRows + r) * FT_TT_OP_IKRES_TILE_VALUES + ft_tt_tile_face_index(r, col)] = ft_bf16_from_float(1.0f);
+    for (uint32_t j = 0; j < (uint32_t)kIrMaxQueries; j++)
+        for (uint32_t row = 0; row < TILE_DIM; row++)
+            out[(kIrConstCols + j) * FT_TT_OP_IKRES_TILE_VALUES + ft_tt_tile_face_index(row, j)] = ft_bf16_from_float(1.0f);
     for (uint32_t s = 0; s < (uint32_t)kIrScalarCount; s++) {
         uint16_t h, m, l;
         uint16_t *t = out + kIrConstScalarTile(s) * FT_TT_OP_IKRES_TILE_VALUES;
@@ -283,33 +290,13 @@ void ft_tt_op_ikres_build_taps(const float *w, uint32_t strip_tiles, uint16_t *o
 
 void ft_tt_op_ikres_build_queries(const float *q, uint32_t nq, uint32_t strip_tiles, uint16_t *out)
 {
-    const size_t lo = (size_t)strip_tiles * FT_TT_OP_IKRES_TILE_VALUES;
+    const size_t vector = 3u * (size_t)ft_tt_op_ikres_dense_tiles(strip_tiles) * FT_TT_OP_IKRES_TILE_VALUES;
 
-    memset(out, 0, 2u * lo * sizeof(uint16_t));
     for (uint32_t j = 0; j < nq; j++)
-        for (uint32_t c = 0; c < strip_tiles * TILE_DIM; c++) {
-            const float x = q[(size_t)j * strip_tiles * TILE_DIM + c];
-            const size_t i = (size_t)(c / TILE_DIM) * FT_TT_OP_IKRES_TILE_VALUES + ft_tt_tile_face_index(j, c % TILE_DIM);
-
-            out[i] = ft_bf16_from_float(x);
-            out[lo + i] = ft_bf16_from_float(x - bf_value(x));
-        }
+        ft_tt_op_ikres_build_vector(q + (size_t)j * strip_tiles * TILE_DIM, strip_tiles, out + j * vector);
 }
 
 void ft_tt_op_ikres_build_gamma(const float *gamma, uint32_t strip_tiles, uint16_t *out)
 {
-    const size_t piece = (size_t)strip_tiles * FT_TT_OP_IKRES_TILE_VALUES;
-
-    for (uint32_t c = 0; c < strip_tiles * TILE_DIM; c++) {
-        uint16_t h, m, l;
-
-        ft_tt_op_ikres_split3(gamma[c], &h, &m, &l);
-        for (uint32_t row = 0; row < TILE_DIM; row++) {
-            const size_t i = (size_t)(c / TILE_DIM) * FT_TT_OP_IKRES_TILE_VALUES + ft_tt_tile_face_index(row, c % TILE_DIM);
-
-            out[i] = h;
-            out[piece + i] = m;
-            out[2u * piece + i] = l;
-        }
-    }
+    ft_tt_op_ikres_build_vector(gamma, strip_tiles, out);
 }

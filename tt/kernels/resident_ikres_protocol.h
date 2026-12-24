@@ -17,9 +17,8 @@
 // tiles, piece-major (tile p * dense_tiles + d), kIrVectorTiles(dense_tiles) * TILE_BYTES bytes, in the POOL: vector v
 // at pool base + v * that. A ROW-0 STRIP (a matmul's input or output) is strip_tiles tiles with the values in row 0.
 // The CONV's history: three dense bf16 vectors (dense_tiles tiles each, the past inputs). The taps: four dense h3
-// vectors (tap k, piece p, tile d at (k * 3 + p) * dense_tiles + d). The queries (MIX): ROW-STACKED, row j = query j, hi
-// tiles 0 .. strip_tiles - 1 then lo; gamma (MIX + norm): row-stacked h3, piece p at p * strip_tiles, every row the
-// same.
+// vectors (tap k, piece p, tile d at (k * 3 + p) * dense_tiles + d). The queries (MIX): dense h3 vectors, query j's
+// piece p tile d at (3 j + p) * dense_tiles + d; gamma (MIX + norm): one dense h3 vector.
 //
 // ===========================================================================
 // 2. THE MODES (word 0 byte 0)
@@ -32,11 +31,15 @@
 // ADD   out = cur + v: v a dense h3 vector (word 8 / 9), cur / out as CONV.
 // Every circular buffer takes one block a descriptor (or a block size that divides it), so no block straddles a CB's
 // end (the unpacker's tile indices do not wrap).
+// MIX pushes nq * dense_tiles output tiles, a multiple of 3 (CONV's block): at Inkling's E, dense_tiles is 3.
 // MIX   out_j = sum_r c_jr x_r over the pool vectors of words 6-7 (nr rows, word 0 byte 3), j < nq (byte 2):
-//       G = A . A^T and D = Q . A^T over the strip tiles (A the rows row-stacked at hi / lo, Q the queries), inv_r =
-//       rsqrt(G_rr / E + eps_mix), s = D inv / sqrt(E) (+ the mask past nr), p = exp(s - rowmax), c = p inv / sum p,
-//       O = C . A; with kIrFlagNorm out_j = (O_j inv_j) gamma, inv_j = rsqrt(O_j . O_j / E + eps_norm). Output j
-//       (bf16 nearest-even) in row 0 of the strip at word 12 / 13 + j * word 14 bytes.
+//       G_r = x_r . x_r and D_jr = q_j . x_r as SFPU fp32 dots over the dense tiles (x = h + m, q at h3), inv_r =
+//       rsqrt(G_r / E + eps_mix), s = D inv / sqrt(E) (+ the mask past nr), p = exp(s - rowmax), c = p inv / sum p
+//       (the sum one-hot: P . ROW_r summed in Dst), O_j = sum_r c_jr x_r on the SFPU over the rows' DENSE pieces
+//       (h + m) in fp32, c_jr broadcast to a whole tile by COL_j . (C . ROW_r); with kIrFlagNorm out_j =
+//       (O_j inv_j) gamma, inv_j = rsqrt(O_j . O_j / E + eps_norm), gamma DENSE h3. Every FPU matmul but the norm's
+//       positive row sums has one nonzero term in each inner sum (the FPU's multi-term sums are not fp32).
+//       Output j (bf16 nearest-even) in row 0 of the strip at word 12 / 13 + j * word 14 bytes.
 //
 // ===========================================================================
 // 3. THE WORDS
@@ -58,7 +61,7 @@ enum { kIrConstCoord = 2, kIrConstBase = 3 };
 enum { kIrPoolCoord = 4, kIrPoolBase = 5 };
 /** CONV / ADD: byte 0 cur, byte 1 out (pool vectors). MIX: the rows' pool vectors, bytes of words 6 then 7. */
 enum { kIrRows = 6, kIrRows2 = 7 };
-/** CONV: x (row-0 strip); ADD: v (dense h3); MIX: the queries (row-stacked hi / lo). */
+/** CONV: x (row-0 strip); ADD: v (dense h3); MIX: the queries (dense h3 vectors). */
 enum { kIrACoord = 8, kIrABase = 9 };
 /** CONV: the taps; MIX + norm: gamma. */
 enum { kIrBCoord = 10, kIrBBase = 11 };
@@ -82,20 +85,25 @@ static inline uint32_t kIrVectorTiles(uint32_t dense_tiles) { return 3u * dense_
 // ===========================================================================
 // 4. THE CONSTANTS OPERAND (host-built, ft_tt_op_ikres_build_constants)
 // ===========================================================================
-// Tiles: ONES, ZERO, IDENT (1.0 on the diagonal), MASK_r for r = 1 .. kIrMaxRows (0 in columns < r, -1e30 from r), then
+// Tiles: ONES, ZERO, IDENT (1.0 on the diagonal), MASK_r for r = 1 .. kIrMaxRows (0 in columns < r, -1e30 from r),
 // five scalars, each three tiles (h, m, l) holding the value in every element: 1 / E, 1 / sqrt(E), eps_mix,
-// eps_norm, conv_scale.
+// eps_norm, conv_scale; then ROW_r for r < kIrMaxRows (1.0 in row r) and COL_j for j < kIrMaxQueries (1.0 in column j),
+// the one-hot selectors (X . ROW_r: column r of X in every column; COL_j . Y: row j of Y in every row).
 enum { kIrConstOnes = 0, kIrConstZero = 1, kIrConstIdent = 2, kIrConstMask = 3 /* + r - 1 */ };
 enum { kIrConstScalars = kIrConstMask + kIrMaxRows };
 enum { kIrScalarInvE = 0, kIrScalarScale = 1, kIrScalarEpsMix = 2, kIrScalarEpsNorm = 3, kIrScalarConv = 4 };
 enum { kIrScalarCount = 5 };
-enum { kIrConstTiles = kIrConstScalars + 3 * kIrScalarCount };
+enum { kIrConstRows = kIrConstScalars + 3 * kIrScalarCount /* + r */ };
+enum { kIrConstCols = kIrConstRows + kIrMaxRows /* + j */ };
+enum { kIrConstTiles = kIrConstCols + kIrMaxQueries };
 
 static inline uint32_t kIrConstScalarTile(uint32_t scalar) { return (uint32_t)kIrConstScalars + 3u * scalar; }
 
-/** CB_CONST's pages, every descriptor: ONES, ZERO, IDENT, the descriptor's MASK, then the scalars' pieces in order. */
-enum { kIrConstPushed = 4 + 3 * kIrScalarCount };
+/** CB_CONST's pages, every descriptor: ONES, ZERO, IDENT, the descriptor's MASK, the scalars' pieces in order, then
+ *  ROW_0 .. ROW_7, COL_0 .. COL_3. */
 enum { kIrCbOnes = 0, kIrCbZero = 1, kIrCbIdent = 2, kIrCbMask = 3, kIrCbScalars = 4 };
+enum { kIrCbRows = kIrCbScalars + 3 * kIrScalarCount, kIrCbCols = kIrCbRows + kIrMaxRows };
+enum { kIrConstPushed = kIrCbCols + kIrMaxQueries };
 static inline uint32_t kIrCbScalar(uint32_t scalar) { return (uint32_t)kIrCbScalars + 3u * scalar; }
 
 typedef struct {
@@ -125,7 +133,7 @@ static inline int fir_shape_is_valid(const fir_shape *s)
         return 0;
     if (s->mode == kIrModeMix)
         return s->nq >= 1u && s->nq <= kIrMaxQueries && s->nr >= 1u && s->nr <= kIrMaxRows &&
-               (s->flags & ~(uint32_t)kIrFlagNorm) == 0u;
+               (s->flags & ~(uint32_t)kIrFlagNorm) == 0u && (s->nq * s->dense_tiles) % 3u == 0u;
     if (s->mode == kIrModeConv)
         return (s->flags & ~(uint32_t)kIrFlagResidual) == 0u;
     return s->mode == kIrModeAdd && s->flags == 0u;
