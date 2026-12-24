@@ -1,0 +1,94 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 David (Corey) Herrera
+#
+# run_vocoder_gate.sh — vocoder (TTS) kernel gate on ONE die (CUDA 11.4, sm_37).
+#
+# 1. regenerates cuda/fc_cuda_ptx.h (make -C cuda_kernels); every module but the ones not yet
+#    in the tree's header (audio_encoder, dit_ops, vocoder_ops) must come out byte-identical
+#    to the header the tree came with; ptxas -v for vocoder_ops (registers, stack frame,
+#    spills);
+# 2. host tests: test-vocoder-math, test-vocoder-ref;
+# 3. on the die (CUDA_VISIBLE_DEVICES from the scheduler): test_vocoder_ops and
+#    test_vocoder_seq must PASS; vocoder_ops.ptx rebuilt with -DFC_VOC_RED=1..6 must fail
+#    test_vocoder_ops and 7..11 test_vocoder_seq; the clean header is rebuilt and must match
+#    the first build. The green header is copied to <out>.
+# The tree must be writable (it rebuilds cuda_kernels/*.ptx, cuda/fc_cuda_ptx.h and the tests).
+#
+#   bash cuda/tests/run_vocoder_gate.sh <out dir> [build]
+# Writes <out>/DONE (or BUILT for "build", which touches no GPU) or <out>/FAILED with the step;
+# <out>/summary.txt has one line per step; <out>/metrics.txt the @assay lines of the green run.
+set -uo pipefail
+OUT=$(mkdir -p "${1:?out dir}" && cd "$1" && pwd)
+MODE=${2:-run}
+FOUNDRY=$(cd "$(dirname "$0")/../.." && pwd)
+CUDA=/usr/local/cuda-11.4
+rm -f "$OUT/DONE" "$OUT/BUILT" "$OUT/FAILED" "$OUT/summary.txt" "$OUT/metrics.txt"
+fail() { echo "FAILED: $1" > "$OUT/FAILED"; echo "FAILED: $1" >> "$OUT/summary.txt"; echo "@assay done"; exit 1; }
+note() { echo "$*" | tee -a "$OUT/summary.txt"; }
+cd "$FOUNDRY" || fail cd
+[ -f "$OUT/base_header.h" ] || cp cuda/fc_cuda_ptx.h "$OUT/base_header.h"
+
+TESTS="cuda/tests/test_vocoder_ops cuda/tests/test_vocoder_seq"
+# Rebuild the named .ptx files (extra nvcc flags in $1), the embedded header and the GPU tests.
+build() {
+    local flags=$1; shift
+    for p in "$@"; do rm -f "cuda_kernels/$p.ptx"; done
+    rm -f $TESTS
+    make -C cuda_kernels NVCC="$CUDA/bin/nvcc" NVCCFLAGS_EXTRA="$flags" > "$OUT/make_ptx.txt" 2>&1 &&
+        make USE_CUDA=1 CC=gcc $TESTS > "$OUT/make_test.txt" 2>&1
+}
+
+build "" vocoder_ops || fail "green build (see make_ptx.txt / make_test.txt)"
+GREEN_MD5=$(md5sum cuda/fc_cuda_ptx.h | cut -d' ' -f1)
+cp cuda/fc_cuda_ptx.h "$OUT/fc_cuda_ptx.h"
+note "fc_cuda_ptx.h md5 $GREEN_MD5"
+strip_new() {
+    awk '/^#define FC_PTX_HAVE_(AUDIO_ENCODER|DIT_OPS|VOCODER_OPS)/{skip=1}
+         skip && /^    ;$/{skip=0; getline; next} !skip' "$1"
+}
+strip_new cuda/fc_cuda_ptx.h > "$OUT/header_without_new.h"
+strip_new "$OUT/base_header.h" > "$OUT/base_without_new.h"
+cmp -s "$OUT/header_without_new.h" "$OUT/base_without_new.h" || fail "other modules' PTX changed"
+note "every other module byte-identical to the base header"
+"$CUDA/bin/ptxas" -arch=sm_37 -v -o "$OUT/vocoder_ops.cubin" cuda_kernels/vocoder_ops.ptx \
+    > "$OUT/ptxas_vocoder_ops.txt" 2>&1 || fail "ptxas vocoder_ops"
+grep -E 'Compiling|Used|stack frame|spill' "$OUT/ptxas_vocoder_ops.txt" >> "$OUT/summary.txt"
+if grep -q warning "$OUT/make_test.txt"; then note "gcc warnings: see make_test.txt"; fi
+
+for t in test-vocoder-math test-vocoder-ref; do
+    make CC=gcc "$t" > "$OUT/$t.txt" 2>&1 || fail "$t"
+done
+note "host: $(grep -h 'total' "$OUT"/test-*.txt | tr -s ' ' | tr '\n' ';')"
+if [ "$MODE" = build ]; then
+    echo BUILT > "$OUT/BUILT"
+    exit 0
+fi
+
+note "die CUDA_VISIBLE_DEVICES=${CUDA_VISIBLE_DEVICES:-unset}"
+for t in $TESTS; do
+    n=$(basename "$t")
+    "./$t" > "$OUT/gate_$n.txt" 2>&1
+    rc=$?
+    note "gate $n rc=$rc: $(grep -E 'total' "$OUT/gate_$n.txt" | tr -s ' ')"
+    grep -E 'FAIL\]|first mismatch' "$OUT/gate_$n.txt" >> "$OUT/summary.txt"
+    grep '^@assay metric' "$OUT/gate_$n.txt" | tee -a "$OUT/metrics.txt"
+    [ "$rc" = 0 ] || fail "gate $n rc=$rc"
+done
+
+# One red: rebuild vocoder_ops with -DFC_VOC_RED=$1, run test $2, it must exit 1.
+red() {
+    build "-DFC_VOC_RED=$1" vocoder_ops || fail "red build $1"
+    "./cuda/tests/$2" > "$OUT/red_$1.txt" 2>&1
+    local rrc=$?
+    note "red $1 ($2) rc=$rrc: $(grep -E 'FAIL\]' "$OUT/red_$1.txt" | head -3 | tr -s ' ' | tr '\n' ';')"
+    [ "$rrc" = 1 ] || fail "red $1 did not fail (rc=$rrc)"
+}
+for n in 1 2 3 4 5 6; do red "$n" test_vocoder_ops; done
+for n in 7 8 9 10 11; do red "$n" test_vocoder_seq; done
+
+build "" vocoder_ops || fail "restore build"
+[ "$(md5sum cuda/fc_cuda_ptx.h | cut -d' ' -f1)" = "$GREEN_MD5" ] || fail "restored header differs"
+note "restored header matches"
+echo DONE > "$OUT/DONE"
+echo "@assay done"
