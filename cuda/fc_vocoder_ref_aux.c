@@ -1,7 +1,11 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
 /* Copyright (C) 2026 David (Corey) Herrera */
-/*
- * fc_vocoder_ref_aux.c — C references of the vocoder table's remaining kernels
+/**
+ * @file   fc_vocoder_ref_aux.c
+ * @status complete
+ * @issues None
+ * @todo   None
+ * @brief  C references of the vocoder table's remaining kernels
  * (cuda_kernels/vocoder_aux.cuh), bit for bit (fc_vocoder_ref.h): generic activation, axpbz,
  * channel-first LayerNorm, transpose, reflect pad, nearest upsample. (The instance norm with
  * given gamma / beta shares the row statistics in fc_vocoder_ref.c.)
@@ -28,7 +32,7 @@ float fc_ref_act1(float v, int act, float param)
     switch (act) {
     case FC_VA_LEAKY_RELU: return v > 0.0f ? v : v * param;
     case FC_VA_RELU: return v > 0.0f ? v : 0.0f;
-    case FC_VA_TANH: return fc_em_tanhf(v);
+    case FC_VA_TANH: return fc_vm_tanhf(v);
     case FC_VA_SIGMOID: return fc_vm_sigmoidf(v);
     case FC_VA_MISH: return fc_vm_mishf(v);
     case FC_VA_GELU_ERF: return fc_em_gelu_erf(v);
