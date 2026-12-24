@@ -214,6 +214,23 @@ static bool stage_rows(ftq_context *ctx, volatile FTQ_L1_PTR uint32_t *w, const 
     return true;
 }
 
+/** CB_Q: the nq queries' dense pieces, pushed as the whole CB (3 dense_tiles kIrMaxQueries pages; queries past nq
+ *  stale), so a block never straddles its end whatever nq is. */
+static bool read_queries(ftq_context *ctx, volatile FTQ_L1_PTR uint32_t *w, const fir_shape *s)
+{
+    const uint32_t pages = 3u * s->dense_tiles * s->nq;
+
+    if (!ftq_cb_reserve_back_stoppable(ctx, (int32_t)CB_Q, (int32_t)(3u * s->dense_tiles * kIrMaxQueries), WAIT_MODE))
+        return false;
+    for (uint32_t done = 0; done < pages && !ctx->aborting; done += 32u)
+        ft_tensix_noc_read(at(w[kIrACoord], w[kIrABase] + done * TILE_BYTES),
+                           ft_tensix_cb_write_pointer(CB_Q) + done * TILE_BYTES,
+                           (pages - done < 32u ? pages - done : 32u) * TILE_BYTES);
+    ft_tensix_noc_read_barrier();
+    ft_tensix_cb_push_back(CB_Q, (int32_t)(3u * s->dense_tiles * kIrMaxQueries));
+    return true;
+}
+
 /** MIX (resident_ikres_protocol.h §2). */
 static bool read_mix(ftq_context *ctx, volatile FTQ_L1_PTR uint32_t *w, const fir_shape *s)
 {
@@ -224,7 +241,7 @@ static bool read_mix(ftq_context *ctx, volatile FTQ_L1_PTR uint32_t *w, const fi
     if (!read_consts(ctx, w, (s->red & kIrRedMask) ? (uint32_t)kIrMaxRows : s->nr))
         return false;
     IKR_MARK(ctx, 0x21);
-    if (!stage_rows(ctx, w, s) || !read_pages(ctx, CB_Q, w[kIrACoord], w[kIrABase], 3u * s->dense_tiles * s->nq))
+    if (!stage_rows(ctx, w, s) || !read_queries(ctx, w, s))
         return false;
     /* per output j, per dense tile d (the compute's order): gamma's three pieces of tile d (norm), then the output
      * tile's rows p < 32 with 32 d + p < T into row 0 of strip tile 32 d + p */

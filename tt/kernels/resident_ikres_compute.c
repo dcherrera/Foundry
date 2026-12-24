@@ -358,7 +358,7 @@ static bool compute_mix(ftq_context *ctx, const fir_shape *s)
     IKR_MARK(ctx, 0x40);
     (void)wait_front(ctx, cb_const, kIrConstPushed);
     (void)wait_front(ctx, cb_stage, 2u * dt * kIrMaxRows);
-    (void)wait_front(ctx, cb_q, 3u * dt * s->nq);
+    (void)wait_front(ctx, cb_q, 3u * dt * kIrMaxQueries);
     IKR_MARK(ctx, 0x41);
 
     /* 1. G_r (at (r, r)) and D_jr (at (j, r)): SFPU fp32 dot products over the dense tiles, each reduced in the tile
@@ -402,7 +402,7 @@ static bool compute_mix(ftq_context *ctx, const fir_shape *s)
         }
     SFPU(ft_tensix_math_ikx_split());
     commit2(ctx, cb_t2, cb_t3);
-    pop(cb_q, 3u * dt * s->nq);
+    pop(cb_q, 3u * dt * kIrMaxQueries);
 
     IKR_MARK(ctx, 0x42);
     /* 2. inv, the diagonal broadcast down every column. */
