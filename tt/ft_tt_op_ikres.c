@@ -104,7 +104,7 @@ static uint32_t coord(const ft_tt_op_operand *o)
 
 static int operand_ok(const ft_tt_op_operand *o)
 {
-    return o && o->address != 0u && o->tile_bytes == TILE_BYTES && o->x <= 0xFFFFu && o->y <= 0xFFFFu;
+    return o && o->address != 0u && o->tile_bytes == TILE_BYTES;
 }
 
 static int common_words(const ft_tt_op_ikres_common *c, uint32_t mode, uint32_t flags, uint32_t nq, uint32_t nr,
