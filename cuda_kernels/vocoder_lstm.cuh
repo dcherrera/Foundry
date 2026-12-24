@@ -8,8 +8,9 @@
  * @brief  a whole LSTM sequence in one persistent launch, both directions at
  * once (vocoder_ops.cu)
  *
- * grid ndir (block d = direction d: 0 forward, 1 reverse), block FC_VL_THREADS = 32 warps;
- * dynamic shared memory 5 H floats (h, then the 4H gate pre-activations). Layouts:
+ * grid ndir (block d = direction d: 0 forward, 1 reverse; rev0 = 1, ndir 1: block 0 runs
+ * reverse), block FC_VL_THREADS = 32 warps; dynamic shared memory 5 H floats (h, then the 4H
+ * gate pre-activations). Layouts:
  * cuda_kernels/vocoder_shapes.h fc_lstm_shape; the input half of the gates (W_ih x + b_ih) comes
  * precomputed (a 1x1 conv over the whole sequence). Per step, in this order (the reference
  * cuda/fc_vocoder_ref_seq.c walks the same):
@@ -26,7 +27,8 @@
 
 __global__ void __launch_bounds__(FC_VL_THREADS)
 fc_lstm_seq(const float *gx, const float *w_hh, const float *b_hh, float *y, int T, int H,
-            long long gx_ds, long long gx_rs, long long gx_ts, long long y_rs, long long y_ts)
+            long long gx_ds, long long gx_rs, long long gx_ts, long long y_rs, long long y_ts,
+            int rev0)
 {
     extern __shared__ float fc_vl_smem[];
     float *h = fc_vl_smem, *gates = fc_vl_smem + H;
@@ -40,7 +42,11 @@ fc_lstm_seq(const float *gx, const float *w_hh, const float *b_hh, float *y, int
     __syncthreads();
 
     for (int step = 0; step < T; step++) {
-        int t = d == 0 ? step : T - 1 - step;
+#if FC_VOC_RED == 18
+        int t = d == 0 ? step : T - 1 - step;   /* red: rev0 ignored */
+#else
+        int t = d == 0 && !rev0 ? step : T - 1 - step;
+#endif
         for (int r = warp; r < G; r += FC_VL_THREADS / 32) {
             const float *wr = w + (size_t)r * H;
             float acc = 0.0f;

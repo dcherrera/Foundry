@@ -13,7 +13,8 @@ int fc_lstm_seq_ctx(fc_cuda_ctx *ctx, fc_buffer *gx, fc_buffer *w_hh, fc_buffer 
                     fc_buffer *y, const fc_lstm_shape *s)
 {
     if (!fc_vocoder_available_ctx(ctx) || !gx || !w_hh || !y || !s || s->T <= 0 ||
-        s->H <= 0 || s->H % 32 || s->H > FC_VOC_LSTM_THREADS || (s->ndir != 1 && s->ndir != 2))
+        s->H <= 0 || s->H % 32 || s->H > FC_VOC_LSTM_THREADS || (s->ndir != 1 && s->ndir != 2) ||
+        (s->reverse && s->ndir != 1))
         return fc_voc_refuse("lstm_seq");
     size_t G = 4 * (size_t)s->H;
     size_t gx_last = (size_t)((s->ndir - 1) * s->gx_ds + (long long)(G - 1) * s->gx_rs +
@@ -26,7 +27,7 @@ int fc_lstm_seq_ctx(fc_cuda_ctx *ctx, fc_buffer *gx, fc_buffer *w_hh, fc_buffer 
     CUdeviceptr pb = fc_voc_ptr(b_hh);
     void *args[] = { &gx->dptr, &w_hh->dptr, &pb, &y->dptr, (void *)&s->T, (void *)&s->H,
                      (void *)&s->gx_ds, (void *)&s->gx_rs, (void *)&s->gx_ts, (void *)&s->y_rs,
-                     (void *)&s->y_ts };
+                     (void *)&s->y_ts, (void *)&s->reverse };
     return fc_voc_launch(ctx, FC_VK_LSTM, "lstm_seq", (unsigned)s->ndir, 1, 1,
                          FC_VOC_LSTM_THREADS, (unsigned)(5 * s->H * sizeof(float)), args);
 }

@@ -24,7 +24,7 @@ ARCH = sm_37
 # audio_encoder.cu, one .cuh per kernel; C references in ../cuda/fc_encoder_ref.c.
 # Vocoder / TTS kernels (1-D conv, instance norm + AdaIN, snake, Mish, LSTM, harmonic source,
 # small STFT / iSTFT, rel-pos attention, CFG) live in vocoder_ops.cu, one .cuh per family;
-# C references in ../cuda/fc_vocoder_ref.c and ../cuda/fc_vocoder_ref_seq.c.
+# C references in ../cuda/fc_vocoder_ref.c, ../cuda/fc_vocoder_ref_seq.c and ../cuda/fc_vocoder_ref_aux.c.
 # The decode megakernel (megak_interp.cu) includes the kernel files whose bodies it runs.
 KERNELS = elementwise normalization matvec_q8 matvec_q3k matvec_kquants rope moe_routing moe_expert_group ssm_gated_delta fused_layer topk_logits attention ple_engram qsa_decode qsa_prefill hyper_conn moe_q80h ingot_decode megak_interp audio_encoder vocoder_ops
 PTX_FILES = $(KERNELS:=.ptx)
@@ -89,7 +89,7 @@ ple_engram.ptx: ple_q80r.h
 qsa_decode.ptx moe_routing.ptx attention.ptx: megak_shared.cuh
 matvec_kquants.ptx matvec_q3k.ptx: matvec_nx_staging.cuh
 audio_encoder.ptx: encoder_math.h encoder_layer_norm.cuh encoder_gelu_bias.cuh encoder_im2col.cuh encoder_attn_window.cuh
-vocoder_ops.ptx: encoder_math.h vocoder_math.h vocoder_shapes.h vocoder_conv1d.cuh vocoder_instance_norm.cuh vocoder_elementwise.cuh vocoder_lstm.cuh vocoder_sinegen.cuh vocoder_stft.cuh vocoder_attn_relpos.cuh
+vocoder_ops.ptx: encoder_math.h vocoder_math.h vocoder_shapes.h vocoder_conv1d.cuh vocoder_instance_norm.cuh vocoder_elementwise.cuh vocoder_lstm.cuh vocoder_sinegen.cuh vocoder_stft.cuh vocoder_attn_relpos.cuh vocoder_aux.cuh
 
 # The megakernel compiles these kernel files as device functions (megak_prelude.cuh).
 MEGAK_SRC = elementwise.cu normalization.cu rope.cu matvec_kquants.cu matvec_q3k.cu ssm_gated_delta.cu \
