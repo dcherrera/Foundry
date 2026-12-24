@@ -717,7 +717,7 @@ struct fc_cuda_ctx {
     CUfunction kern_enc_ln_bias, kern_enc_gelu, kern_enc_bias_add, kern_enc_bias_gelu;
     CUfunction kern_enc_im2col, kern_enc_attn_win;
     /* Vocoder (vocoder_ops.ptx, fc_cuda_vocoder.c FC_VK_*); NULL on an older PTX header. */
-#define FC_VOC_N_KERNELS 16
+#define FC_VOC_N_KERNELS 24
     CUfunction kern_voc[FC_VOC_N_KERNELS];
 
     /* Lazily-allocated device scratch for fc_topk_logits_slots_ctx: the
