@@ -47,9 +47,13 @@ strip_new() {
     awk '/^#define FC_PTX_HAVE_(AUDIO_ENCODER|DIT_OPS)/{skip=1}
          skip && /^    ;$/{skip=0; getline; next} !skip' "$1"
 }
-# nvcc 11.4 numbers virtual registers differently from run to run in some existing kernels:
-# equal up to register numbering is the same code.
-regs() { sed -E 's/%(f|fd|r|rd|p|h|rs)[0-9]+/%\1#/g; s/%(f|fd|r|rd|p|h|rs)<[0-9]+>/%\1<#>/g' "$1"; }
+# nvcc 11.4 numbers virtual registers differently from run to run in some existing kernels,
+# and names a template body's static __shared__ arrays after its temp file (tmpxft_<id>_):
+# equal up to both is the same code.
+regs() {
+    sed -E 's/%(f|fd|r|rd|p|h|rs)[0-9]+/%\1#/g; s/%(f|fd|r|rd|p|h|rs)<[0-9]+>/%\1<#>/g;
+            s/tmpxft_[0-9a-f]+_/tmpxft_#_/g' "$1"
+}
 strip_new cuda/fc_cuda_ptx.h > "$OUT/header_without_new.h"
 strip_new "$OUT/base_header.h" > "$OUT/base_without_new.h"
 if cmp -s "$OUT/header_without_new.h" "$OUT/base_without_new.h"; then
