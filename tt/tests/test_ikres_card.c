@@ -585,8 +585,8 @@ static void mix_case(const ft_tt_hardware_session *s, const char *label, uint32_
                          "max %.3g (model %.3g), mean-abs %.3g (model %.3g), rc=%d", err, err_model, mean_ref,
                          mean_model, rc);
     printf("      %-36s %5.1f%% of outputs equal the model's bf16\n", label, 100.0 * (double)same / (nq * E));
-    snprintf(text, sizeof text, "%s: >= 95%% of outputs equal the step model's (exact sums)", label);
-    ft_tt_test_check_fmt(text, rc == FT_TT_OK && same_steps >= (size_t)(0.95 * nq * E), "%.2f%%",
+    snprintf(text, sizeof text, "%s: >= 99%% of outputs equal the step model's (exact sums)", label);
+    ft_tt_test_check_fmt(text, rc == FT_TT_OK && same_steps >= (size_t)(0.99 * nq * E), "%.2f%%",
                          100.0 * (double)same_steps / (nq * E));
 }
 
