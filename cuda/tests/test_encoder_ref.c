@@ -142,7 +142,7 @@ static void test_attention_matches_double(void)
 static void test_im2col_is_the_conv(void)
 {
     enum { B = 2, C = 3, H = 9, W = 6, CO = 4 };
-    const int HO = (H - 1) / 2 + 1, WO = (W - 1) / 2 + 1, K = C * 9;
+    enum { HO = (H - 1) / 2 + 1, WO = (W - 1) / 2 + 1, K = C * 9 };
     static float x[B * C * H * W], wt[CO * C * 9], col[B * 5 * 3 * C * 9];
     fill(x, sizeof x / sizeof x[0], 0.0f, 1.0f);
     fill(wt, sizeof wt / sizeof wt[0], 0.0f, 1.0f);
@@ -176,8 +176,7 @@ static void test_im2col_is_the_conv(void)
 
 static void test_im2col_row_orders_agree(void)
 {
-    enum { B = 1, C = 2, H = 7, W = 5 };
-    const int HO = 4, WO = 3, K = C * 9;
+    enum { B = 1, C = 2, H = 7, W = 5, HO = 4, WO = 3, K = C * 9 };
     static float x[B * C * H * W], c0[B * HO * WO * C * 9], c1[B * HO * WO * C * 9];
     fill(x, sizeof x / sizeof x[0], 0.0f, 1.0f);
     fc_ref_im2col_3x3s2(x, c0, B, C, H, W, C * H * W, H * W, W, 1, 0);
