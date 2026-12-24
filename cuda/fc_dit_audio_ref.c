@@ -1,7 +1,11 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
 /* Copyright (C) 2026 David (Corey) Herrera */
-/*
- * fc_dit_audio_ref.c — C references of the audio DiT / 1-D VAE kernels, bit for bit
+/**
+ * @file   fc_dit_audio_ref.c
+ * @status complete
+ * @issues None
+ * @todo   None
+ * @brief  C references of the audio DiT / 1-D VAE kernels, bit for bit
  *
  * Each loop walks the kernel's own order (col2im taps ascending, then the bias; the FSQ
  * projection as an fmaf chain over the code dims). See fc_dit_audio_ref.h.

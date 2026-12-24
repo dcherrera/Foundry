@@ -1,8 +1,12 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
 /* Copyright (C) 2026 David (Corey) Herrera */
-/*
- * dit_audio_fsq.cuh — FSQ code index -> values, with an optional fused output projection
- * (dit_audio.cu)
+/**
+ * @file   dit_audio_fsq.cuh
+ * @status complete
+ * @issues None
+ * @todo   None
+ * @brief  FSQ code index -> values, with an optional fused output projection
+ *         (dit_audio.cu)
  *
  * One quantizer of a (residual) FSQ with n_dim <= FC_FSQ_MAX_DIM levels L[d]. Index i splits
  * into level digits l[d] = (i / basis[d]) % L[d], basis = cumulative product of the levels

@@ -1,10 +1,14 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
 /* Copyright (C) 2026 David (Corey) Herrera */
-/*
- * dit_audio.cu — kernels for an audio diffusion transformer and its 1-D conv VAE (ACE-Step
- * class models): im2col / col2im for Conv1d and ConvTranspose1d as GEMMs, FSQ code
- * dequantisation with a fused output projection, and f16 -> f32 weight widening for SGEMM.
- * One kernel family per .cuh file.
+/**
+ * @file   dit_audio.cu
+ * @status complete
+ * @issues None
+ * @todo   None
+ * @brief  kernels for an audio diffusion transformer and its 1-D conv VAE (ACE-Step
+ *         class models): im2col / col2im for Conv1d and ConvTranspose1d as GEMMs, FSQ code
+ *         dequantisation with a fused output projection, and f16 -> f32 weight widening for SGEMM.
+ *         One kernel family per .cuh file.
  *
  * Every kernel is bit-exact against its C reference in cuda/fc_dit_audio_ref.c: fixed
  * summation orders and each float operation spelled with a round-to-nearest intrinsic (no

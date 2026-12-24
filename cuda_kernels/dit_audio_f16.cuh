@@ -1,7 +1,11 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
 /* Copyright (C) 2026 David (Corey) Herrera */
-/*
- * dit_audio_f16.cuh — f16 weights -> f32 scratch for the SGEMM path (dit_audio.cu)
+/**
+ * @file   dit_audio_f16.cuh
+ * @status complete
+ * @issues None
+ * @todo   None
+ * @brief  f16 weights -> f32 scratch for the SGEMM path (dit_audio.cu)
  *
  * dst[i] = (float)src[i], n values, by cvt.f32.f16 (exact: every finite binary16 value,
  * subnormals included, and both infinities are binary32 values; a NaN stays a NaN, its payload

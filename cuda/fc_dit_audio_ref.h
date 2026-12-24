@@ -1,7 +1,11 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
 /* Copyright (C) 2026 David (Corey) Herrera */
-/*
- * fc_dit_audio_ref.h — C references of the audio DiT / 1-D VAE kernels (cuda_kernels/dit_audio.cu)
+/**
+ * @file   fc_dit_audio_ref.h
+ * @status complete
+ * @issues None
+ * @todo   None
+ * @brief  C references of the audio DiT / 1-D VAE kernels (cuda_kernels/dit_audio.cu)
  *
  * Each function gives the bits its kernel gives (same operation order, same roundings), so a
  * test can demand equality and a CPU backend can use them where it must match the GPU

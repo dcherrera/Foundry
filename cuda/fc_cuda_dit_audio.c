@@ -1,10 +1,14 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
 /* Copyright (C) 2026 David (Corey) Herrera */
-/*
- * fc_cuda_dit_audio.c — launches for the audio DiT / 1-D VAE kernels and the no-transpose
- * SGEMM (fc_cuda_dit_audio.h). Included at the end of fc_cuda.c: it uses the context struct,
- * fc_ctx_enter / fc_ctx_leave, the driver / cuBLAS function table there, and
- * fc_encoder_launch / fc_encoder_refuse (fc_cuda_encoder.c).
+/**
+ * @file   fc_cuda_dit_audio.c
+ * @status complete
+ * @issues None
+ * @todo   None
+ * @brief  launches for the audio DiT / 1-D VAE kernels and the no-transpose SGEMM
+ *         (fc_cuda_dit_audio.h). Included at the end of fc_cuda.c: it uses the context
+ *         struct, fc_ctx_enter / fc_ctx_leave, the driver / cuBLAS function table there,
+ *         and fc_encoder_launch / fc_encoder_refuse (fc_cuda_encoder.c).
  */
 
 #define FC_DA_LAUNCH_THREADS 256   /* dit_audio_conv1d.cuh FC_DA_THREADS */

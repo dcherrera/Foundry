@@ -1,8 +1,12 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
 /* Copyright (C) 2026 David (Corey) Herrera */
-/*
- * dit_audio_conv1d.cuh — 1-D convolution as GEMM: im2col for Conv1d, col2im for
- * ConvTranspose1d (dit_audio.cu)
+/**
+ * @file   dit_audio_conv1d.cuh
+ * @status complete
+ * @issues None
+ * @todo   None
+ * @brief  1-D convolution as GEMM: im2col for Conv1d, col2im for
+ *         ConvTranspose1d (dit_audio.cu)
  *
  * Activations are time-major: x[t][c] at x[t * ld_x + c]. Both kernels work on a window of
  * output rows [t0, t0 + n_rows), so a long signal goes through in chunks whose scratch fits.

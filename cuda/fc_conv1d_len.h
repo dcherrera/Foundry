@@ -1,9 +1,13 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
 /* Copyright (C) 2026 David (Corey) Herrera */
-/*
- * fc_conv1d_len.h — 1-D conv geometry shared by the dit_audio launches (fc_cuda_dit_audio.c)
- * and their C references (fc_dit_audio_ref.c): output lengths and the input frames a
- * ConvTranspose1d output window reads. Host only, header only.
+/**
+ * @file   fc_conv1d_len.h
+ * @status complete
+ * @issues None
+ * @todo   None
+ * @brief  1-D conv geometry shared by the dit_audio launches (fc_cuda_dit_audio.c)
+ *         and their C references (fc_dit_audio_ref.c): output lengths and the input frames a
+ *         ConvTranspose1d output window reads. Host only, header only.
  */
 #ifndef FC_CONV1D_LEN_H
 #define FC_CONV1D_LEN_H

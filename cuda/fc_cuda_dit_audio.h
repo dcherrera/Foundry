@@ -1,8 +1,12 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
 /* Copyright (C) 2026 David (Corey) Herrera */
-/*
- * fc_cuda_dit_audio.h — audio DiT / 1-D conv VAE kernels (cuda_kernels/dit_audio.cu) and the
- * row-major no-transpose SGEMM a ConvTranspose1d needs. Included by fc_cuda.h.
+/**
+ * @file   fc_cuda_dit_audio.h
+ * @status complete
+ * @issues None
+ * @todo   None
+ * @brief  audio DiT / 1-D conv VAE kernels (cuda_kernels/dit_audio.cu) and the
+ *         row-major no-transpose SGEMM a ConvTranspose1d needs. Included by fc_cuda.h.
  *
  * Every kernel here is bit-exact against its C reference (cuda/fc_dit_audio_ref.h). Buffers
  * are fp32 row-major and time-major ([t][channel]); ld_* are leading dimensions in floats.
