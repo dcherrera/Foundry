@@ -52,7 +52,7 @@ enum { kIrModeConv = 1, kIrModeAdd = 2, kIrModeMix = 3 };
 enum { kIrFlagResidual = 1, kIrFlagNorm = 2 };
 /** byte 0 strip_tiles, byte 1 dense_tiles. */
 enum { kIrTiles = 1 };
-/** The constants operand (§4). */
+/** The constants operand (part 4 below). */
 enum { kIrConstCoord = 2, kIrConstBase = 3 };
 /** The pool of stream vectors. */
 enum { kIrPoolCoord = 4, kIrPoolBase = 5 };
