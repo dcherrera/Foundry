@@ -14,6 +14,14 @@
 
 #include <stddef.h>
 
+/* fc_dm_silu's bits (cuda_kernels/dit_math.h), fast on a CPU without FMA, where fc_dm_silu's
+ * exp is ~16 software fma() calls: x / (1 + exp(-x)) in double through libm, which is within
+ * a few double ulps of fc_dm_silu's double; when both ends of a 2^-36 (relative) interval
+ * around it round to one float, that float is fc_dm_silu's, else (about 1 input in 2^12,
+ * NaN, inf) fc_dm_silu decides. cuda/tests/test_dit_ref.c checks the two agree (red:
+ * -DFC_REF_SILU_RED=1, a float exp). The references below use it. */
+float fc_ref_silu(float x);
+
 /* dit_elementwise.cuh; shift may be NULL; y may equal x. */
 void fc_ref_modulate_nx(const float *x, const float *scale, const float *shift, float *y,
                         int rows, int cols, int ld_x, int ld_y);

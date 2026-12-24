@@ -16,7 +16,7 @@
  * Full-window cases compare sampled query rows (each query is independent; the reference runs
  * them one at a time); radius and window cases compare every row.
  *
- * Red proof: cuda/tests/run_dit_red.sh rebuilds audio_encoder.ptx with -DFC_ENC_RED=4 (exp),
+ * Red proof: cuda/tests/run_dit_gate.sh rebuilds audio_encoder.ptx with -DFC_ENC_RED=4 (exp),
  * 6 (mask ignored), 7 (radius key range short), 8 (butterfly level dropped); each must end
  * "gate=FAIL".
  *
@@ -197,17 +197,21 @@ static void vae_case(int T, int quick)
 
 static void gqa_cases(int quick)
 {
-    const int n = 3000, nk = 2400;
-    attn_case full = { "gqa16_8_full_n3000", { 16, 8, 128, n, n, 16 * 128, 8 * 128, 8 * 128,
-                                               16 * 128, 0, 0, 0.08838834764f },
+    const int n = quick ? 600 : 3000, nk = quick ? 480 : 2400;
+    char nf[32], ns[32], nc[40];
+    snprintf(nf, sizeof nf, "gqa16_8_full_n%d", n);
+    snprintf(ns, sizeof ns, "gqa16_8_r128_n%d", n);
+    snprintf(nc, sizeof nc, "gqa16_8_cross_%dx%d", n, nk);
+    attn_case full = { nf, { 16, 8, 128, n, n, 16 * 128, 8 * 128, 8 * 128, 16 * 128, 0, 0,
+                                0.08838834764f },
                        NULL, NULL, 1, quick ? 16 : 64, (double)n };
     run_case(&full, 3);
-    attn_case slide = { "gqa16_8_r128_n3000", { 16, 8, 128, n, n, 16 * 128, 8 * 128, 8 * 128,
-                                                16 * 128, 128, 0, 0.08838834764f },
+    attn_case slide = { ns, { 16, 8, 128, n, n, 16 * 128, 8 * 128, 8 * 128, 16 * 128, 128, 0,
+                                 0.08838834764f },
                         NULL, NULL, 1, 0, 257.0 };
     run_case(&slide, 3);
-    attn_case cross = { "gqa16_8_cross_3000x2400", { 16, 8, 128, n, nk, 16 * 128, 8 * 128,
-                                                     8 * 128, 16 * 128, 0, 0, 0.08838834764f },
+    attn_case cross = { nc, { 16, 8, 128, n, nk, 16 * 128, 8 * 128, 8 * 128, 16 * 128, 0, 0,
+                                 0.08838834764f },
                         NULL, NULL, 1, quick ? 16 : 64, (double)nk };
     run_case(&cross, 3);
 }
@@ -246,6 +250,7 @@ static void window_case(void)
 
 int main(int argc, char **argv)
 {
+    setvbuf(stdout, NULL, _IOLBF, 0);
     int quick = argc > 1 && strcmp(argv[1], "quick") == 0;
     g_ctx = fc_cuda_init_device(0);
     if (!g_ctx || !fc_encoder_available_ctx(g_ctx)) {
@@ -253,10 +258,10 @@ int main(int argc, char **argv)
         return 1;
     }
     const int dit_T[3] = { 1280, 2560, 4352 }, vae_T[3] = { 4096, 9216, 16384 };
-    for (int i = quick ? 2 : 0; i < 3; i++)
+    for (int i = 0; i < (quick ? 1 : 3); i++)   /* quick (the red builds): the smallest */
         dit_case(dit_T[i], 0, quick);
     dit_case(1280, 1, quick);
-    for (int i = quick ? 2 : 0; i < 3; i++)
+    for (int i = 0; i < (quick ? 1 : 3); i++)
         vae_case(vae_T[i], quick);
     gqa_cases(quick);
     window_case();
