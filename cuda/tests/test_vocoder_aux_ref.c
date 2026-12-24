@@ -105,6 +105,8 @@ static void test_axpbz_ref(void)
             worst = e;
         ASSERT_TRUE(y2[i] == 2.0f * x[i] + 1.0f);
     }
+    fc_ref_axpbz(NULL, NULL, y2, N, 0.0f, -0.5f);
+    ASSERT_TRUE(y2[0] == -0.5f && y2[N - 1] == -0.5f);
     printf("  axpbz worst %.3g (relative to |a x| + |b z|)\n", worst);
     ASSERT_TRUE(worst < 1.5e-7);
 }
