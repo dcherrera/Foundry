@@ -27,6 +27,8 @@
 #include <stdlib.h>
 #include <string.h>
 
+#define VR_PI 3.14159265358979323846 /* M_PI is not in strict C11 (glibc hides it) */
+
 static uint32_t g_rng = 0x9E3779B9u;
 
 static float rnd(void)
@@ -274,7 +276,7 @@ static double merge_sample(const double *turns, const float *phase0, const float
     int uv = f0v > p->voiced_threshold;
     double acc = p->merge_b;
     for (int h = 0; h < p->n_harm; h++) {
-        double s = sin(2.0 * M_PI * (turns[h] + (phase0 ? phase0[h] : 0.0))) * p->sine_amp;
+        double s = sin(2.0 * VR_PI * (turns[h] + (phase0 ? phase0[h] : 0.0))) * p->sine_amp;
         double namp = uv ? p->noise_std : p->sine_amp / 3.0;
         acc += mw[h] * (s * uv + namp * noise[(size_t)h * L + j]);
     }
@@ -362,9 +364,9 @@ static double stft_case(int n, int hop, int L, double *phase_worst)
             for (int i = 0; i < n; i++) {
                 int q = f * hop + i - pad;
                 q = q < 0 ? -q : q >= L ? 2 * (L - 1) - q : q;   /* reflect */
-                double wx = (0.5 - 0.5 * cos(2.0 * M_PI * i / n)) * x[q];
-                re += wx * cos(2.0 * M_PI * k * i / n);
-                im -= wx * sin(2.0 * M_PI * k * i / n);
+                double wx = (0.5 - 0.5 * cos(2.0 * VR_PI * i / n)) * x[q];
+                re += wx * cos(2.0 * VR_PI * k * i / n);
+                im -= wx * sin(2.0 * VR_PI * k * i / n);
                 mag_sum += fabs(wx);
             }
             worst = fmax(worst, fabs(ri[(size_t)k * F + f] - re) / (mag_sum + 1e-30));
@@ -373,7 +375,7 @@ static double stft_case(int n, int hop, int L, double *phase_worst)
             worst = fmax(worst, fabs(mp[(size_t)k * F + f] - mag) / (mag_sum + 1e-30));
             if (mag > 1e-2 * mag_sum) {
                 double d = fabs(mp[(size_t)(nb + k) * F + f] - atan2(im, re));
-                *phase_worst = fmax(*phase_worst, fmin(d, 2.0 * M_PI - d));
+                *phase_worst = fmax(*phase_worst, fmin(d, 2.0 * VR_PI - d));
             }
         }
     free(x); free(w); free(ri); free(mp);
@@ -388,7 +390,7 @@ static void test_stft_ref(void)
     fc_ref_hann_periodic(w, 20);
     double hw = 0.0;
     for (int i = 0; i < 20; i++)
-        hw = fmax(hw, fabs(w[i] - (0.5 - 0.5 * cos(2.0 * M_PI * i / 20))));
+        hw = fmax(hw, fabs(w[i] - (0.5 - 0.5 * cos(2.0 * VR_PI * i / 20))));
     printf("  stft: worst %.3g / %.3g of sum |w x|, phase %.3g / %.3g rad, hann %.3g\n", w1, w2,
            pw1, pw2, hw);
     ASSERT_TRUE(w1 <= 1e-7 && w2 <= 1e-7 && pw1 <= 1e-5 && pw2 <= 1e-5 && hw <= 6e-8);
@@ -419,8 +421,8 @@ static double istft_case(int n, int hop, int F, float mag_max, float clamp)
         for (int i = 0; i < n; i++) {
             double acc = 0.0;
             for (int k = 0; k < n; k++)
-                acc += re[k] * cos(2.0 * M_PI * k * i / n) - im[k] * sin(2.0 * M_PI * k * i / n);
-            double wv = 0.5 - 0.5 * cos(2.0 * M_PI * i / n);
+                acc += re[k] * cos(2.0 * VR_PI * k * i / n) - im[k] * sin(2.0 * VR_PI * k * i / n);
+            double wv = 0.5 - 0.5 * cos(2.0 * VR_PI * i / n);
             ybuf[f * hop + i] += acc / n * wv;
             env[f * hop + i] += wv * wv;
         }
