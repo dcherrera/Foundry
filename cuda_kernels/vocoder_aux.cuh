@@ -1,7 +1,11 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
 /* Copyright (C) 2026 David (Corey) Herrera */
-/*
- * vocoder_aux.cuh — the remaining ops of a vocoder op table (vocoder_ops.cu): a generic
+/**
+ * @file   vocoder_aux.cuh
+ * @status complete
+ * @issues None
+ * @todo   None
+ * @brief  the remaining ops of a vocoder op table (vocoder_ops.cu): a generic
  * activation, y = a x + b z, channel-first LayerNorm, instance norm with per-row gamma / beta,
  * a batched transpose, reflection padding and nearest upsampling along time
  *
@@ -31,7 +35,7 @@ __global__ void fc_voc_act(const float *x, float *y, int n, int act, float param
     switch (act) {
     case FC_VA_LEAKY_RELU: r = v > 0.0f ? v : __fmul_rn(v, param); break;
     case FC_VA_RELU: r = v > 0.0f ? v : 0.0f; break;
-    case FC_VA_TANH: r = fc_em_tanhf(v); break;
+    case FC_VA_TANH: r = fc_vm_tanhf(v); break;
     case FC_VA_SIGMOID: r = fc_vm_sigmoidf(v); break;
     case FC_VA_MISH: r = fc_vm_mishf(v); break;
     case FC_VA_GELU_ERF: r = fc_em_gelu_erf(v); break;
