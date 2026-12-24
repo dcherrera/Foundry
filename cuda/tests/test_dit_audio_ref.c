@@ -262,7 +262,7 @@ static void test_f16_all_patterns(void)
             continue;
         }
         want = e == 0 ? sign * ldexp((double)m, -24) : sign * ldexp((double)(1024 + m), e - 25);
-        if ((double)got != want || signbit(got) != (sign < 0))
+        if ((double)got != want || (signbit(got) != 0) != (sign < 0))
             bad++;
     }
     if (bad)
