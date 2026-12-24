@@ -11,6 +11,9 @@
  * Environment: FT_TT_TENSIX_INDEX (the core), FT_TT_FIRMWARE_DIR (the program directory's fw_*.elf).
  * Usage: FT_TT_FIRMWARE_DIR=<prog>/ikres FT_TT_TENSIX_INDEX=76 ./build-ikres-card/test_ikres_card <prog>/ikres
  *   FT_TT_IKRES_MODEL_ONLY=1: the model against fp64 alone, no card.
+ *   FT_TT_IKRES_DUMP=<file>: the card's MIX outputs to <file> (the MIX inputs are seeded alone, so a model-only run
+ *   regenerates them). FT_TT_IKRES_RANK=<file> (model only): every step-model variant (tests/ft_tt_ikres_steps_model.h)
+ *   against that dump, the share of outputs each reproduces.
  *
  * @status New 2026-12-24.
  * @issues None
@@ -38,6 +41,7 @@
 #include "ft_tt_attention_reference.h"
 #include "ft_tt_hardware_session.h"
 #include "ft_tt_ikres_model.h"
+#include "ft_tt_ikres_steps_model.h"
 #include "ft_tt_program_directory.h"
 #include "ft_tt_test_report.h"
 
@@ -86,6 +90,7 @@ static unsigned char g_cb_buffer[FT_TT_NUM_CIRCULAR_BUFFERS * FT_TT_WORDS_PER_LO
 static uint32_t g_done;
 static uint16_t g_self_x, g_self_y;
 static bool g_model_only;
+static FILE *g_dump, *g_rank;
 
 static float g_vec[NVEC][E];
 static uint16_t g_vec_tiles[VT * TILE_ELEMENTS];
@@ -432,6 +437,46 @@ static void mix_reference(const uint32_t *rows, uint32_t nr, uint32_t nq, const 
     }
 }
 
+/* ===== the localiser: step-model variants against a card dump ========================== */
+
+static void rank_case(const char *label, const float *const *rp, uint32_t nr, uint32_t nq, const float *gamma,
+                      float eps, const float *card)
+{
+    static const ft_iks_rule rules[] = {{FT_IKS_GRID, 11}, {FT_IKS_GRID, 12}, {FT_IKS_GRID, 13}, {FT_IKS_GRID, 14},
+                                        {FT_IKS_GRID, 16}, {FT_IKS_GRID_TRUNC, 12}, {FT_IKS_SEQ, 11},
+                                        {FT_IKS_SEQ, 12}};
+    static const char *const rule_name[] = {"grid11", "grid12", "grid13", "grid14", "grid16", "trunc12", "seq11",
+                                            "seq12"};
+    static const unsigned steps[] = {FT_IKS_S1, FT_IKS_S6, FT_IKS_S7, FT_IKS_S9, FT_IKS_ALL};
+    static const char *const step_name[] = {"s1", "s6", "s7", "s9", "all"};
+    static float v[4u * E];
+    const int kind = getenv("FT_TT_IKRES_NEW") ? FT_IKS_KIND_NEW : FT_IKS_KIND_OLD;
+
+    printf("      RANK %s (%s kernel)\n", label, kind == FT_IKS_KIND_NEW ? "build-15" : "build-14");
+    for (int rs = 0; rs < 2; rs++) {
+        const ft_iks_config cfg = {{FT_IKS_EXACT, 24}, 0u, kind, rs};
+        size_t same = 0;
+
+        ft_iks_mix(&cfg, rp, (int)nr, g_q, (int)nq, (int)E, gamma, eps, v);
+        for (uint32_t j = 0; j < nq * E; j++)
+            same += v[j] == card[j];
+        printf("        exact, %-11s %6.2f%%\n", rs ? "sfpu rsqrt" : "libm rsqrt", 100.0 * (double)same / (nq * E));
+    }
+    for (size_t k = 0; k < sizeof(rules) / sizeof(rules[0]); k++) {
+        printf("        %-8s", rule_name[k]);
+        for (size_t st = 0; st < sizeof(steps) / sizeof(steps[0]); st++) {
+            const ft_iks_config cfg = {rules[k], steps[st], kind, 1};
+            size_t same = 0;
+
+            ft_iks_mix(&cfg, rp, (int)nr, g_q, (int)nq, (int)E, gamma, eps, v);
+            for (uint32_t j = 0; j < nq * E; j++)
+                same += v[j] == card[j];
+            printf("  %s %6.2f%%", step_name[st], 100.0 * (double)same / (nq * E));
+        }
+        printf("\n");
+    }
+}
+
 static void mix_case(const ft_tt_hardware_session *s, const char *label, uint32_t nr, uint32_t nq, int norm,
                      uint32_t red)
 {
@@ -474,9 +519,25 @@ static void mix_case(const ft_tt_hardware_session *s, const char *label, uint32_
                 got[j * E + i] = ft_float_from_bf16(g_strip[(i / TILE_DIM) * TILE_ELEMENTS +
                                                             ft_tt_tile_face_index(0, i % TILE_DIM)]);
         }
+    } else if (g_rank && !red) {
+        uint32_t head[3];
+
+        if (fread(head, sizeof(head), 1, g_rank) != 1 || head[0] != nr || head[1] != nq || head[2] != (uint32_t)norm ||
+            fread(got, sizeof(float), nq * E, g_rank) != nq * E) {
+            ft_tt_test_check_fmt("the dump holds this case", false, "%s", label);
+            return;
+        }
     } else {
         memcpy(got, mod, nq * E * sizeof(float));
     }
+    if (g_dump && !red && rc == FT_TT_OK) {
+        const uint32_t head[3] = {nr, nq, (uint32_t)norm};
+
+        (void)fwrite(head, sizeof(head), 1, g_dump);
+        (void)fwrite(got, sizeof(float), nq * E, g_dump);
+    }
+    if (g_rank && !red)
+        rank_case(label, rp, nr, nq, norm ? g_gamma : NULL, eps, got);
     for (uint32_t j = 0; j < nq * E; j++) {
         const double a = fabs((double)got[j] - ref[j]) / (1.0 + fabs((double)ref[j]));
 
@@ -549,6 +610,7 @@ static void run_all(const ft_tt_hardware_session *s)
         add_case(s);
     }
     ft_tt_test_step("MIX: against fp64 and the model (tests/ft_tt_ikres_model.h)");
+    g_seed = 4242u; /* the MIX inputs alone: a model-only run (FT_TT_IKRES_RANK) regenerates the card's */
     for (uint32_t v = 0; v < NVEC; v++) { /* pool vectors at the stream's scales */
         const float sc = 0.5f + 10.0f * (float)(v % 5u);
 
@@ -577,7 +639,14 @@ int main(int argc, char **argv)
     int rc;
 
     ft_tt_test_step("ikres — the Inkling residual stream ON THE CARD, E = %u", E);
-    if (getenv("FT_TT_IKRES_MODEL_ONLY")) {
+    if (getenv("FT_TT_IKRES_DUMP"))
+        g_dump = fopen(getenv("FT_TT_IKRES_DUMP"), "wb");
+    if (getenv("FT_TT_IKRES_RANK")) {
+        g_rank = fopen(getenv("FT_TT_IKRES_RANK"), "rb");
+        if (!g_rank)
+            return 1;
+    }
+    if (getenv("FT_TT_IKRES_MODEL_ONLY") || g_rank) {
         g_model_only = true;
         memset(&session, 0, sizeof(session));
         run_all(&session);
@@ -635,5 +704,7 @@ release_program:
 release:
     ft_tt_firmware_set_release(&firmware);
     ft_tt_hardware_session_close(&session);
+    if (g_dump)
+        (void)fclose(g_dump);
     return ft_tt_test_finish();
 }
