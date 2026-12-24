@@ -209,9 +209,8 @@ static void test_rope3(int T, int timing)
     free(pos), free(ct), free(st), free(x), free(r);
 }
 
-static void test_group_norm(int C, int H, int W, int timing)
+static void test_group_norm(int C, int H, int W, int G, int timing)
 {
-    const int G = 32;
     int HW = H * W;
     size_t n = (size_t)C * HW;
     float *x = host_rand(n, -2, 3), *gm = host_rand(C, 0.5f, 1.5f), *bt = host_rand(C, -0.5f, 0.5f);
@@ -222,7 +221,7 @@ static void test_group_norm(int C, int H, int W, int timing)
     for (int silu = 0; silu <= 1; silu++) {
         fc_ref_group_norm(x, gm, bt, r, C, HW, G, 1e-6f, silu);
         fc_group_norm_ctx(g_ctx, bx, bg, bb, by, C, HW, G, 1e-6f, silu, scr);
-        snprintf(nm, sizeof nm, "group_norm silu=%d %dx%dx%d", silu, C, H, W);
+        snprintf(nm, sizeof nm, "group_norm silu=%d %dx%dx%d G=%d", silu, C, H, W, G);
         expect_same(nm, by, r, n);
     }
     if (timing) {
@@ -286,10 +285,14 @@ int main(int argc, char **argv)
         return 1;
     }
     setvbuf(stdout, NULL, _IOLBF, 0);
-    if (quick) {   /* the red builds: each red is a local math change, any shape shows it */
+    /* quick: the red builds. Each red is a local math change; random data shows most at any
+     * shape, but the unfused GroupNorm variance changes the output of only ~2 groups in 32,
+     * so its case has one group per channel (512 groups: 27-46 of them differ, 20 seeds). */
+    if (quick) {
         test_rows(64, 0);
         test_rope3(64, 0);
-        test_group_norm(64, 64, 64, 0);
+        test_group_norm(64, 64, 64, 32, 0);
+        test_group_norm(512, 32, 32, 512, 0);
         test_upsample(64, 16, 16, 0);
     } else {
         const int Ts[3] = { 1280, 2560, 4352 };
@@ -299,10 +302,11 @@ int main(int argc, char **argv)
         }
         /* decoder levels at 1024^2 (latent 128^2): 512 @ 128^2 / 256^2 / 512^2,
          * 256 @ 512^2, 128 @ 1024^2; upsample 512 @ 128, 256; 256 @ 512 */
-        test_group_norm(512, 128, 128, 1);
-        test_group_norm(512, 256, 256, 1);
-        test_group_norm(256, 512, 512, 1);
-        test_group_norm(128, 1024, 1024, 1);
+        test_group_norm(512, 128, 128, 32, 1);
+        test_group_norm(512, 256, 256, 32, 1);
+        test_group_norm(256, 512, 512, 32, 1);
+        test_group_norm(128, 1024, 1024, 32, 1);
+        test_group_norm(512, 32, 32, 512, 0);   /* the red builds' case */
         test_upsample(512, 128, 128, 1);
         test_upsample(512, 256, 256, 1);
         test_upsample(256, 512, 512, 1);
