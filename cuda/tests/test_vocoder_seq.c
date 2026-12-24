@@ -33,7 +33,7 @@ static size_t lstm_case(int Cin, int T, int H, int ndir, const char *timing_name
     float *b_ih = rnd_array((size_t)ndir * G, 0.0f, 0.1f), *b_hh = rnd_array((size_t)ndir * G, 0.0f, 0.1f);
     float *w_hh = rnd_array((size_t)ndir * G * H, 0.0f, 0.06f);
     float *gx = malloc((size_t)ndir * G * T * 4), *ref = malloc((size_t)ndir * H * T * 4);
-    fc_conv1d_shape cs = { 1, Cin, G, T, T, 1, 1, 1, 1, 0 };
+    fc_voc_conv1d_shape cs = { 1, Cin, G, T, T, 1, 1, 1, 1, 0 };
     for (int d = 0; d < ndir; d++)
         fc_ref_conv1d(x, w_ih + (size_t)d * G * Cin, b_ih + (size_t)d * G, NULL,
                       gx + (size_t)d * G * T, &cs);

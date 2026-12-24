@@ -29,11 +29,11 @@ int fc_vocoder_available_ctx(fc_cuda_ctx *ctx);
 #define FC_CONV_TILED 1
 #define FC_CONV_DIRECT 2
 int fc_conv1d_ctx(fc_cuda_ctx *ctx, fc_buffer *x, fc_buffer *w, fc_buffer *bias,
-                  fc_buffer *res, fc_buffer *y, const fc_conv1d_shape *s);
+                  fc_buffer *res, fc_buffer *y, const fc_voc_conv1d_shape *s);
 int fc_conv1d_path_ctx(fc_cuda_ctx *ctx, fc_buffer *x, fc_buffer *w, fc_buffer *bias,
-                       fc_buffer *res, fc_buffer *y, const fc_conv1d_shape *s, int path);
+                       fc_buffer *res, fc_buffer *y, const fc_voc_conv1d_shape *s, int path);
 int fc_conv_transpose1d_ctx(fc_cuda_ctx *ctx, fc_buffer *x, fc_buffer *w, fc_buffer *bias,
-                            fc_buffer *res, fc_buffer *y, const fc_conv1d_shape *s);
+                            fc_buffer *res, fc_buffer *y, const fc_voc_conv1d_shape *s);
 
 /* Instance norm over T of x [B][C][T] + optional norm affine (in_w, in_b [C], both or
  * neither) + optional AdaIN from style [B][style_ld] (gamma = cols [0, C), beta = [C, 2C))

@@ -26,7 +26,7 @@
 /* Run one conv shape on the GPU and compare with the reference (computed once): conv1d by
  * both paths (the tiled one only when its chunk fits, groups 1), else the transposed conv.
  * with_res adds a residual input. Times the first path. */
-static size_t conv_case(const fc_conv1d_shape *s, int transpose, int with_res,
+static size_t conv_case(const fc_voc_conv1d_shape *s, int transpose, int with_res,
                         const char *timing_name, double audio_s)
 {
     int cin_g = s->Cin / s->groups, cout_g = s->Cout / s->groups;
@@ -69,13 +69,13 @@ static size_t conv_case(const fc_conv1d_shape *s, int transpose, int with_res,
 static void test_conv1d(void)
 {
     /* B, Cin, Cout, T_in, T_out, K, stride, dil, groups, pad_left */
-    const fc_conv1d_shape dec = { 1, 1090, 1024, 200, 200, 3, 1, 1, 1, 1 };       /* 2.5 s decoder */
-    const fc_conv1d_shape g1 = { 1, 256, 256, 800, 800, 11, 1, 5, 1, 25 };        /* 1 s, stage 1 */
-    const fc_conv1d_shape g2 = { 1, 128, 128, 4800, 4800, 7, 1, 3, 1, 9 };        /* 1 s, stage 2 */
-    const fc_conv1d_shape noise = { 1, 22, 256, 4801, 800, 12, 6, 1, 1, 3 };      /* noise conv */
-    const fc_conv1d_shape post = { 1, 128, 22, 4801, 4801, 7, 1, 1, 1, 3 };       /* conv_post */
-    const fc_conv1d_shape causal = { 2, 256, 256, 333, 333, 3, 1, 1, 1, 2 };      /* CFM, CFG batch */
-    const fc_conv1d_shape fsmn = { 1, 1280, 1280, 250, 250, 31, 1, 1, 1280, 15 }; /* depthwise */
+    const fc_voc_conv1d_shape dec = { 1, 1090, 1024, 200, 200, 3, 1, 1, 1, 1 };       /* 2.5 s decoder */
+    const fc_voc_conv1d_shape g1 = { 1, 256, 256, 800, 800, 11, 1, 5, 1, 25 };        /* 1 s, stage 1 */
+    const fc_voc_conv1d_shape g2 = { 1, 128, 128, 4800, 4800, 7, 1, 3, 1, 9 };        /* 1 s, stage 2 */
+    const fc_voc_conv1d_shape noise = { 1, 22, 256, 4801, 800, 12, 6, 1, 1, 3 };      /* noise conv */
+    const fc_voc_conv1d_shape post = { 1, 128, 22, 4801, 4801, 7, 1, 1, 1, 3 };       /* conv_post */
+    const fc_voc_conv1d_shape causal = { 2, 256, 256, 333, 333, 3, 1, 1, 1, 2 };      /* CFM, CFG batch */
+    const fc_voc_conv1d_shape fsmn = { 1, 1280, 1280, 250, 250, 31, 1, 1, 1280, 15 }; /* depthwise */
     ASSERT_TRUE(conv_case(&dec, 0, 0, "conv_dec_1090_1024_k3", 2.5) == 0);
     ASSERT_TRUE(conv_case(&g1, 0, 1, "conv_gen1_256_k11_d5", 1.0) == 0);
     ASSERT_TRUE(conv_case(&g2, 0, 1, "conv_gen2_128_k7_d3", 1.0) == 0);
@@ -87,13 +87,13 @@ static void test_conv1d(void)
 
 static void test_conv_transpose1d(void)
 {
-    const fc_conv1d_shape ups0 = { 1, 512, 256, 80, 800, 20, 10, 1, 1, 5 };    /* Kokoro, 1 s */
-    const fc_conv1d_shape ups1 = { 1, 256, 128, 800, 4800, 12, 6, 1, 1, 3 };
-    const fc_conv1d_shape dw2 = { 1, 512, 512, 100, 200, 3, 2, 1, 512, 1 };    /* output_padding 1 */
-    const fc_conv1d_shape h8 = { 1, 512, 256, 50, 400, 16, 8, 1, 1, 4 };       /* HiFT */
-    const fc_conv1d_shape h5 = { 1, 256, 128, 400, 2000, 11, 5, 1, 1, 3 };
-    const fc_conv1d_shape h3 = { 1, 128, 64, 2000, 6000, 7, 3, 1, 1, 2 };
-    const fc_conv1d_shape dil = { 2, 16, 24, 37, 150, 5, 3, 2, 1, 4 };          /* dilated path */
+    const fc_voc_conv1d_shape ups0 = { 1, 512, 256, 80, 800, 20, 10, 1, 1, 5 };    /* Kokoro, 1 s */
+    const fc_voc_conv1d_shape ups1 = { 1, 256, 128, 800, 4800, 12, 6, 1, 1, 3 };
+    const fc_voc_conv1d_shape dw2 = { 1, 512, 512, 100, 200, 3, 2, 1, 512, 1 };    /* output_padding 1 */
+    const fc_voc_conv1d_shape h8 = { 1, 512, 256, 50, 400, 16, 8, 1, 1, 4 };       /* HiFT */
+    const fc_voc_conv1d_shape h5 = { 1, 256, 128, 400, 2000, 11, 5, 1, 1, 3 };
+    const fc_voc_conv1d_shape h3 = { 1, 128, 64, 2000, 6000, 7, 3, 1, 1, 2 };
+    const fc_voc_conv1d_shape dil = { 2, 16, 24, 37, 150, 5, 3, 2, 1, 4 };          /* dilated path */
     ASSERT_TRUE(conv_case(&ups0, 1, 0, "convt_ups0_k20_s10", 1.0) == 0);
     ASSERT_TRUE(conv_case(&ups1, 1, 0, "convt_ups1_k12_s6", 1.0) == 0);
     ASSERT_TRUE(conv_case(&dw2, 1, 1, NULL, 0) == 0);
@@ -222,7 +222,7 @@ static void test_cfg_combine(void)
 static void test_refusals(void)
 {
     fc_buffer *a = upload(NULL, 4096), *b = upload(NULL, 4096);
-    fc_conv1d_shape s = { 1, 4, 4, 16, 16, 3, 1, 1, 1, 1 };
+    fc_voc_conv1d_shape s = { 1, 4, 4, 16, 16, 3, 1, 1, 1, 1 };
     ASSERT_TRUE(fc_conv1d_ctx(g_ctx, a, b, NULL, NULL, a, &s) == -1);   /* y aliases x */
     s.groups = 3;
     ASSERT_TRUE(fc_conv1d_ctx(g_ctx, a, b, NULL, NULL, b, &s) == -1);   /* Cin % groups */

@@ -40,7 +40,7 @@ static float conv_epilogue(float acc, const float *bias, const float *res, int c
 }
 
 void fc_ref_conv1d(const float *x, const float *w, const float *bias, const float *res,
-                   float *y, const fc_conv1d_shape *s)
+                   float *y, const fc_voc_conv1d_shape *s)
 {
     int cin_g = s->Cin / s->groups, cout_g = s->Cout / s->groups;
     for (int b = 0; b < s->B; b++)
@@ -64,7 +64,7 @@ void fc_ref_conv1d(const float *x, const float *w, const float *bias, const floa
 }
 
 void fc_ref_conv_transpose1d(const float *x, const float *w, const float *bias,
-                             const float *res, float *y, const fc_conv1d_shape *s)
+                             const float *res, float *y, const fc_voc_conv1d_shape *s)
 {
     int cin_g = s->Cin / s->groups, cout_g = s->Cout / s->groups;
     for (int b = 0; b < s->B; b++)

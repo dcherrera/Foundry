@@ -27,11 +27,11 @@
 /* acc = 0; for ci ascending, k ascending: acc = fmaf(w, x_or_0, acc); y = (acc + bias) + res.
  * bias and res may be NULL (res: [B][Cout][T_out], added after the bias). */
 void fc_ref_conv1d(const float *x, const float *w, const float *bias, const float *res,
-                   float *y, const fc_conv1d_shape *s);
+                   float *y, const fc_voc_conv1d_shape *s);
 
 /* Same order over the valid (ci, k) taps only (ci ascending, k ascending). */
 void fc_ref_conv_transpose1d(const float *x, const float *w, const float *bias,
-                             const float *res, float *y, const fc_conv1d_shape *s);
+                             const float *res, float *y, const fc_voc_conv1d_shape *s);
 
 /* Instance norm over T per (b, c) row (biased variance; the LayerNorm block order of
  * cuda_kernels/vocoder_instance_norm.cuh), then the optional affine of the norm itself

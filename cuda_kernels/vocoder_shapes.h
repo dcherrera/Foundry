@@ -25,7 +25,7 @@ typedef struct {
     int B, Cin, Cout, T_in, T_out;
     int K, stride, dilation, groups;
     int pad_left;
-} fc_conv1d_shape;
+} fc_voc_conv1d_shape;
 
 /* Activation fused after instance_norm_adain. */
 #define FC_VOC_ACT_NONE 0

@@ -93,7 +93,7 @@ static CUdeviceptr fc_voc_ptr(fc_buffer *b) { return b ? b->dptr : 0; }
 static int fc_voc_fits(fc_buffer *b, size_t n_floats) { return !b || b->size >= n_floats * 4; }
 
 static int fc_voc_conv_args_ok(fc_cuda_ctx *ctx, fc_buffer *x, fc_buffer *w, fc_buffer *bias,
-                               fc_buffer *res, fc_buffer *y, const fc_conv1d_shape *s,
+                               fc_buffer *res, fc_buffer *y, const fc_voc_conv1d_shape *s,
                                int transpose)
 {
     if (!fc_vocoder_available_ctx(ctx) || !x || !w || !y || !s || x == y || s->B <= 0 ||
@@ -110,7 +110,7 @@ static int fc_voc_conv_args_ok(fc_cuda_ctx *ctx, fc_buffer *x, fc_buffer *w, fc_
 }
 
 /* The tiled conv's input-channel chunk for s, 0 when even one channel does not fit. */
-static int fc_voc_conv_chunk(const fc_conv1d_shape *s)
+static int fc_voc_conv_chunk(const fc_voc_conv1d_shape *s)
 {
     size_t span = (size_t)(FC_VOC_CONV_T_TILE - 1) * s->stride + (size_t)(s->K - 1) * s->dilation + 1;
     size_t per_ci = (span + (size_t)FC_VOC_CONV_CO_TILE * s->K) * sizeof(float);
@@ -121,7 +121,7 @@ static int fc_voc_conv_chunk(const fc_conv1d_shape *s)
 }
 
 int fc_conv1d_path_ctx(fc_cuda_ctx *ctx, fc_buffer *x, fc_buffer *w, fc_buffer *bias,
-                       fc_buffer *res, fc_buffer *y, const fc_conv1d_shape *s, int path)
+                       fc_buffer *res, fc_buffer *y, const fc_voc_conv1d_shape *s, int path)
 {
     if (!fc_voc_conv_args_ok(ctx, x, w, bias, res, y, s, 0))
         return fc_voc_refuse("conv1d");
@@ -151,13 +151,13 @@ int fc_conv1d_path_ctx(fc_cuda_ctx *ctx, fc_buffer *x, fc_buffer *w, fc_buffer *
 }
 
 int fc_conv1d_ctx(fc_cuda_ctx *ctx, fc_buffer *x, fc_buffer *w, fc_buffer *bias,
-                  fc_buffer *res, fc_buffer *y, const fc_conv1d_shape *s)
+                  fc_buffer *res, fc_buffer *y, const fc_voc_conv1d_shape *s)
 {
     return fc_conv1d_path_ctx(ctx, x, w, bias, res, y, s, FC_CONV_AUTO);
 }
 
 int fc_conv_transpose1d_ctx(fc_cuda_ctx *ctx, fc_buffer *x, fc_buffer *w, fc_buffer *bias,
-                            fc_buffer *res, fc_buffer *y, const fc_conv1d_shape *s)
+                            fc_buffer *res, fc_buffer *y, const fc_voc_conv1d_shape *s)
 {
     if (!fc_voc_conv_args_ok(ctx, x, w, bias, res, y, s, 1))
         return fc_voc_refuse("conv_transpose1d");

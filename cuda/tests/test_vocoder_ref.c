@@ -62,7 +62,7 @@ static double worst_rel(const float *got, const double *want, const double *scal
 
 /* ---- conv1d / conv_transpose1d ---- */
 
-static double conv_case(const fc_conv1d_shape *s, int transpose)
+static double conv_case(const fc_voc_conv1d_shape *s, int transpose)
 {
     int cin_g = s->Cin / s->groups, cout_g = s->Cout / s->groups;
     size_t nx = (size_t)s->B * s->Cin * s->T_in, ny = (size_t)s->B * s->Cout * s->T_out;
@@ -114,7 +114,7 @@ static double conv_case(const fc_conv1d_shape *s, int transpose)
 static void test_conv1d_ref(void)
 {
     /* B, Cin, Cout, T_in, T_out, K, stride, dil, groups, pad_left */
-    const fc_conv1d_shape cases[] = {
+    const fc_voc_conv1d_shape cases[] = {
         { 1, 64, 48, 200, 200, 7, 1, 3, 1, 9 },       /* dilated resblock conv, same padding */
         { 2, 22, 32, 301, 50, 12, 6, 1, 1, 3 },       /* Kokoro noise conv, stride 6 */
         { 1, 32, 32, 90, 90, 31, 1, 1, 32, 15 },      /* depthwise FSMN memory */
@@ -129,7 +129,7 @@ static void test_conv1d_ref(void)
 
 static void test_conv_transpose1d_ref(void)
 {
-    const fc_conv1d_shape cases[] = {
+    const fc_voc_conv1d_shape cases[] = {
         { 1, 64, 32, 30, 300, 20, 10, 1, 1, 5 },      /* Kokoro generator ups[0] */
         { 1, 32, 16, 50, 300, 12, 6, 1, 1, 3 },       /* ups[1] */
         { 1, 24, 24, 40, 80, 3, 2, 1, 24, 1 },        /* depthwise x2 upsample, output_padding 1 */
