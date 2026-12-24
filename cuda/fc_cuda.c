@@ -720,7 +720,7 @@ struct fc_cuda_ctx {
     /* Audio DiT / 1-D VAE (dit_audio.ptx, fc_cuda_dit_audio.c); NULL on an older PTX header. */
     CUfunction kern_da_im2col, kern_da_col2im, kern_da_fsq, kern_da_f16;
     /* Vocoder (vocoder_ops.ptx, fc_cuda_vocoder.c FC_VK_*); NULL on an older PTX header. */
-#define FC_VOC_N_KERNELS 16
+#define FC_VOC_N_KERNELS 24
     CUfunction kern_voc[FC_VOC_N_KERNELS];
 
     /* Lazily-allocated device scratch for fc_topk_logits_slots_ctx: the

@@ -220,7 +220,7 @@ static void test_lstm_ref(void)
     float *gx = rnd_array((size_t)2 * G * T, 0.0f, 1.0f);
     float *w = rnd_array((size_t)2 * G * H, 0.0f, 0.06f), *bh = rnd_array((size_t)2 * G, 0.0f, 0.1f);
     float *y = malloc((size_t)2 * H * T * sizeof(float));
-    fc_lstm_shape s = { T, H, 2, (long long)G * T, T, 1, T, 1 };   /* gx, y channel-first */
+    fc_lstm_shape s = { T, H, 2, (long long)G * T, T, 1, T, 1, 0 };   /* gx, y channel-first */
     fc_ref_lstm_seq(gx, w, bh, y, &s);
     double *h = malloc((size_t)H * 8), *c = malloc((size_t)H * 8), *g = malloc((size_t)G * 8);
     double worst = 0.0;
