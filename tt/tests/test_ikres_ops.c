@@ -1,0 +1,83 @@
+/* SPDX-License-Identifier: AGPL-3.0-or-later */
+/* Copyright (C) 2026 David (Corey) Herrera */
+/**
+ * @file test_ikres_ops.c
+ * @brief Off-hardware: the ikres host half (ft_tt_op_ikres.h) against its device half (resident_ikres_protocol.h): the
+ *   words decode to what was encoded, a refused shape is refused, a pool vector round-trips exactly, the queries and
+ *   gamma land where the reader reads them, the circular buffers fit the arena at Inkling's width.
+ * @status New 2026-12-24.
+ * @issues None
+ * @todo None
+ */
+#include <math.h>
+#include <stdio.h>
+#include <string.h>
+
+#include "../convert/ft_float_convert.h"
+#include "../ft_tt_op_ikres.h"
+#include "../ft_tt_op_l1_layout.h"
+#include "../ft_tt_tilize.h"
+#include "../kernels/resident_ikres_protocol.h"
+#include "ft_tt_test_report.h"
+
+#define T 72u
+#define E (T * 32u)
+
+static uint16_t g_tiles[3u * T * 1024u];
+static float g_x[2u * E], g_y[E];
+static unsigned char g_cb[FT_TT_NUM_CIRCULAR_BUFFERS * FT_TT_WORDS_PER_LOCAL_CB_CONFIG * 4];
+
+int main(void)
+{
+    ft_tt_op_ikres_common c;
+    ft_tt_op_operand a = {3, 4, 0x1000u, 2048u}, b = {5, 6, 0x2000u, 2048u}, h = {7, 8, 0x3000u, 2048u};
+    uint32_t w[FT_TT_OP_IKRES_WORDS], rows[7] = {9, 1, 2, 3, 4, 5, 255};
+    const uint32_t order[3] = {2, 0, 1}, bad[3] = {0, 0, 1};
+    ft_tt_launch_cb_entry placed[FT_TT_OP_IKRES_CB_COUNT];
+    ft_tt_op_ikres_residency r = {T};
+    fir_shape s;
+    uint64_t mask = 0;
+    size_t wrong = 0;
+
+    ft_tt_test_step("ikres words, layouts and circular buffers");
+    memset(&c, 0, sizeof(c));
+    c.strip_tiles = T;
+    c.constants = a;
+    c.pool = b;
+    c.self_x = 11, c.self_y = 12;
+    ft_tt_test_check("CONV words encode", ft_tt_op_ikres_conv_words(&c, 3, 4, 1, &a, &b, &h, order, w) == FT_TT_OK, "");
+    s = fir_decode(w);
+    ft_tt_test_check_fmt("CONV decodes", s.mode == kIrModeConv && s.flags == kIrFlagResidual && s.strip_tiles == T &&
+                                             s.dense_tiles == 3u && s.self_x == 11u && s.self_y == 12u &&
+                                             fir_shape_is_valid(&s) && (w[kIrRows] & 0xFFu) == 3u &&
+                                             ((w[kIrRows] >> 8) & 0xFFu) == 4u && (w[kIrOrder] & 0xFFu) == 2u,
+                         "mode %u flags %u", s.mode, s.flags);
+    ft_tt_test_check("a repeated history row is refused", ft_tt_op_ikres_conv_words(&c, 3, 4, 1, &a, &b, &h, bad, w) == FT_TT_EINVAL, "");
+    ft_tt_test_check("MIX words encode", ft_tt_op_ikres_mix_words(&c, rows, 7, 3, &a, &h, &b, T * 2048u, w) == FT_TT_OK, "");
+    s = fir_decode(w);
+    ft_tt_test_check_fmt("MIX decodes", s.mode == kIrModeMix && s.flags == kIrFlagNorm && s.nq == 3u && s.nr == 7u &&
+                                            fir_shape_is_valid(&s) && fir_row(w, 0) == 9u && fir_row(w, 4) == 4u &&
+                                            fir_row(w, 6) == 255u,
+                         "nq %u nr %u", s.nq, s.nr);
+    ft_tt_test_check("nine rows are refused", ft_tt_op_ikres_mix_words(&c, rows, 9, 1, &a, NULL, &b, 0, w) == FT_TT_EINVAL, "");
+    ft_tt_test_check("outputs closer than a strip are refused", ft_tt_op_ikres_mix_words(&c, rows, 2, 2, &a, NULL, &b, 2048u, w) == FT_TT_EINVAL, "");
+    for (uint32_t i = 0; i < 2u * E; i++)
+        g_x[i] = ldexpf((float)((i * 2654435761u) % 1000003u) / 1000003.0f - 0.5f, (int)(i % 40u) - 20);
+    ft_tt_op_ikres_build_vector(g_x, T, g_tiles);
+    ft_tt_op_ikres_read_vector(g_tiles, T, g_y);
+    for (uint32_t i = 0; i < E; i++)
+        wrong += memcmp(&g_x[i], &g_y[i], sizeof(float)) != 0;
+    ft_tt_test_check_fmt("a pool vector round-trips exactly", wrong == 0u, "%zu of %u differ", wrong, E);
+    ft_tt_test_check("value 1000 is dense tile 0 row 31 column 8", g_tiles[ft_tt_tile_face_index(31, 8)] == ft_bf16_from_float(g_x[1000]), "");
+    ft_tt_op_ikres_build_queries(g_x, 2, T, g_tiles);
+    ft_tt_test_check("query 1's value 33 is tile 1 row 1 column 1, its lo at tile T + 1", g_tiles[1024u + ft_tt_tile_face_index(1, 1)] == ft_bf16_from_float(g_x[E + 33u]) &&
+                         ft_float_from_bf16(g_tiles[1024u + ft_tt_tile_face_index(1, 1)]) +
+                                 ft_float_from_bf16(g_tiles[(T + 1u) * 1024u + ft_tt_tile_face_index(1, 1)]) !=
+                             0.0f, "");
+    ft_tt_test_check_fmt("the circular buffers fit the arena",
+                         ft_tt_op_ikres_place_cbs(&r, placed, g_cb, sizeof(g_cb), &mask) == FT_TT_OK &&
+                             ft_tt_op_ikres_l1_bytes(&r) <= (size_t)(FT_TT_OP_CB_ARENA_END - FT_TT_OP_CB_ARENA_BASE),
+                         "%zu bytes of %u", ft_tt_op_ikres_l1_bytes(&r),
+                         (unsigned)(FT_TT_OP_CB_ARENA_END - FT_TT_OP_CB_ARENA_BASE));
+    return ft_tt_test_finish();
+}
