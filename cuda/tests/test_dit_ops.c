@@ -12,11 +12,12 @@
  * channels x resolutions up to 128 x 1024^2, im2col for 3x3 s1 and the s2 (0,1,0,1)
  * downsample. The GEMM path (Q8_0 dequant + cuBLAS) is cuda/tests/test_dit_gemm.c.
  *
- * Red proof: cuda/tests/run_dit_red.sh rebuilds dit_ops.ptx with -DFC_DIT_RED=1..8 (and
+ * Red proof: cuda/tests/run_dit_gate.sh rebuilds dit_ops.ptx with -DFC_DIT_RED=1..8 (and
  * audio_encoder.ptx with -DFC_ENC_RED=3 for im2col); each build must end "gate=FAIL".
  *
  * Build: make USE_CUDA=1 cuda/tests/test_dit_ops (no fast-math, no FMA contraction).
  * Run:   CUDA_VISIBLE_DEVICES=<die> ./cuda/tests/test_dit_ops [quick]
+ *        (quick: small shapes, for the red builds)
  * Last line: "RESULT gate=PASS|FAIL".
  */
 #define _POSIX_C_SOURCE 200809L
@@ -284,23 +285,28 @@ int main(int argc, char **argv)
         printf("RESULT gate=FAIL (no device or DiT / encoder module)\n");
         return 1;
     }
-    const int Ts[3] = { 1280, 2560, 4352 };
-    for (int i = quick ? 2 : 0; i < 3; i++) {
-        test_rows(Ts[i], 1);
-        test_rope3(Ts[i], 1);
-    }
-    /* decoder levels at 1024^2 (latent 128^2): 512 @ 128^2 / 256^2 / 512^2, 256 @ 512^2,
-     * 128 @ 1024^2; upsample 512 @ 128, 256; 256 @ 512 */
-    test_group_norm(512, 128, 128, 1);
-    if (!quick) {
+    setvbuf(stdout, NULL, _IOLBF, 0);
+    if (quick) {   /* the red builds: each red is a local math change, any shape shows it */
+        test_rows(64, 0);
+        test_rope3(64, 0);
+        test_group_norm(64, 64, 64, 0);
+        test_upsample(64, 16, 16, 0);
+    } else {
+        const int Ts[3] = { 1280, 2560, 4352 };
+        for (int i = 0; i < 3; i++) {
+            test_rows(Ts[i], 1);
+            test_rope3(Ts[i], 1);
+        }
+        /* decoder levels at 1024^2 (latent 128^2): 512 @ 128^2 / 256^2 / 512^2,
+         * 256 @ 512^2, 128 @ 1024^2; upsample 512 @ 128, 256; 256 @ 512 */
+        test_group_norm(512, 128, 128, 1);
         test_group_norm(512, 256, 256, 1);
         test_group_norm(256, 512, 512, 1);
-    }
-    test_group_norm(128, 1024, 1024, 1);
-    test_upsample(512, 128, 128, 1);
-    if (!quick)
+        test_group_norm(128, 1024, 1024, 1);
+        test_upsample(512, 128, 128, 1);
         test_upsample(512, 256, 256, 1);
-    test_upsample(256, 512, 512, 1);
+        test_upsample(256, 512, 512, 1);
+    }
     test_im2col(128, 96, 80, 1);
     test_im2col(128, 96, 80, 2);
     test_im2col(16, 128, 128, 1);

@@ -8,11 +8,12 @@
  * is what says the references compute the right thing: modulate, gated add (tanh and plain),
  * SwiGLU, RoPE (both pair layouts, the 3-axis table), GroupNorm (+ SiLU), 2x upsample and
  * Q8_0 dequant, each within a float-rounding bound of a double computation; SiLU within
- * 1 float ulp of libm; binary16 -> binary32 exact on all 65,536 codes.
+ * 1 float ulp of libm, and its fast host form (fc_ref_silu) bit-equal to it; binary16 ->
+ * binary32 exact on all 65,536 codes.
  *
  * Red proof: build with -DFC_DIT_REF_RED=N, N = 1 (RoPE called with the other pair layout),
  * 2 (GroupNorm with 16 groups for 32), 3 (gated add without tanh), 4 (Q8_0 rows read one
- * column short); each must fail.
+ * column short), or -DFC_REF_SILU_RED=1 (fc_ref_silu through a float exp); each must fail.
  *
  * Build: make test-dit-ref (compiled -fno-fast-math -ffp-contract=off).
  */
@@ -111,6 +112,27 @@ static void test_swiglu_and_silu(void)
     }
     printf("    silu: %ld points, worst %ld ulp vs libm\n", n, worst_ulp);
     ASSERT_TRUE(worst_ulp <= 1);
+
+    /* fc_ref_silu == fc_dm_silu bit for bit: a sweep, uniform draws like the kernels' tests
+     * feed (where 1 in 2^12 takes the slow path), and the edges */
+    long m = 0, differ = 0;
+    const float edges[] = { 0.0f, -0.0f, 1e-45f, -1e-45f, 1e-38f, -1e-38f, 88.7f, -88.7f,
+                            -103.9f, -104.0f, -745.5f, 3e38f, -3e38f, INFINITY, -INFINITY };
+    for (size_t i = 0; i < sizeof edges / sizeof edges[0]; i++, m++)
+        differ += float_ordinal(fc_ref_silu(edges[i])) != float_ordinal(fc_dm_silu(edges[i]));
+    for (float x = -120.0f; x <= 120.0f; x = nextafterf(x, INFINITY), m++) {
+        differ += float_ordinal(fc_ref_silu(x)) != float_ordinal(fc_dm_silu(x));
+        for (int s = 0; s < 4093 && x <= 120.0f; s++)
+            x = nextafterf(x, INFINITY);
+    }
+    for (int i = 0; i < 1 << 20; i++, m++) {
+        float x = frand(-10, 10);
+        differ += float_ordinal(fc_ref_silu(x)) != float_ordinal(fc_dm_silu(x));
+    }
+    float nan_in = nanf("");
+    differ += !isnan(fc_ref_silu(nan_in));
+    printf("    fc_ref_silu vs fc_dm_silu: %ld points, %ld differ\n", m, differ);
+    ASSERT_TRUE(differ == 0);
 
     const int rows = 9, cols = 10240, ld = 2 * cols;   /* a fused [rows][2F] gate|up buffer */
     float *ab = rand_buf((size_t)rows * ld, -8, 8), *o = malloc(sizeof(float) * rows * cols);

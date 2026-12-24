@@ -24,6 +24,25 @@
 #define FC_REF_GN_THREADS 256                    /* dit_group_norm.cuh FC_GN_THREADS */
 #define FC_REF_GN_CHUNK (FC_REF_GN_THREADS * 16) /* dit_group_norm.cuh FC_GN_CHUNK */
 
+#ifndef FC_REF_SILU_RED
+#define FC_REF_SILU_RED 0
+#endif
+
+float fc_ref_silu(float xf)
+{
+    double x = (double)xf;
+#if FC_REF_SILU_RED
+    double d = x / (1.0 + (double)expf(-xf));   /* red: a float exp, outside the margin */
+#else
+    double d = x / (1.0 + exp(-x));
+#endif
+    double m = fabs(d) * 0x1p-36;
+    float lo = (float)(d - m), hi = (float)(d + m);
+    if (lo == hi)
+        return (float)d;
+    return fc_dm_silu(xf);
+}
+
 void fc_ref_modulate_nx(const float *x, const float *scale, const float *shift, float *y,
                         int rows, int cols, int ld_x, int ld_y)
 {
@@ -54,7 +73,7 @@ void fc_ref_swiglu_nx(const float *a, const float *b, float *out, int rows, int 
     for (int r = 0; r < rows; r++)
         for (int c = 0; c < cols; c++)
             out[(size_t)r * ld_out + c] =
-                fc_dm_silu(a[(size_t)r * ld_ab + c]) * b[(size_t)r * ld_ab + c];
+                fc_ref_silu(a[(size_t)r * ld_ab + c]) * b[(size_t)r * ld_ab + c];
 }
 
 void fc_ref_upsample2x_nearest(const float *x, float *y, int C, int H, int W)
@@ -175,7 +194,7 @@ void fc_ref_group_norm(const float *x, const float *gamma, const float *beta, fl
                 size_t idx = (size_t)c * HW + i;
                 float tn = (x[idx] - mean) * inv;
                 float v = fmaf(tn, gamma[c], beta[c]);
-                y[idx] = silu ? fc_dm_silu(v) : v;
+                y[idx] = silu ? fc_ref_silu(v) : v;
             }
     }
     free(part);

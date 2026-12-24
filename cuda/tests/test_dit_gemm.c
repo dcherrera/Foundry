@@ -13,7 +13,7 @@
  * fused 20,480 x 3,840, down 3,840 x 10,240 at T = 1,280 / 2,560 / 4,352; a VAE 3x3 conv as
  * weights [128][1,152] x col [65,536][1,152].
  *
- * Red proof: cuda/tests/run_dit_red.sh (FC_DIT_RED=7 breaks the dequant). Argument "red"
+ * Red proof: cuda/tests/run_dit_gate.sh (FC_DIT_RED=7 breaks the dequant). Argument "red"
  * compares SGEMM against the double product of a weight with one entry changed; it must
  * fail.
  *
@@ -158,6 +158,7 @@ static void gemm_case(const char *name, int T, int N, int K, int timing)
 
 int main(int argc, char **argv)
 {
+    setvbuf(stdout, NULL, _IOLBF, 0);
     int quick = argc > 1 && strcmp(argv[1], "quick") == 0;
     g_red = argc > 1 && strcmp(argv[1], "red") == 0;
     g_ctx = fc_cuda_init_device(0);

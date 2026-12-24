@@ -11,7 +11,7 @@
  *
  * Target: sm_37 (K80). fp32 storage and math; dit_math.h computes in fp64.
  *
- * Red proof (cuda/tests/test_dit_ops.c, cuda/tests/run_dit_red.sh): build the PTX with
+ * Red proof (cuda/tests/test_dit_ops.c, cuda/tests/run_dit_gate.sh): build the PTX with
  * NVCCFLAGS_EXTRA=-DFC_DIT_RED=N, N = 1 (modulate without the 1 +), 2 (gate without tanh),
  * 3 (SwiGLU through the library expf), 4 (RoPE pair layout swapped), 5 (GroupNorm variance
  * unfused), 6 (upsample column rounded up), 7 (Q8_0 scale byte-swapped), 8 (GroupNorm SiLU
