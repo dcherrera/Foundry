@@ -42,6 +42,8 @@
 #define CB_STAGE ft_tensix_compile_time_arg(11)
 
 #define HALF_ROW 32u /* bytes of one row's half (16 bf16) */
+/* Progress in the status slot's state word while a descriptor runs (a stuck core says where). */
+#define IKR_MARK(ctx, n) ftq_status_set((ctx), 0x5101A000u + (n))
 
 static uint64_t at(uint32_t coord, uint32_t address)
 {
@@ -104,6 +106,7 @@ static bool write_vector(ftq_context *ctx, volatile FTQ_L1_PTR uint32_t *w, cons
     const uint32_t base = pool_vector(w, s, v);
 
     for (uint32_t d = 0; d < s->dense_tiles; d++) {
+        IKR_MARK(ctx, 0x10u + d);
         if (!ftq_cb_wait_front_stoppable(ctx, (int32_t)CB_OUT, 3, WAIT_MODE))
             return false;
         for (uint32_t p = 0; p < 3u; p++)
@@ -121,9 +124,11 @@ static bool read_stream(ftq_context *ctx, volatile FTQ_L1_PTR uint32_t *w, const
     const uint32_t vt = kIrVectorTiles(s->dense_tiles), cur = w[kIrRows] & 0xFFu, out = (w[kIrRows] >> 8) & 0xFFu;
     const bool conv = s->mode == kIrModeConv;
 
+    IKR_MARK(ctx, 1);
     if (!read_consts(ctx, w, kIrConstZero, 1u) ||
         (conv && !read_consts(ctx, w, kIrConstScalarTile(kIrScalarConv), 3u)))
         return false;
+    IKR_MARK(ctx, 2);
     if (conv) {
         const uint32_t dt = s->dense_tiles, hist = w[kIrCBase];
 
@@ -142,13 +147,16 @@ static bool read_stream(ftq_context *ctx, volatile FTQ_L1_PTR uint32_t *w, const
                             at(w[kIrCCoord], hist + fta_byte(w[kIrOrder], 0) * dt * TILE_BYTES), dt * TILE_BYTES);
         ft_tensix_noc_write_barrier();
         ft_tensix_cb_push_back(CB_X, (int32_t)dt);
+        IKR_MARK(ctx, 3);
         if (!read_pages(ctx, CB_W, w[kIrBCoord], w[kIrBBase], 12u * dt))
             return false;
     } else if (!read_pages(ctx, CB_W, w[kIrACoord], w[kIrABase], vt)) {
         return false;
     }
+    IKR_MARK(ctx, 4);
     if ((!conv || (s->flags & kIrFlagResidual)) && !read_pages(ctx, CB_CUR, w[kIrPoolCoord], pool_vector(w, s, cur), vt))
         return false;
+    IKR_MARK(ctx, 5);
     return write_vector(ctx, w, s, out);
 }
 
@@ -194,13 +202,16 @@ static bool read_mix(ftq_context *ctx, volatile FTQ_L1_PTR uint32_t *w, const fi
     const uint32_t T = s->strip_tiles;
     const bool norm = (s->flags & kIrFlagNorm) != 0u;
 
+    IKR_MARK(ctx, 0x20);
     if (!read_consts(ctx, w, kIrConstOnes, 3u) || !read_consts(ctx, w, kIrConstMask + s->nr - 1u, 1u) ||
         !read_consts(ctx, w, kIrConstScalarTile(kIrScalarInvE), 9u) ||
         (norm && !read_consts(ctx, w, kIrConstScalarTile(kIrScalarEpsNorm), 3u)))
         return false;
+    IKR_MARK(ctx, 0x21);
     if (!assemble_rows(ctx, w, s) || !read_pages(ctx, CB_Q, w[kIrACoord], w[kIrABase], 2u * T))
         return false;
     for (uint32_t t = 0; t < T; t++) {
+        IKR_MARK(ctx, 0x100u + t);
         if (norm) {
             if (!ftq_cb_reserve_back_stoppable(ctx, (int32_t)CB_G, 3, WAIT_MODE))
                 return false;

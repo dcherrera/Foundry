@@ -80,6 +80,9 @@ FTQ_STATIC_ASSERT(FT_CB_ANY_32BIT_UNPACK == 0, "ikres has only the unpack-then-d
 #define cb_o0 ft_tensix_compile_time_arg(18)
 #define cb_o1 ft_tensix_compile_time_arg(19)
 
+/* Progress in the status slot's state word while a descriptor runs (a stuck core says where). */
+#define IKR_MARK(ctx, n) ftq_status_set((ctx), 0x5101B000u + (n))
+
 /* CB_CONST's pages as resident_ikres_reader.c pushes them. */
 enum { kStreamZero = 0, kStreamConvScale = 1 };
 enum { kMixOnes = 0, kMixZero = 1, kMixIdent = 2, kMixMask = 3, kMixInvE = 4, kMixScale = 7, kMixEpsMix = 10,
@@ -254,7 +257,9 @@ static bool compute_stream(ftq_context *ctx, const fir_shape *s)
     const uint32_t dt = s->dense_tiles, vt = kIrVectorTiles(dt);
     const bool conv = s->mode == kIrModeConv, cur = !conv || (s->flags & kIrFlagResidual);
 
+    IKR_MARK(ctx, 1);
     (void)wait_front(ctx, cb_const, conv ? 4u : 1u);
+    IKR_MARK(ctx, 2);
     if (conv) {
         (void)wait_front(ctx, cb_h, 3u * dt);
         (void)wait_front(ctx, cb_x, dt);
@@ -262,9 +267,11 @@ static bool compute_stream(ftq_context *ctx, const fir_shape *s)
     } else {
         (void)wait_front(ctx, cb_w, vt);
     }
+    IKR_MARK(ctx, 3);
     if (cur)
         (void)wait_front(ctx, cb_cur, vt);
     for (uint32_t d = 0; d < dt; d++) {
+        IKR_MARK(ctx, 0x10u + d);
         begin();
         copy_init(cb_const);
         cp(cb_const, kStreamZero, 0);
@@ -292,6 +299,7 @@ static bool compute_stream(ftq_context *ctx, const fir_shape *s)
             SFPU(ft_tensix_math_ikr_add());
         }
         SFPU(ft_tensix_math_ikr_split3());
+        IKR_MARK(ctx, 0x20u + d);
         commit_same(ctx, cb_out, 3);
     }
     pop(cb_const, conv ? 4u : 1u);
@@ -328,9 +336,11 @@ static bool compute_mix(ftq_context *ctx, const fir_shape *s)
     const bool norm = (s->flags & kIrFlagNorm) != 0u;
     const uint32_t four[4] = {cb_t0, cb_t1, cb_t2, cb_t3};
 
+    IKR_MARK(ctx, 0x40);
     (void)wait_front(ctx, cb_const, norm ? 16u : 13u);
     (void)wait_front(ctx, cb_a, 2u * T);
     (void)wait_front(ctx, cb_q, 2u * T);
+    IKR_MARK(ctx, 0x41);
 
     /* 1. G (Dst 0) and D (Dst 2); G's diagonal; both split. */
     begin();
@@ -347,6 +357,7 @@ static bool compute_mix(ftq_context *ctx, const fir_shape *s)
     commit(ctx, four, 4);
     pop(cb_q, 2u * T);
 
+    IKR_MARK(ctx, 0x42);
     /* 2. inv, the diagonal broadcast down every column. */
     (void)wait_front(ctx, cb_t0, 1);
     (void)wait_front(ctx, cb_t1, 1);
@@ -378,6 +389,7 @@ static bool compute_mix(ftq_context *ctx, const fir_shape *s)
     pop(cb_t2, 1);
     pop(cb_t3, 1);
 
+    IKR_MARK(ctx, 0x44);
     /* 4. m = rowmax(S hi), column 0. */
     (void)wait_front(ctx, cb_t0, 1);
     (void)wait_front(ctx, cb_t1, 1);
@@ -413,6 +425,7 @@ static bool compute_mix(ftq_context *ctx, const fir_shape *s)
     pop(cb_t1, 1);
     pop(cb_max, 1);
 
+    IKR_MARK(ctx, 0x46);
     /* 6. C = P inv / (P . ONES). */
     (void)wait_front(ctx, cb_t2, 1);
     (void)wait_front(ctx, cb_t3, 1);
@@ -434,6 +447,7 @@ static bool compute_mix(ftq_context *ctx, const fir_shape *s)
     /* 7. O_t = C . A_t. */
     (void)wait_front(ctx, cb_c0, 1);
     (void)wait_front(ctx, cb_c1, 1);
+    IKR_MARK(ctx, 0x47);
     for (uint32_t t = 0; t < T; t++) {
         begin();
         matmul_init(cb_c0, cb_a, 0u);

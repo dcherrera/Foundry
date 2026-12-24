@@ -45,7 +45,7 @@
 #define TILE_BYTES     2048u
 #define TILE_ELEMENTS  1024u
 #define QUEUE_CAPACITY 64u
-#define RUN_TIMEOUT_MS 60000u
+#define RUN_TIMEOUT_MS 20000u
 
 #define T       72u          /* strip tiles: E = 2304 */
 #define E       (T * TILE_DIM)
@@ -223,11 +223,36 @@ static int start_residency(const ft_tt_hardware_session *session, uint16_t x, ui
     return rc != FT_TT_OK ? rc : ft_tt_launch_send_go(&session->noc, x, y);
 }
 
+/* After a descriptor did not complete: every processor's status slot (state = the kernels' IKR_MARK progress), once;
+ * every later run is refused (the core is stuck). */
+static bool g_stuck;
+
+static void dump_status(const ft_tt_hardware_session *session)
+{
+    static const char *const name[5] = {"BRISC (reader)", "NCRISC (writer)", "TRISC0 (unpack)", "TRISC1 (math)",
+                                        "TRISC2 (pack)"};
+    static const unsigned proc[5] = {FT_TT_PROC_DM0, FT_TT_PROC_DM1, FT_TT_PROC_MATH0, FT_TT_PROC_MATH1,
+                                     FT_TT_PROC_MATH2};
+
+    for (unsigned i = 0; i < 5u; i++) {
+        uint32_t f[FT_TT_QUEUE_STATUS_WORDS];
+
+        if (ft_tt_queue_read_status(&session->noc, &g_queue, proc[i], f) == FT_TT_OK)
+            printf("      STATUS %-16s state 0x%08X cursor %u heartbeat %u error %u opcode %u spins %u\n", name[i],
+                   f[FT_TT_QUEUE_STATUS_STATE], f[FT_TT_QUEUE_STATUS_CURSOR], f[FT_TT_QUEUE_STATUS_HEARTBEAT],
+                   f[FT_TT_QUEUE_STATUS_ERROR], f[FT_TT_QUEUE_STATUS_LAST_OPCODE], f[FT_TT_QUEUE_STATUS_SPINS]);
+    }
+}
+
 static int run(const ft_tt_hardware_session *session, const uint32_t words[FT_TT_OP_IKRES_WORDS])
 {
     ft_tt_queue_descriptor d;
     uint32_t parameter_address = 0u, completed = 0u;
-    int rc = ft_tt_queue_write_op_parameters(&session->noc, &g_queue, g_done % 32u, words, &parameter_address);
+    int rc;
+
+    if (g_stuck)
+        return FT_TT_EIO;
+    rc = ft_tt_queue_write_op_parameters(&session->noc, &g_queue, g_done % 32u, words, &parameter_address);
 
     if (rc != FT_TT_OK)
         return rc;
@@ -238,7 +263,14 @@ static int run(const ft_tt_hardware_session *session, const uint32_t words[FT_TT
     if (rc != FT_TT_OK)
         return rc;
     g_done++;
-    return ft_tt_queue_wait_completed(&session->noc, &g_queue, g_done, RUN_TIMEOUT_MS, &completed);
+    rc = ft_tt_queue_wait_completed(&session->noc, &g_queue, g_done, RUN_TIMEOUT_MS, &completed);
+    if (rc != FT_TT_OK) {
+        printf("      descriptor %u (mode %u) did not complete: rc %d, %u completed\n", g_done, words[0] & 0xFFu, rc,
+               completed);
+        dump_status(session);
+        g_stuck = true;
+    }
+    return rc;
 }
 
 static int put_vector(const ft_tt_hardware_session *s, uint32_t v)
