@@ -14,7 +14,8 @@
  * equal its reference bit for bit. Times print as @assay metric lines.
  *
  * Red proof: build the PTX with NVCCFLAGS_EXTRA=-DFC_VOC_RED=N (cuda_kernels/vocoder_ops.cu),
- * N = 7 .. 11 must fail a case here (1 .. 6: test_vocoder_ops.c).
+ * N = 7 .. 11 and 18 must fail a case here (1 .. 6: test_vocoder_ops.c, 12 .. 17:
+ * test_vocoder_aux.c).
  *
  * Build: make USE_CUDA=1 test-vocoder-ops (compiled -fno-fast-math -ffp-contract=off).
  */
@@ -25,7 +26,7 @@
 
 /* Input gates for ndir directions via a 1x1 conv each (x [Cin][T] -> gx [d][4H][T]), then the
  * recurrence; both on the die and in the references. */
-static size_t lstm_case(int Cin, int T, int H, int ndir, const char *timing_name)
+static size_t lstm_case(int Cin, int T, int H, int ndir, int reverse, const char *timing_name)
 {
     int G = 4 * H;
     float *x = rnd_array((size_t)Cin * T, 0.0f, 1.0f);
@@ -37,7 +38,7 @@ static size_t lstm_case(int Cin, int T, int H, int ndir, const char *timing_name
     for (int d = 0; d < ndir; d++)
         fc_ref_conv1d(x, w_ih + (size_t)d * G * Cin, b_ih + (size_t)d * G, NULL,
                       gx + (size_t)d * G * T, &cs);
-    fc_lstm_shape s = { T, H, ndir, (long long)G * T, T, 1, T, 1 };
+    fc_lstm_shape s = { T, H, ndir, (long long)G * T, T, 1, T, 1, reverse };
     fc_ref_lstm_seq(gx, w_hh, b_hh, ref, &s);
 
     fc_buffer *dx = upload(x, (size_t)Cin * T * 4), *dwih = upload(w_ih, (size_t)ndir * G * Cin * 4);
@@ -65,9 +66,10 @@ static size_t lstm_case(int Cin, int T, int H, int ndir, const char *timing_name
 
 static void test_lstm_seq(void)
 {
-    ASSERT_TRUE(lstm_case(640, 510, 256, 2, "lstm_bi_640_256_T510") == 0);
-    ASSERT_TRUE(lstm_case(40, 160, 256, 1, NULL) == 0);
-    ASSERT_TRUE(lstm_case(512, 7, 64, 2, NULL) == 0);
+    ASSERT_TRUE(lstm_case(640, 510, 256, 2, 0, "lstm_bi_640_256_T510") == 0);
+    ASSERT_TRUE(lstm_case(40, 160, 256, 1, 0, NULL) == 0);
+    ASSERT_TRUE(lstm_case(512, 7, 64, 2, 0, NULL) == 0);
+    ASSERT_TRUE(lstm_case(512, 300, 256, 1, 1, NULL) == 0);   /* one reverse direction */
 }
 
 /* ---- harmonic source ---- */
