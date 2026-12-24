@@ -10,7 +10,9 @@
 #if defined(__FAST_MATH__)
 #error "fc_dit_ref.c needs -fno-fast-math (the kernels round every operation IEEE)"
 #endif
+#if defined(__clang__)
 #pragma STDC FP_CONTRACT OFF
+#endif
 
 #include "cuda/fc_dit_ref.h"
 #include "cuda_kernels/dit_math.h"
