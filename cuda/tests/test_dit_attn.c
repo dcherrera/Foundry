@@ -6,8 +6,8 @@
  * die, plus its time (ms, TFLOPS) as @assay metric lines.
  *
  * Cases:
- *   dit   head dim 128, 30 heads, T = 1,280 / 2,560 / 4,352, q / k / v views of one fused
- *         [T][3 x 3,840] buffer, a key mask over padding rows (a 6B single-stream DiT)
+ *   dit   head dim 128, 30 heads, T = 1,280 / 2,560 / 4,352, rows with the stride of a fused
+ *         [T][3 x 3,840] qkv buffer, no mask (a 6B single-stream DiT); T = 1,280 with a key mask
  *   vae   head dim 512, 1 head, T = 4,096 / 9,216 / 16,384 (a VAE's mid-block attention)
  *   gqa   head dim 128, 16 q / 8 kv heads, n = 3,000: full, sliding radius 128, and cross
  *         over 2,400 cached keys
@@ -163,19 +163,26 @@ out:
     free(q), free(k), free(v), free(got), free(ref);
 }
 
-/* Rows with the stride of a fused [T][3 x 3,840] qkv buffer; pad rows masked. */
-static void dit_case(int T, int quick)
+/* Rows with the stride of a fused [T][3 x 3,840] qkv buffer. Z-Image attends every token (no
+ * mask at batch 1); the masked case (caption pad rows at the end + 8 in the middle) covers the
+ * key-mask path. */
+static void dit_case(int T, int masked, int quick)
 {
     const int H = 30, D = 128, ld = 3 * H * D;
-    unsigned char *mask = malloc((size_t)T);
-    int pad = T == 1280 ? 32 : 24;   /* caption padding rows at the end, + 8 image pads */
-    for (int j = 0; j < T; j++)
-        mask[j] = !(j >= T - pad || (j >= 500 && j < 508));
-    char name[32];
-    snprintf(name, sizeof name, "dit_d128_t%d", T);
+    unsigned char *mask = NULL;
+    int n_masked = 0;
+    if (masked) {
+        mask = malloc((size_t)T);
+        for (int j = 0; j < T; j++) {
+            mask[j] = !(j >= T - 24 || (j >= 500 && j < 508));
+            n_masked += !mask[j];
+        }
+    }
+    char name[40];
+    snprintf(name, sizeof name, "dit_d128_t%d%s", T, masked ? "_masked" : "");
     attn_case c = { name, { H, H, D, T, T, ld, ld, ld, H * D, 0, 0, 0.08838834764f }, mask,
-                    NULL, 1, quick ? 24 : 96, (double)(T - pad - 8) };
-    run_case(&c, 3);
+                    NULL, 1, quick ? 24 : 96, (double)(T - n_masked) };
+    run_case(&c, masked ? 0 : 3);
     free(mask);
 }
 
@@ -247,7 +254,8 @@ int main(int argc, char **argv)
     }
     const int dit_T[3] = { 1280, 2560, 4352 }, vae_T[3] = { 4096, 9216, 16384 };
     for (int i = quick ? 2 : 0; i < 3; i++)
-        dit_case(dit_T[i], quick);
+        dit_case(dit_T[i], 0, quick);
+    dit_case(1280, 1, quick);
     for (int i = quick ? 2 : 0; i < 3; i++)
         vae_case(vae_T[i], quick);
     gqa_cases(quick);
