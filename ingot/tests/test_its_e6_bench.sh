@@ -6,7 +6,8 @@
 # dictionary) it must pass with every R1 check ok; with a `zstd` on PATH whose decode drops a byte
 # the CLI oracle must fail the run; our decoder against the wrong RAW must fail; and the tables
 # must mark a planted row under the R2 floor as failing and count a repeated run with other bytes;
-# frames made for a decode-only box decode there, and one changed byte fails the run.
+# frames made for a decode-only box decode there, one changed byte fails the run, and its table
+# flags a decode under 100 MB/s.
 #
 # Usage: sh ingot/tests/test_its_e6_bench.sh   (build first: make -C ingot its its2
 #        build/its_enc_tool build/its_bench_tool; needs the zstd CLI)
@@ -65,6 +66,11 @@ head -c 1048576 "$C/in/docs.eval" > "$C/in/one.eval"
 sh tests/its_e6_dec.sh make "$C/dec" "$C/in/one.eval" > /dev/null 2>&1 || bad "dec make"
 if sh tests/its_e6_dec.sh run "$C/dec.tsv" t "$C/dec" > /dev/null 2>&1; then ok; else bad "dec run"; fi
 [ "$(grep -c '^t	one	' "$C/dec.tsv")" = 6 ] && ok || bad "dec rows"
+# its decode table passes R6 here; the same rows with one level-2 decode at 50 MB/s fail it
+sh tests/its_e6_tables.sh "$C/dec.tsv" | grep -A2 'R6 worst' | grep -q '| t | .* | yes |' && ok || bad "dec table"
+awk -F'\t' -v OFS='\t' '$3 == 2 && $4 == 4 { $6 = 50.0 } { print }' "$C/dec.tsv" > "$C/decp.tsv"
+sh tests/its_e6_tables.sh "$C/decp.tsv" | grep -A2 'R6 worst' | grep -q '| t | 50.0 | one L2 d4 | \*\*no\*\* |' && ok ||
+    bad "slow decode not flagged"
 printf 'Z' | dd of="$C/dec/one.l2.d4.frames" bs=1 seek=300 conv=notrunc 2> /dev/null
 if sh tests/its_e6_dec.sh run "$C/dec.tsv" t "$C/dec" > /dev/null 2>&1; then bad "changed frames passed"; else ok; fi
 

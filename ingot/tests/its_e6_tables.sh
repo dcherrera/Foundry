@@ -13,9 +13,18 @@
 # Rows repeated across RESULT files (several runs of one machine) give the best speeds of the runs;
 # our frame bytes and sha256 must be equal in every run (counted if not).
 #
+# Decode-only results (its_e6_dec.sh run: header machine part level dict_mib ...) get their own
+# table: our level-1 and level-2 frames and the CLI -19 control, no dictionary / 4 MiB, MB/s; then
+# the R6 worst case of ours and of the control.
+#
 # Usage: sh ingot/tests/its_e6_tables.sh RESULT.tsv...
 set -eu
-awk -F'\t' '
+MAT=
+DEC=
+for f in "$@"; do
+    if head -n 1 "$f" | grep -q "^machine	part	level	dict_mib"; then DEC="$DEC $f"; else MAT="$MAT $f"; fi
+done
+[ -z "$MAT" ] || awk -F'\t' '
 /^#/ || $1 == "machine" { next }
 $8 == "FAIL" { failed[$1 " " $2 " " $3 " " $4 " " $5 " " $6 $7] = 1; nfail++; next }
 {
@@ -95,4 +104,35 @@ function line(m, name, target, floor, applies,    w) {
     printf "| %s | %s %s | %s | %s | %s |\n", m, name, target, (w < 10 ? sprintf("%.3f", w) : sprintf("%.1f", w)), \
         wctx[m " " name], applies ? (w >= floor ? "yes" : "**no**") : "(reference)"
 }
-' "$@"
+' $MAT
+[ -z "$DEC" ] || awk -F'\t' '
+$1 == "machine" { next }
+{
+    k = $1 SUBSEP $2
+    if (!(k in seen)) { seen[k] = 1; order[++n] = k }
+    v[k, $3, $4] = $6
+}
+function w(m, name, val, ctx) { if (!((m, name) in lo) || val < lo[m, name]) { lo[m, name] = val; at[m, name] = ctx } }
+END {
+    print "\n**Decode only (MB/s, 1 MiB blocks, none / 4 MiB dictionary)**\n"
+    print "| Machine | Part | ours L1 | ours L2 | CLI -19 (control) |"
+    print "|---|---|---|---|---|"
+    for (i = 1; i <= n; i++) {
+        split(order[i], f, SUBSEP); k = order[i]
+        printf "| %s | %s | %s / %s | %s / %s | %s / %s |\n", f[1], f[2], v[k, 1, 0], v[k, 1, 4], \
+            v[k, 2, 0], v[k, 2, 4], v[k, "z19", 0], v[k, "z19", 4]
+        if (!(f[1] in mseen)) { mseen[f[1]] = 1; mo[++nm] = f[1] }
+        for (d = 0; d <= 4; d += 4) {
+            w(f[1], "ours", v[k, 1, d] + 0, f[2] " L1 d" d)
+            w(f[1], "ours", v[k, 2, d] + 0, f[2] " L2 d" d)
+            if ((k, "z19", d) in v) w(f[1], "cli", v[k, "z19", d] + 0, f[2] " d" d)
+        }
+    }
+    print "\n| Machine | R6 worst, ours | where | pass | control worst | where |"
+    print "|---|---|---|---|---|---|"
+    for (j = 1; j <= nm; j++)
+        printf "| %s | %.1f | %s | %s | %s | %s |\n", mo[j], lo[mo[j], "ours"], at[mo[j], "ours"], \
+            (lo[mo[j], "ours"] >= 100 ? "yes" : "**no**"), \
+            ((mo[j], "cli") in lo) ? sprintf("%.1f", lo[mo[j], "cli"]) : "-", at[mo[j], "cli"]
+}
+' $DEC
