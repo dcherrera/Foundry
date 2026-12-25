@@ -11,9 +11,9 @@
  *         Prints the lane's walks (launches), gathers, phase times and die memory; with a budget,
  *         a held peak over it fails.
  *   Usage (bank, one die):
- *     CUDA_VISIBLE_DEVICES=<die> build/test_ingot_cuda_fc_match PTX|embedded FILE.ingot|synthetic
+ *     CUDA_VISIBLE_DEVICES=<die> build/ingot_fc/test_ingot_cuda_fc_match PTX|embedded FILE.ingot|synthetic
  *         [CPU_CHECK_ENTRIES [batch|layer [BUDGET_GIB]]]
- *   Red: with build/red/ingot_cuda_nowait.ptx the run must FAIL.
+ *   Red: with third_party/ingot/ingot/build/red/ingot_cuda_nowait.ptx the run must FAIL.
  */
 #include <stdio.h>
 #include <stdlib.h>
