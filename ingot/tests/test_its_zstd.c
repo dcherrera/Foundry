@@ -67,6 +67,9 @@ static void test_xxh64(void)
 static void test_hand_frames(void)
 {
     const uint8_t empty[] = {0x28, 0xB5, 0x2F, 0xFD, 0x20, 0x00, 0x01, 0x00, 0x00};
+    const uint8_t empty_rle[] = {0x28, 0xB5, 0x2F, 0xFD, 0x20, 0x00, 0x03, 0x00, 0x00, 'a'};
+    /* 1 KB window; one compressed block with no literals and no sequences */
+    const uint8_t empty_cmp[] = {0x28, 0xB5, 0x2F, 0xFD, 0x00, 0x00, 0x15, 0x00, 0x00, 0x00, 0x00};
     const uint8_t rle[] = {0x28, 0xB5, 0x2F, 0xFD, 0x20, 0x05, 0x2B, 0x00, 0x00, 'a'};
     const uint8_t reserved_bit[] = {0x28, 0xB5, 0x2F, 0xFD, 0x28, 0x00, 0x01, 0x00, 0x00};
     const uint8_t block_type3[] = {0x28, 0xB5, 0x2F, 0xFD, 0x20, 0x00, 0x07, 0x00, 0x00};
@@ -84,6 +87,8 @@ static void test_hand_frames(void)
     uint8_t *out = NULL;
 
     expect(empty, sizeof(empty), 0, ITS_ZSTD_OK, "empty frame");
+    expect(empty_rle, sizeof(empty_rle), 0, ITS_ZSTD_OK, "empty RLE block");
+    expect(empty_cmp, sizeof(empty_cmp), 0, ITS_ZSTD_OK, "empty compressed block");
     CHECK(decode(rle, sizeof(rle), 5, NULL, &out, &got) == 0 && got == 5 && !memcmp(out, "aaaaa", 5),
           "RLE block");
     free(out);
