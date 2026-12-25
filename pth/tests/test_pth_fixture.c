@@ -55,6 +55,7 @@ typedef struct {
     int list_op;               /* EMPTY_LIST + POP: valid pickle, not a state_dict */
     int wrap_param;            /* b wrapped in torch._utils._rebuild_parameter */
     int odd_global;            /* a torch class as a metadata value: valid pickle, not a state_dict */
+    int memo_base;             /* memo indices from here (LONG_BINPUT); c reuses a.weight's storage by LONG_BINGET */
 } fx_opts;
 
 static const fx_tensor FX[3] = {
@@ -63,18 +64,33 @@ static const fx_tensor FX[3] = {
     { "c",        "0", 2, 1, {2, 0}, {1, 0}, 6 },  /* view into storage 0 at element 2 */
 };
 
+/* Memoize the top of the stack at the next index: BINPUT, or LONG_BINPUT from memo_base; the index. */
+static int pk_put(buf *b, const fx_opts *o, int *memo) {
+    const int idx = o->memo_base + (*memo)++;
+    if (o->memo_base) { put1(b, 'r'); put_le(b, (uint32_t)idx, 4); }
+    else { put1(b, 'q'); put1(b, (uint8_t)idx); }
+    return idx;
+}
+
+static int fx_storage_memo;  /* the memo index of a.weight's storage */
+
 static void pk_tensor(buf *b, const fx_tensor *t, const fx_opts *o, int *memo) {
     pk_global(b, "torch._utils", "_rebuild_tensor_v2");
     put1(b, '(');
-    put1(b, '(');                                  /* persistent id tuple */
-    pk_str(b, "storage");
-    pk_global(b, "torch", "FloatStorage");
-    pk_str(b, t->key);
-    pk_str(b, "cpu");
-    pk_int(b, t->numel);
-    put1(b, 't');
-    put1(b, 'Q');
-    put1(b, 'q'); put1(b, (uint8_t)(*memo)++);
+    if (o->memo_base && t == &FX[2]) {             /* the storage again, as torch.save writes it */
+        put1(b, 'j'); put_le(b, (uint32_t)fx_storage_memo, 4);
+    } else {
+        put1(b, '(');                              /* persistent id tuple */
+        pk_str(b, "storage");
+        pk_global(b, "torch", "FloatStorage");
+        pk_str(b, t->key);
+        pk_str(b, "cpu");
+        pk_int(b, t->numel);
+        put1(b, 't');
+        put1(b, 'Q');
+        const int idx = pk_put(b, o, memo);
+        if (t == &FX[0]) fx_storage_memo = idx;
+    }
     pk_int(b, t->offset);
     for (int i = 0; i < t->ndim; i++) pk_int(b, t->shape[i]);
     put1(b, (uint8_t)(0x84 + t->ndim));
@@ -93,9 +109,9 @@ static void build_pickle(buf *b, const fx_opts *o) {
     put1(b, 0x80); put1(b, 2);
     if (o->evil_global) pk_global(b, "os", "system");
     else pk_global(b, "collections", "OrderedDict");
-    put1(b, 'q'); put1(b, (uint8_t)memo++);
+    pk_put(b, o, &memo);
     put1(b, ')'); put1(b, 'R');
-    put1(b, 'q'); put1(b, (uint8_t)memo++);
+    pk_put(b, o, &memo);
     put1(b, '(');
     for (int i = 0; i < 3; i++) {
         pk_str(b, FX[i].name);
@@ -202,6 +218,27 @@ static void test_good_strict(void) {
     pt_close(f);
 }
 
+/* torch.save memoizes every object, so a real checkpoint's memo indices run into the thousands (RIFE 4.25's
+ * flownet.pkl reads memo 1792): LONG_BINPUT from 4000, and c's storage by LONG_BINGET; strict reads it all. */
+static void test_high_memo(void) {
+    fx_opts o = {0};
+    o.memo_base = 4000;
+    ASSERT_TRUE(write_fixture(&o));
+    char err[256] = "";
+    pt_file *f = pt_open_ex(FIX_PATH, PT_OPEN_STRICT, err, sizeof(err));
+    if (!f) printf("    err: %s\n", err);
+    ASSERT_NOT_NULL(f);
+    if (!f) return;
+    ASSERT_INT_EQ(pt_tensor_count(f), 3);
+    const pt_tensor *a = find(f, "a.weight"), *c = find(f, "c");
+    ASSERT_NOT_NULL(a); ASSERT_NOT_NULL(c);
+    if (a && c) {
+        const float *av = a->data, *cv = c->data;
+        ASSERT_TRUE(av[5] == 5.5f && c->storage_offset == 2 && cv[0] == 2.5f && cv[1] == 3.5f);
+    }
+    pt_close(f);
+}
+
 /* Must fail in both modes, with a reason naming `want`. */
 static void refused(const fx_opts *o, const char *want, int *ok) {
     *ok = 0;
@@ -262,6 +299,7 @@ static void test_strict_odd_global(void) {
 int main(void) {
     printf("\n  pth fixture tests\n\n");
     RUN_TEST(good_strict);
+    RUN_TEST(high_memo);
     RUN_TEST(refuse_compressed);
     RUN_TEST(refuse_short_storage);
     RUN_TEST(refuse_strided);

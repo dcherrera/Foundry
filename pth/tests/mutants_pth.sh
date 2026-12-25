@@ -21,5 +21,7 @@ mutant strict-op     's/if ((s->flags \& PT_OPEN_STRICT) \&\& !pk_strict_op(op))
 mutant strict-global 's/(s->flags \& PT_OPEN_STRICT) ? !pk_strict_global(g.sval)/0 ? 0/'
 mutant naming        's/if (key->type != PK_T_STRING || val->type != PK_T_TENSOR) return;/return;/'
 mutant passthrough   's/r = args.seq.items\[0\];/;/'
+mutant memo-grow     's/if (idx >= PK_MEMO_LIMIT) return -1;/if (idx >= 1024) return -1;/'
+mutant memoize      's/if (pk_memo_put(s, idx) != 0) return -1;/;/'
 rm -rf "$D"
 [ "$fail" = 0 ] && echo "all mutants killed" || { echo "MUTANTS FAILED"; exit 1; }

@@ -304,13 +304,14 @@ typedef struct {
 } pkl_result;
 
 #define PK_STACK_MAX 2048
-#define PK_MEMO_MAX 1024
+#define PK_MEMO_LIMIT (1u << 20)   /* memo entries a pickle may use (torch.save puts a few per tensor) */
 
 typedef struct {
     pk_item stack[PK_STACK_MAX];
     int sp;
-    pk_item memo[PK_MEMO_MAX];
-    int memo_used[PK_MEMO_MAX];
+    pk_item *memo;            /* grown on demand to memo_cap entries */
+    unsigned char *memo_used;
+    uint32_t memo_cap, memo_count;
     pkl_result result;
     const uint8_t *data;
     size_t size;
@@ -324,6 +325,37 @@ typedef struct {
 static void pk_push(pk_state *s, pk_item item) {
     if (s->sp < PK_STACK_MAX) s->stack[s->sp++] = item;
     else s->broken |= 2;
+}
+
+/* Room for memo[idx]: 0, or -1 past PK_MEMO_LIMIT or out of memory. */
+static int pk_memo_room(pk_state *s, uint32_t idx) {
+    if (idx < s->memo_cap) return 0;
+    if (idx >= PK_MEMO_LIMIT) return -1;
+    uint32_t cap = s->memo_cap ? s->memo_cap : 256;
+    while (cap <= idx) cap *= 2;
+    if (cap > PK_MEMO_LIMIT) cap = PK_MEMO_LIMIT;
+    pk_item *m = realloc(s->memo, cap * sizeof(*m));
+    if (!m) return -1;
+    s->memo = m;
+    unsigned char *u = realloc(s->memo_used, cap);
+    if (!u) return -1;
+    memset(u + s->memo_cap, 0, cap - s->memo_cap);
+    s->memo_used = u;
+    s->memo_cap = cap;
+    return 0;
+}
+
+/* memo[idx] = top of stack (nothing on an empty stack); -1 with the reason when it cannot be kept. */
+static int pk_memo_put(pk_state *s, uint32_t idx) {
+    if (s->sp <= 0) return 0;
+    if (pk_memo_room(s, idx) != 0) {
+        pt_err(s->err, s->err_cap, "pickle memo index %u: past %u entries or out of memory", idx, PK_MEMO_LIMIT);
+        return -1;
+    }
+    if (!s->memo_used[idx]) s->memo_count++;
+    s->memo[idx] = s->stack[s->sp - 1];
+    s->memo_used[idx] = 1;
+    return 0;
 }
 
 static pk_item pk_pop(pk_state *s) {
@@ -791,10 +823,7 @@ static int pk_parse(pk_state *s) {
             if (s->pos + w > s->size) return -1;
             uint32_t idx = w == 1 ? s->data[s->pos] : read_u32(s->data + s->pos);
             s->pos += w;
-            if (idx < PK_MEMO_MAX && s->sp > 0) {
-                s->memo[idx] = s->stack[s->sp - 1];
-                s->memo_used[idx] = 1;
-            }
+            if (pk_memo_put(s, idx) != 0) return -1;
             break;
         }
         case PK_BINGET:
@@ -803,7 +832,7 @@ static int pk_parse(pk_state *s) {
             if (s->pos + w > s->size) return -1;
             uint32_t idx = w == 1 ? s->data[s->pos] : read_u32(s->data + s->pos);
             s->pos += w;
-            if (idx < PK_MEMO_MAX && s->memo_used[idx]) {
+            if (idx < s->memo_cap && s->memo_used[idx]) {
                 pk_push(s, s->memo[idx]);
             } else {
                 if (s->flags & PT_OPEN_STRICT) {
@@ -817,17 +846,8 @@ static int pk_parse(pk_state *s) {
             break;
         }
         case PK_MEMOIZE: {
-            /* Memoize top of stack at next memo index */
-            /* Find next free slot */
-            for (int i = 0; i < PK_MEMO_MAX; i++) {
-                if (!s->memo_used[i]) {
-                    if (s->sp > 0) {
-                        s->memo[i] = s->stack[s->sp - 1];
-                        s->memo_used[i] = 1;
-                    }
-                    break;
-                }
-            }
+            /* Memoize top of stack at index len(memo), as pickle does */
+            if (pk_memo_put(s, s->memo_count) != 0) return -1;
             break;
         }
 
@@ -956,6 +976,8 @@ pt_file *pt_open_ex(const char *path, unsigned flags, char *err, size_t err_cap)
     }
 
     free(pkl->tensors);
+    free(pks->memo);
+    free(pks->memo_used);
     free(pks);
     return f;
 
@@ -964,6 +986,8 @@ fail:
     if (pks) {
         if (err && err_cap && !err[0]) pt_err(err, err_cap, "%s: bad pickle near offset %zu", path, pks->pos);
         free(pks->result.tensors);
+        free(pks->memo);
+        free(pks->memo_used);
         free(pks);
     }
     zip_close(zip);
