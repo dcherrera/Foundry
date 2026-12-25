@@ -19,7 +19,11 @@ export CC
 FLAGS="-std=c11 -O2 -Wall -Wextra -Werror -pedantic -Wshadow -Wstrict-prototypes -Wformat=2 -I.. \
 -D_DARWIN_C_SOURCE -D_DEFAULT_SOURCE ${ARCH--march=core2}"
 echo "its_e6_job: $(uname -n), $($CC --version | head -1), flags: $FLAGS"
-make -s CC="$CC" CFLAGS="$FLAGS" its its2 build/its_enc_tool build/its_enc_tool_O0 build/its_bench_tool ||
+# jobs on a box share one staged copy: one build at a time (flock where the box has it)
+mkdir -p build
+LOCK=
+command -v flock > /dev/null && LOCK="flock build/.e6_build.lock"
+$LOCK make -s CC="$CC" CFLAGS="$FLAGS" its its2 build/its_enc_tool build/its_enc_tool_O0 build/its_bench_tool ||
     { echo "its_e6_job: build failed"; exit 1; }
 if [ "$1" = suites ]; then
     # the suites read repository files through `git ls-files`: a staged copy of the whole tree
@@ -41,12 +45,13 @@ CORP=$2
 DIR=$3
 shift 3
 if [ "$DIR" = c3 ]; then
-    DIR=build/e6_c3
+    DIR=build/e6_c3_$MACH
     sh tests/its_e6_c3.sh "$DIR" || exit 1
 fi
 RES=$OUT/e6_${MACH}_$(echo "$CORP" | tr 'A-Z' 'a-z')_$(echo "$1" | cut -d: -f1).tsv
+WORK=build/e6_work_$(basename "$RES" .tsv)
 rm -f "$RES"
-sh tests/its_e6_bench.sh "$RES" build/e6_work "$MACH" "$CORP" "$DIR" "$@"
+sh tests/its_e6_bench.sh "$RES" "$WORK" "$MACH" "$CORP" "$DIR" "$@"
 rc=$?
 # @assay lines: per row ratio (CLI frame bytes / ours for our rows), encode and decode MB/s
 awk -F'\t' '!/^#/ && $1 != "machine" && $8 != "FAIL" {
@@ -61,7 +66,7 @@ awk -F'\t' '!/^#/ && $1 != "machine" && $8 != "FAIL" {
         printf "@assay metric step=0 %s_fast_ratio_vs_zstd3=%.4f\n", k, $9 / fb[k, "ours1"]
 }' "$RES"
 cat "$RES"
-rm -rf build/e6_work build/e6_c3
+rm -rf "$WORK" build/e6_c3_$MACH
 echo "@assay done"
 echo "its_e6_job: matrix exit $rc"
 exit $rc
