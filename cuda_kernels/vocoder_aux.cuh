@@ -48,6 +48,12 @@ __global__ void fc_voc_act(const float *x, float *y, int n, int act, float param
 #endif
     case FC_VA_EXP: r = fc_em_expf(v); break;
     case FC_VA_SIN: r = (float)fc_vm_sin((double)v); break;
+    case FC_VA_SILU: r = __fmul_rn(v, fc_vm_sigmoidf(v)); break;
+#if FC_VOC_RED == 25
+    case FC_VA_CLAMP: r = v > param ? param : v; break;   /* red: no lower bound */
+#else
+    case FC_VA_CLAMP: r = v > param ? param : v < -param ? -param : v; break;
+#endif
     default: r = v; break;
     }
     y[i] = r;
