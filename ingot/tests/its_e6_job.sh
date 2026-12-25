@@ -1,0 +1,61 @@
+#!/bin/sh
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 David (Corey) Herrera
+#
+# One scheduler job of E6 (Ingot spec §17.13) on a box: build the IngotTS tools with this box's
+# compiler (CC, default gcc; ARCH, default -march=core2 as the G5 build), then either the encoder
+# suites (R1 + R8 golden hashes on this box: `suites`) or one slice of the matrix
+# (its_e6_bench.sh), with @assay metric lines from the result rows.  Results go to OUT.
+#
+# Usage: sh ingot/tests/its_e6_job.sh OUT suites
+#        sh ingot/tests/its_e6_job.sh OUT MACHINE CORPUS DIR PART:DICTS...   (DIR = c3: generated here)
+set -u
+cd "$(dirname "$0")/.." || exit 2
+OUT=$1
+shift
+mkdir -p "$OUT"
+CC=${CC:-gcc}
+export CC
+FLAGS="-std=c11 -O2 -Wall -Wextra -Werror -pedantic -Wshadow -Wstrict-prototypes -Wformat=2 -I.. \
+-D_DARWIN_C_SOURCE -D_DEFAULT_SOURCE ${ARCH--march=core2}"
+echo "its_e6_job: $(uname -n), $($CC --version | head -1), flags: $FLAGS"
+make -s CC="$CC" CFLAGS="$FLAGS" its its2 build/its_enc_tool build/its_enc_tool_O0 build/its_bench_tool ||
+    { echo "its_e6_job: build failed"; exit 1; }
+if [ "$1" = suites ]; then
+    rc=0
+    make CC="$CC" CFLAGS="$FLAGS" its-test > "$OUT/its-test.log" 2>&1 || rc=1
+    make CC="$CC" CFLAGS="$FLAGS" its2-test > "$OUT/its2-test.log" 2>&1 || rc=1
+    make CC="$CC" CFLAGS="$FLAGS" its-enc-test > "$OUT/its-enc-test.log" 2>&1 || rc=1
+    tail -n 5 "$OUT"/*.log
+    echo "its_e6_job: suites exit $rc"
+    exit $rc
+fi
+MACH=$1
+CORP=$2
+DIR=$3
+shift 3
+if [ "$DIR" = c3 ]; then
+    DIR=build/e6_c3
+    sh tests/its_e6_c3.sh "$DIR" || exit 1
+fi
+RES=$OUT/e6_${MACH}_$(echo "$CORP" | tr 'A-Z' 'a-z')_$(echo "$1" | cut -d: -f1).tsv
+rm -f "$RES"
+sh tests/its_e6_bench.sh "$RES" build/e6_work "$MACH" "$CORP" "$DIR" "$@"
+rc=$?
+# @assay lines: per row ratio (CLI frame bytes / ours for our rows), encode and decode MB/s
+awk -F'\t' '!/^#/ && $1 != "machine" && $8 != "FAIL" {
+    k = $3 "_b" $4 "_d" $5; c = $6 $7
+    fb[k, c] = $9
+    printf "@assay metric step=0 %s_%s_ratio=%.4f\n", k, c, ($9 > 0 ? $8 / $9 : 0)
+    printf "@assay metric step=0 %s_%s_enc_mbps=%s\n", k, c, $11
+    printf "@assay metric step=0 %s_%s_dec_mbps=%s\n", k, c, $13
+    if (c == "zstd19" && fb[k, "ours2"] > 0)
+        printf "@assay metric step=0 %s_high_ratio_vs_zstd19=%.4f\n", k, $9 / fb[k, "ours2"]
+    if (c == "zstd3" && fb[k, "ours1"] > 0)
+        printf "@assay metric step=0 %s_fast_ratio_vs_zstd3=%.4f\n", k, $9 / fb[k, "ours1"]
+}' "$RES"
+cat "$RES"
+rm -rf build/e6_work build/e6_c3
+echo "@assay done"
+echo "its_e6_job: matrix exit $rc"
+exit $rc

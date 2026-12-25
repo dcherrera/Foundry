@@ -143,6 +143,10 @@ its-enc-test: its its2 $(B)/its_enc_tool $(B)/its_enc_tool_O0
 	./tests/test_its_enc_dict.sh
 	./tests/test_its_enc_high.sh
 
+# E6 measurement driver (tests/its_e6_bench.sh): one matrix row per call.
+$(B)/its_bench_tool: tests/its_bench_tool.c $(ITS2_SRC) $(ITS_SRC) $(ITS2_HDR) | $(B)
+	$(CC) $(CFLAGS) -o $@ $< $(ITS2_SRC) $(ITS_SRC) $(LDLIBS)
+
 its-enc-fuzz: $(B)/fuzz_its_enc
 
 its2-test: its2

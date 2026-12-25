@@ -1,0 +1,85 @@
+#!/bin/sh
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 David (Corey) Herrera
+#
+# Markdown tables and the R2 / R6 verdicts from its_e6_bench.sh results (Ingot spec §17.13).
+# One table per machine and corpus: per part, block (MiB) and dictionary (MiB): ratio of ours
+# (shard bytes) and the CLI (frame bytes), ours vs the CLI as a ratio of frame bytes (CLI / ours:
+# >= 0.9 at fast and >= 0.97 at high pass R2), encode MB/s, our decode MB/s of our frames, 256
+# random 1-block reads (ms) and peak RSS at level 2.  Then, per machine, the worst case of each
+# target.  R2 speed targets (>= 20 MB/s fast, >= 1 MB/s high) apply to the G5 (machine g5); R6
+# (decode >= 100 MB/s) to 1 MiB blocks without and with a 4 MiB dictionary, on every machine.
+#
+# Usage: sh ingot/tests/its_e6_tables.sh RESULT.tsv...
+set -eu
+awk -F'\t' '
+/^#/ || $1 == "machine" { next }
+$8 == "FAIL" { failed[$1 " " $2 " " $3 " " $4 " " $5 " " $6 $7] = 1; nfail++; next }
+{
+    k = $1 SUBSEP $2 SUBSEP $3 SUBSEP $4 SUBSEP $5
+    if (!(k in seen)) { seen[k] = 1; order[++n] = k }
+    c = $6 $7                      # ours1 zstd3 ours2 zstd19
+    raw[k] = $8; fb[k, c] = $9; sb[k, c] = $10; enc[k, c] = $11; dec[k, c] = $13
+    rnd[k, c] = $15; rss[k, c] = $17; if ($19 != "" && $19 != "-" && $19 != "ok") bad1++
+}
+function rt(r, b) { return b > 0 ? sprintf("%.2f", r / b) : "-" }
+function mb(v) { return v != "" ? sprintf("%.0f", v / 1024) : "-" }
+function rel(a, b) { return b > 0 ? sprintf("%.3f", a / b) : "-" }
+function upd(name, v, ctx) { if (!(name in worst) || v < worst[name]) { worst[name] = v; wctx[name] = ctx } }
+END {
+    for (i = 1; i <= n; i++) {
+        split(order[i], f, SUBSEP)
+        t = f[1] SUBSEP f[2]
+        if (!(t in tseen)) { tseen[t] = 1; torder[++nt] = t }
+        rows[t] = rows[t] "\n" order[i]
+    }
+    for (j = 1; j <= nt; j++) {
+        split(torder[j], g, SUBSEP)
+        m = g[1]
+        printf "\n**%s, %s**\n\n", m, g[2]
+        print "| Part | B | D | ratio L1 / -3 | -3 / L1 | ratio L2 / -19 | -19 / L2 | enc MB/s L1 / -3 / L2 / -19 | dec MB/s L1 / L2 | rand ms L2 | RSS MB L2 |"
+        print "|---|---|---|---|---|---|---|---|---|---|---|"
+        nr = split(substr(rows[torder[j]], 2), rk, "\n")
+        for (r = 1; r <= nr; r++) {
+            k = rk[r]; split(k, f, SUBSEP)
+            ctx = f[2] " " f[3] " " f[4] "M d" f[5]
+            printf "| %s | %s | %s | %s / %s | %s | %s / %s | %s | %s / %s / %s / %s | %s / %s | %s | %s |\n", \
+                f[3], f[4], f[5], rt(raw[k], sb[k, "ours1"]), rt(raw[k], fb[k, "zstd3"]), \
+                rel(fb[k, "zstd3"], fb[k, "ours1"]), rt(raw[k], sb[k, "ours2"]), rt(raw[k], fb[k, "zstd19"]), \
+                rel(fb[k, "zstd19"], fb[k, "ours2"]), enc[k, "ours1"], enc[k, "zstd3"], enc[k, "ours2"], \
+                enc[k, "zstd19"], dec[k, "ours1"], dec[k, "ours2"], rnd[k, "ours2"], \
+                mb(rss[k, "ours2"])
+            if (raw[k] < 65536) continue   # tiny parts: frame overhead, not the coder
+            if (fb[k, "ours1"] > 0) upd(m " fast ratio", fb[k, "zstd3"] / fb[k, "ours1"], ctx)
+            if (fb[k, "ours2"] > 0) upd(m " high ratio", fb[k, "zstd19"] / fb[k, "ours2"], ctx)
+            upd(m " fast enc", enc[k, "ours1"] + 0, ctx)
+            upd(m " high enc", enc[k, "ours2"] + 0, ctx)
+            if (f[4] == 1 && (f[5] == 0 || f[5] == 4)) {
+                upd(m " dec fast", dec[k, "ours1"] + 0, ctx)
+                upd(m " dec high", dec[k, "ours2"] + 0, ctx)
+            }
+        }
+    }
+    print "\n**Worst cases (parts of 64 KiB or more)**\n"
+    print "| Machine | target | worst | where | pass |"
+    print "|---|---|---|---|---|"
+    for (j = 1; j <= nt; j++) {
+        split(torder[j], g, SUBSEP); m = g[1]
+        if (m in mdone) continue
+        mdone[m] = 1
+        line(m, "fast ratio", ">= 0.9 x zstd -3", 0.9, 1)
+        line(m, "high ratio", ">= 0.97 x zstd -19", 0.97, 1)
+        line(m, "fast enc", ">= 20 MB/s (G5)", 20, m == "g5")
+        line(m, "high enc", ">= 1 MB/s (G5)", 1, m == "g5")
+        line(m, "dec fast", "R6 >= 100 MB/s, L1 frames", 100, 1)
+        line(m, "dec high", "R6 >= 100 MB/s, L2 frames", 100, 1)
+    }
+    printf "\nRows failed: %d; R1 oracle failures: %d.\n", nfail + 0, bad1 + 0
+}
+function line(m, name, target, floor, applies,    w) {
+    if (!((m " " name) in worst)) return
+    w = worst[m " " name]
+    printf "| %s | %s %s | %s | %s | %s |\n", m, name, target, (w < 10 ? sprintf("%.3f", w) : sprintf("%.1f", w)), \
+        wctx[m " " name], applies ? (w >= floor ? "yes" : "**no**") : "(reference)"
+}
+' "$@"
