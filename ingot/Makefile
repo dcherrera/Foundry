@@ -29,7 +29,7 @@ CUDA_HOST_SRC := cuda/ingot_cuda_image.c cuda/ingot_cuda_reference.c cuda/ingot_
 LIB_SRC := $(CORE_SRC) $(CODEC_SRC) $(CONTAINER_SRC) $(CUDA_HOST_SRC)
 HEADERS := $(wildcard core/*.h codec/*.h container/*.h cuda/*.h)
 TESTS := $(B)/test_ingot_rans $(B)/test_ingot_codec $(B)/test_ingot_container $(B)/test_ingot_red \
-         $(B)/test_ingot_rows \
+         $(B)/test_ingot_rows $(B)/test_ingot_exact \
          $(B)/test_ingot_quant $(B)/test_ingot_stream $(B)/test_ingot_kquant \
          $(B)/test_ingot_predict $(B)/test_ingot_predict_O0 $(B)/test_ingot_match \
          $(B)/test_ingot_match_O0 $(B)/test_ingot_roles $(B)/test_ingot_header \
@@ -298,6 +298,7 @@ test: $(TESTS) $(B)/ingot $(B)/test_its_zstd $(B)/test_its_container $(B)/test_i
 	./$(B)/test_ingot_red
 	./$(B)/test_ingot_quant
 	./$(B)/test_ingot_rows
+	./$(B)/test_ingot_exact
 	./$(B)/test_ingot_stream
 	./$(B)/test_ingot_given
 	./$(B)/test_ingot_given_red red
