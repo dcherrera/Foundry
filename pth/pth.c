@@ -931,7 +931,11 @@ pt_file *pt_open_ex(const char *path, unsigned flags, char *err, size_t err_cap)
         pkl_tensor_info *ti = &pkl->tensors[i];
         pt_tensor *pt = &f->tensors[i];
 
-        if (ti->name[0] == '\0') { pt_err(err, err_cap, "%s: tensor %d has no name", path, i); goto fail; }
+        /* One lone unnamed tensor is a bare torch.save(tensor); strict mode takes only a state_dict */
+        if (ti->name[0] == '\0' && (pkl->n_tensors > 1 || (flags & PT_OPEN_STRICT))) {
+            pt_err(err, err_cap, "%s: tensor %d has no name", path, i);
+            goto fail;
+        }
         for (int j = 0; j < i; j++)
             if (strcmp(f->tensors[j].name, ti->name) == 0) {
                 pt_err(err, err_cap, "%s: duplicate tensor %s", path, ti->name);
