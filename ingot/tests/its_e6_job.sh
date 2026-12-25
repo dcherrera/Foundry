@@ -22,6 +22,12 @@ echo "its_e6_job: $(uname -n), $($CC --version | head -1), flags: $FLAGS"
 make -s CC="$CC" CFLAGS="$FLAGS" its its2 build/its_enc_tool build/its_enc_tool_O0 build/its_bench_tool ||
     { echo "its_e6_job: build failed"; exit 1; }
 if [ "$1" = suites ]; then
+    # the suites read repository files through `git ls-files`: a staged copy of the whole tree
+    # (`git archive HEAD`) gets an index of its own, so they read the same files as a checkout
+    if ! git rev-parse --show-toplevel > /dev/null 2>&1; then
+        [ -f ../LICENSE ] || { echo "its_e6_job: suites need the whole tree staged (git archive HEAD)"; exit 1; }
+        (cd .. && git init -q && git add -A) || { echo "its_e6_job: git index failed"; exit 1; }
+    fi
     rc=0
     make CC="$CC" CFLAGS="$FLAGS" its-test > "$OUT/its-test.log" 2>&1 || rc=1
     make CC="$CC" CFLAGS="$FLAGS" its2-test > "$OUT/its2-test.log" 2>&1 || rc=1
