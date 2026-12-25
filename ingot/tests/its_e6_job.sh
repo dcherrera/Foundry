@@ -58,8 +58,10 @@ MACH=$1
 CORP=$2
 DIR=$3
 shift 3
-if [ "$DIR" = c3 ]; then
-    DIR=build/e6_c3_$MACH
+C3=
+if [ "$DIR" = c3 ]; then             # generated here; only this job removes it
+    C3=build/e6_c3_$MACH
+    DIR=$C3
     sh tests/its_e6_c3.sh "$DIR" || exit 1
 fi
 RES=$OUT/e6_${MACH}_$(echo "$CORP" | tr 'A-Z' 'a-z')_$(echo "$1" | cut -d: -f1).tsv
@@ -80,7 +82,8 @@ awk -F'\t' '!/^#/ && $1 != "machine" && $8 != "FAIL" {
         printf "@assay metric step=0 %s_fast_ratio_vs_zstd3=%.4f\n", k, $9 / fb[k, "ours1"]
 }' "$RES"
 cat "$RES"
-rm -rf "$WORK" build/e6_c3_$MACH
+rm -rf "$WORK"
+[ -z "$C3" ] || rm -rf "$C3"
 echo "@assay done"
 echo "its_e6_job: matrix exit $rc"
 exit $rc
