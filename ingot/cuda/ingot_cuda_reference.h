@@ -20,6 +20,7 @@
 #define FOUNDRY_INGOT_CUDA_REFERENCE_H
 
 #include "ingot/cuda/ingot_cuda_device.h"
+#include "ingot/cuda/ingot_cuda_walk.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -41,6 +42,19 @@ void ingot_cuda_reference_run(const ingot_cuda_params *p);
  * Thread-safe: yes   Reentrant: yes   Signal-safe: yes
  */
 uint32_t ingot_cuda_step_weights(uint32_t kind);
+
+/**
+ * Run a walk (ingot_cuda_walk.h) on the CPU as `workers` half-warps would: items taken in order
+ * from *next, every worker advanced one step (16 weights) per pass; with a nonzero seed each
+ * worker sits a pass out at random (uneven speeds), so the interleavings vary. A worker whose
+ * rows are not ready waits. A pass where no worker can move while items are held is a stall;
+ * a worker stalled more than wait_limit passes gives the wait up (INGOT_CUDA_BAD_WAIT in its
+ * block's status) and decodes on, as the kernel's watchdog does.
+ * @return stalls (0 for a sound walk), or ~0 for no workers
+ *
+ * Thread-safe: yes (distinct walks)   Reentrant: yes   Signal-safe: no
+ */
+uint64_t ingot_cuda_reference_walk(const ingot_cuda_walk *w, uint32_t workers, uint64_t seed);
 
 #ifdef __cplusplus
 }
