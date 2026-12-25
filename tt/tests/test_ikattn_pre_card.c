@@ -434,7 +434,7 @@ static void run_sequence(const ft_tt_hardware_session *session, const char *labe
     const uint32_t pre_offset = (uint32_t)(((size_t)FT_TT_OP_ATTENTION_CONST_TILES * TILE_BYTES +
                                             (size_t)TABLE_ROWS * FT_TT_OP_IKATTN_BIAS_ROW_BYTES + 63u) & ~(size_t)63u);
     size_t rows_bad = 0, ring_bad = 0, red_rows_bad = 0, compared = 0, same = 0, outputs = 0;
-    double worst_pcc = 1.0, worst_abs = 0.0, near_h3 = 0.0, near16 = 0.0, near_hl = 0.0;
+    double worst_pcc = 1.0, worst_abs = 0.0, near_h3 = 0.0, near16 = 0.0, near_hl = 0.0, models_apart = 0.0;
     char text[200];
     int rc;
 
@@ -523,6 +523,7 @@ static void run_sequence(const ft_tt_hardware_session *session, const char *labe
             near_h3 += mean_abs(g_h3, g_actual, GROUP * HEAD_DIM);
             near16 += mean_abs(g_points, g_actual, GROUP * HEAD_DIM);
             near_hl += mean_abs(g_hl, g_actual, GROUP * HEAD_DIM);
+            models_apart += mean_abs(g_hl, g_h3, GROUP * HEAD_DIM);
             for (uint32_t i = 0; i < GROUP * HEAD_DIM; i++)
                 same += ft_inksw_model_bits(g_h3[i]) == ft_inksw_model_bits(g_actual[i]);
             outputs += GROUP * HEAD_DIM;
@@ -541,9 +542,14 @@ static void run_sequence(const ft_tt_hardware_session *session, const char *labe
              label);
     ft_tt_test_check_fmt(text, compared == STEPS && near_h3 * 10.0 <= near16, "mean-abs %.3g vs %.3g",
                          near_h3 / (double)STEPS, near16 / (double)STEPS);
-    snprintf(text, sizeof text, "%s: the card is nearer the three-piece model than the hi / lo kernel's", label);
-    ft_tt_test_check_fmt(text, compared == STEPS && near_h3 < near_hl, "mean-abs %.3g vs %.3g", near_h3 / (double)STEPS,
-                         near_hl / (double)STEPS);
+    /* U6b: where the two models agree exactly "nearer" is undefined, so it is skipped */
+    if (models_apart > 0.0) {
+        snprintf(text, sizeof text, "%s: the card is nearer the three-piece model than the hi / lo kernel's", label);
+        ft_tt_test_check_fmt(text, compared == STEPS && near_h3 < near_hl, "mean-abs %.3g vs %.3g",
+                             near_h3 / (double)STEPS, near_hl / (double)STEPS);
+    } else {
+        printf("      %s: the three-piece and hi / lo models agree exactly; nearer is undefined here\n", label);
+    }
     snprintf(text, sizeof text, "%s: >= 95%% of the outputs equal the three-piece model's bit for bit", label);
     ft_tt_test_check_fmt(text, compared == STEPS && (double)same >= 0.95 * (double)outputs, "%zu of %zu", same,
                          outputs);

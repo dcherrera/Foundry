@@ -741,8 +741,14 @@ static void run_and_score(const ft_tt_hardware_session *session, const char *lab
         snprintf(text, sizeof text, "%s: the card is the three-piece arithmetic (>= 10x nearer it than the bf16 points)",
                  label);
         ft_tt_test_check_fmt(text, near_h3 * 10.0 <= near16, "mean-abs %.3g vs the bf16 points' %.3g", near_h3, near16);
-        snprintf(text, sizeof text, "%s: the card is nearer the three-piece model than the hi / lo kernel's", label);
-        ft_tt_test_check_fmt(text, near_h3 < near_hl, "mean-abs %.3g vs %.3g", near_h3, near_hl);
+        /* U6b: where the two models agree exactly (kv = 1) "nearer" is undefined, so the shape is skipped */
+        if (hl_ref > 0.0) {
+            snprintf(text, sizeof text, "%s: the card is nearer the three-piece model than the hi / lo kernel's",
+                     label);
+            ft_tt_test_check_fmt(text, near_h3 < near_hl, "mean-abs %.3g vs %.3g", near_h3, near_hl);
+        } else {
+            printf("      %s: the three-piece and hi / lo models agree exactly; nearer is undefined here\n", label);
+        }
         snprintf(text, sizeof text, "%s: >= 95%% of the outputs equal the three-piece model's bit for bit", label);
         ft_tt_test_check_fmt(text, (double)same >= 0.95 * (double)n, "%zu of %zu", same, n);
         printf("      %-44s pcc %.9f max-abs %.6f mean-abs %.3g | vs h3 %.3g (%zu/%zu same), hi/lo %.3g, "
