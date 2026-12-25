@@ -71,7 +71,8 @@ FUZZ_CC ?= /opt/homebrew/opt/llvm/bin/clang -isysroot $(shell xcrun --show-sdk-p
 
 .PHONY: all test clean bench its its-test its-asan its-fuzz parallel-tsan parallel-asan
 .PHONY: its2 its2-test its2-asan its2-tsan its2-fuzz its-enc-test its-enc-fuzz ingot-fuzz grid-asan grid-fuzz
-bench: $(B)/bench_ingot_qtensor $(B)/bench_ingot_plain_blocks $(B)/bench_ingot_reader $(B)/bench_ingot_sha256
+bench: $(B)/bench_ingot_qtensor $(B)/bench_ingot_plain_blocks $(B)/bench_ingot_reader $(B)/bench_ingot_sha256 \
+       $(B)/bench_ingot_match_deps $(B)/bench_ingot_match_speed $(B)/bench_ingot_source_sha
 all: $(B)/ingot $(TESTS)
 
 $(B):
@@ -253,6 +254,18 @@ $(B)/bench_ingot_sha256: tests/bench_ingot_sha256.c $(ROOT)/tt/convert/ft_sha256
 
 # Loader-style random-access decode speed: build/bench_ingot_reader FILE.ingot THREADS each|many
 $(B)/bench_ingot_reader: tests/bench_ingot_reader.c $(LIB_SRC) $(HEADERS) | $(B)
+	$(CC) $(CFLAGS) -o $@ $< $(LIB_SRC) $(LDLIBS)
+
+# Match-tensor dependency shape (on-device decode bounds): build/bench_ingot_match_deps FILE.ingot...
+$(B)/bench_ingot_match_deps: tests/bench_ingot_match_deps.c $(LIB_SRC) $(HEADERS) | $(B)
+	$(CC) $(CFLAGS) -o $@ $< $(LIB_SRC) $(LDLIBS)
+
+# CPU match decode speed on a payload-order prefix: build/bench_ingot_match_speed FILE.ingot THREADS
+$(B)/bench_ingot_match_speed: tests/bench_ingot_match_speed.c $(LIB_SRC) $(HEADERS) | $(B)
+	$(CC) $(CFLAGS) -o $@ $< $(LIB_SRC) $(LDLIBS)
+
+# Per-tensor SHA-256 of a .ingot's source file: build/bench_ingot_source_sha FILE.ingot SOURCE [match]
+$(B)/bench_ingot_source_sha: tests/bench_ingot_source_sha.c $(LIB_SRC) $(HEADERS) | $(B)
 	$(CC) $(CFLAGS) -o $@ $< $(LIB_SRC) $(LDLIBS)
 
 # The same with the source-grid decoder broken (INGOT_Q8GRID_RED, as test_ingot_grid_redN): on a
