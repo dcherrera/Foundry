@@ -17,6 +17,7 @@
 
 #include "pth/pth.h"
 
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -37,6 +38,7 @@
 
 typedef struct {
     char name[512];
+    uint16_t method;       /* 0 = stored; anything else is refused when the entry is read */
     uint32_t compressed_size;
     uint32_t uncompressed_size;
     uint32_t local_header_offset;
@@ -60,19 +62,46 @@ static uint32_t read_u32(const uint8_t *p) {
            ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
 }
 
-static zip_archive *zip_open(const char *path) {
+/* The reason a call failed: into err when the caller gave one, else to stderr. */
+static void pt_err(char *err, size_t cap, const char *fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    if (err && cap) {
+        vsnprintf(err, cap, fmt, ap);
+    } else {
+        fputs("pth: ", stderr);
+        vfprintf(stderr, fmt, ap);
+        fputc('\n', stderr);
+    }
+    va_end(ap);
+}
+
+/* The bytes of a stored entry, or NULL with the reason. */
+static const uint8_t *zip_entry_bytes(const zip_entry *e, char *err, size_t cap) {
+    if (e->method != 0) {
+        pt_err(err, cap, "%s: compressed zip entry (method %u); only stored entries are read", e->name, e->method);
+        return NULL;
+    }
+    if (!e->data || e->compressed_size != e->uncompressed_size) {
+        pt_err(err, cap, "%s: entry data outside the file", e->name);
+        return NULL;
+    }
+    return e->data;
+}
+
+static zip_archive *zip_open(const char *path, char *err, size_t cap) {
     int fd = open(path, O_RDONLY);
-    if (fd < 0) return NULL;
+    if (fd < 0) { pt_err(err, cap, "%s: cannot open", path); return NULL; }
 
     struct stat st;
     if (fstat(fd, &st) < 0) { close(fd); return NULL; }
     size_t file_size = (size_t)st.st_size;
 
-    if (file_size < 22) { close(fd); return NULL; } /* min EOCD size */
+    if (file_size < 22) { close(fd); pt_err(err, cap, "%s: not a zip file", path); return NULL; }
 
     uint8_t *base = mmap(NULL, file_size, PROT_READ, MAP_PRIVATE, fd, 0);
     close(fd);
-    if (base == MAP_FAILED) return NULL;
+    if (base == MAP_FAILED) { pt_err(err, cap, "%s: mmap failed", path); return NULL; }
 
     /* Find End of Central Directory (scan backwards) */
     const uint8_t *eocd = NULL;
@@ -84,12 +113,17 @@ static zip_archive *zip_open(const char *path) {
         }
         if (i == 0) break;
     }
-    if (!eocd) { munmap(base, file_size); return NULL; }
+    if (!eocd) { munmap(base, file_size); pt_err(err, cap, "%s: not a zip file", path); return NULL; }
 
     uint16_t n_entries = read_u16(eocd + 10);
     uint32_t cd_offset = read_u32(eocd + 16);
 
-    if (cd_offset >= file_size) { munmap(base, file_size); return NULL; }
+    if (n_entries == 0xFFFF || cd_offset == 0xFFFFFFFFu) {
+        munmap(base, file_size);
+        pt_err(err, cap, "%s: zip64 archives are not supported", path);
+        return NULL;
+    }
+    if (cd_offset >= file_size) { munmap(base, file_size); pt_err(err, cap, "%s: bad zip directory", path); return NULL; }
 
     /* Parse central directory */
     zip_entry *entries = calloc(n_entries, sizeof(zip_entry));
@@ -103,6 +137,7 @@ static zip_archive *zip_open(const char *path) {
         uint16_t name_len = read_u16(p + 28);
         uint16_t extra_len = read_u16(p + 30);
         uint16_t comment_len = read_u16(p + 32);
+        entries[i].method = read_u16(p + 10);
         entries[i].compressed_size = read_u32(p + 20);
         entries[i].uncompressed_size = read_u32(p + 24);
         entries[i].local_header_offset = read_u32(p + 42);
@@ -119,8 +154,9 @@ static zip_archive *zip_open(const char *path) {
             if (read_u32(lf) == ZIP_LF_SIG) {
                 uint16_t lf_name_len = read_u16(lf + 26);
                 uint16_t lf_extra_len = read_u16(lf + 28);
-                size_t data_off = lf_off + 30 + lf_name_len + lf_extra_len;
-                if (data_off <= file_size) {
+                size_t data_off = (size_t)lf_off + 30 + lf_name_len + lf_extra_len;
+                if (entries[i].compressed_size != 0xFFFFFFFFu &&
+                    data_off + entries[i].compressed_size <= file_size) {
                     entries[i].data = base + data_off;
                     entries[i].data_size = entries[i].uncompressed_size;
                 }
@@ -141,6 +177,7 @@ static zip_archive *zip_open(const char *path) {
 fail:
     free(entries);
     munmap(base, file_size);
+    pt_err(err, cap, "%s: bad zip directory", path);
     return NULL;
 }
 
@@ -229,6 +266,7 @@ enum pk_type {
     PK_T_PERSID,       /* persistent ID (storage reference) */
     PK_T_MARK,
     PK_T_BYTES,
+    PK_T_TENSOR,       /* a _rebuild_tensor_v2 result: ival = index into result.tensors */
 };
 
 typedef struct pk_item pk_item;
@@ -254,7 +292,9 @@ typedef struct {
     char storage_key[64];     /* string key like "0", "1", etc. */
     int64_t shape[8];
     int ndim;
-    int64_t offset;           /* byte offset into storage */
+    int64_t stride[8];
+    int nstride;              /* -1 = no stride tuple in the pickle */
+    int64_t offset;           /* element offset into storage */
 } pkl_tensor_info;
 
 typedef struct {
@@ -264,27 +304,99 @@ typedef struct {
 } pkl_result;
 
 #define PK_STACK_MAX 2048
-#define PK_MEMO_MAX 1024
+#define PK_MEMO_LIMIT (1u << 20)   /* memo entries a pickle may use (torch.save puts a few per tensor) */
 
 typedef struct {
     pk_item stack[PK_STACK_MAX];
     int sp;
-    pk_item memo[PK_MEMO_MAX];
-    int memo_used[PK_MEMO_MAX];
+    pk_item *memo;            /* grown on demand to memo_cap entries */
+    unsigned char *memo_used;
+    uint32_t memo_cap, memo_count;
     pkl_result result;
     const uint8_t *data;
     size_t size;
     size_t pos;
+    unsigned flags;           /* PT_OPEN_* */
+    int broken;               /* 1 = stack underflow (fatal when strict), 2 = overflow (always fatal) */
+    char *err;
+    size_t err_cap;
 } pk_state;
 
 static void pk_push(pk_state *s, pk_item item) {
     if (s->sp < PK_STACK_MAX) s->stack[s->sp++] = item;
+    else s->broken |= 2;
+}
+
+/* Room for memo[idx]: 0, or -1 past PK_MEMO_LIMIT or out of memory. */
+static int pk_memo_room(pk_state *s, uint32_t idx) {
+    if (idx < s->memo_cap) return 0;
+    if (idx >= PK_MEMO_LIMIT) return -1;
+    uint32_t cap = s->memo_cap ? s->memo_cap : 256;
+    while (cap <= idx) cap *= 2;
+    if (cap > PK_MEMO_LIMIT) cap = PK_MEMO_LIMIT;
+    pk_item *m = realloc(s->memo, cap * sizeof(*m));
+    if (!m) return -1;
+    s->memo = m;
+    unsigned char *u = realloc(s->memo_used, cap);
+    if (!u) return -1;
+    memset(u + s->memo_cap, 0, cap - s->memo_cap);
+    s->memo_used = u;
+    s->memo_cap = cap;
+    return 0;
+}
+
+/* memo[idx] = top of stack (nothing on an empty stack); -1 with the reason when it cannot be kept. */
+static int pk_memo_put(pk_state *s, uint32_t idx) {
+    if (s->sp <= 0) return 0;
+    if (pk_memo_room(s, idx) != 0) {
+        pt_err(s->err, s->err_cap, "pickle memo index %u: past %u entries or out of memory", idx, PK_MEMO_LIMIT);
+        return -1;
+    }
+    if (!s->memo_used[idx]) s->memo_count++;
+    s->memo[idx] = s->stack[s->sp - 1];
+    s->memo_used[idx] = 1;
+    return 0;
 }
 
 static pk_item pk_pop(pk_state *s) {
     if (s->sp > 0) return s->stack[--s->sp];
+    s->broken |= 1;
     pk_item empty = {0};
     return empty;
+}
+
+/* The opcodes torch.save writes for a state_dict (protocol 2): the strict allowlist. */
+static int pk_strict_op(uint8_t op) {
+    static const uint8_t ok[] = {
+        0x80 /* PROTO */, 0x2e /* STOP */, 0x28 /* MARK */, 0x29 /* EMPTY_TUPLE */, 0x74 /* TUPLE */,
+        0x85, 0x86, 0x87 /* TUPLE1-3 */, 0x7d /* EMPTY_DICT */, 0x73 /* SETITEM */, 0x75 /* SETITEMS */,
+        0x58 /* BINUNICODE */, 0x8c /* SHORT_BINUNICODE */, 0x4b, 0x4d, 0x4a /* BININT1/2/BININT */,
+        0x8a /* LONG1 */, 0x88, 0x89 /* NEWTRUE/NEWFALSE */, 0x4e /* NONE */, 0x51 /* BINPERSID */,
+        0x52 /* REDUCE */, 0x63 /* GLOBAL */, 0x62 /* BUILD */, 0x71, 0x72 /* BINPUT */, 0x68, 0x6a /* BINGET */,
+    };
+    for (size_t i = 0; i < sizeof(ok); i++)
+        if (ok[i] == op) return 1;
+    return 0;
+}
+
+/* GLOBALs a plain state_dict needs. */
+static int pk_strict_global(const char *g) {
+    if (strcmp(g, "collections.OrderedDict") == 0) return 1;
+    if (strcmp(g, "torch._utils._rebuild_tensor_v2") == 0) return 1;
+    if (strncmp(g, "torch.", 6) == 0) {
+        const char *c = g + 6;
+        size_t n = strlen(c);
+        return n > 7 && strcmp(c + n - 7, "Storage") == 0 && strchr(c, '.') == NULL;
+    }
+    return 0;
+}
+
+/* Name tensors from key/value pairs whose value is a tensor. */
+static void pk_name_pair(pk_state *s, const pk_item *key, const pk_item *val) {
+    if (key->type != PK_T_STRING || val->type != PK_T_TENSOR) return;
+    if (val->ival < 0 || val->ival >= s->result.n_tensors) return;
+    pkl_tensor_info *t = &s->result.tensors[val->ival];
+    if (t->name[0] == '\0') strncpy(t->name, key->sval, sizeof(t->name) - 1);
 }
 
 static int pk_find_mark(pk_state *s) {
@@ -354,7 +466,17 @@ static void pk_handle_persid(pk_state *s) {
 
 static int pk_parse(pk_state *s) {
     while (s->pos < s->size) {
+        if ((s->broken & 2) || ((s->flags & PT_OPEN_STRICT) && s->broken)) {
+            pt_err(s->err, s->err_cap, "pickle stack %s before offset %zu",
+                   (s->broken & 2) ? "overflow" : "underflow", s->pos);
+            return -1;
+        }
         uint8_t op = s->data[s->pos++];
+        if ((s->flags & PT_OPEN_STRICT) && !pk_strict_op(op)) {
+            pt_err(s->err, s->err_cap, "pickle opcode 0x%02x at offset %zu is not part of a plain state_dict",
+                   op, s->pos - 1);
+            return -1;
+        }
 
         switch (op) {
         case PK_PROTO: {
@@ -412,39 +534,16 @@ static int pk_parse(pk_state *s) {
             pk_push(s, t);
             break;
         }
-        case PK_TUPLE1: {
-            pk_item a = pk_pop(s);
-            pk_item t = {0};
-            t.type = PK_T_TUPLE;
-            t.seq.items = malloc(sizeof(pk_item));
-            t.seq.count = 1;
-            t.seq.items[0] = a;
-            pk_push(s, t);
-            break;
-        }
-        case PK_TUPLE2: {
-            pk_item b = pk_pop(s);
-            pk_item a = pk_pop(s);
-            pk_item t = {0};
-            t.type = PK_T_TUPLE;
-            t.seq.items = malloc(2 * sizeof(pk_item));
-            t.seq.count = 2;
-            t.seq.items[0] = a;
-            t.seq.items[1] = b;
-            pk_push(s, t);
-            break;
-        }
+        case PK_TUPLE1:
+        case PK_TUPLE2:
         case PK_TUPLE3: {
-            pk_item c = pk_pop(s);
-            pk_item b = pk_pop(s);
-            pk_item a = pk_pop(s);
+            int count = op - PK_TUPLE1 + 1;
             pk_item t = {0};
             t.type = PK_T_TUPLE;
-            t.seq.items = malloc(3 * sizeof(pk_item));
-            t.seq.count = 3;
-            t.seq.items[0] = a;
-            t.seq.items[1] = b;
-            t.seq.items[2] = c;
+            t.seq.items = malloc((size_t)count * sizeof(pk_item));
+            t.seq.count = count;
+            for (int i = count - 1; i >= 0; i--)
+                t.seq.items[i] = pk_pop(s);
             pk_push(s, t);
             break;
         }
@@ -489,70 +588,42 @@ static int pk_parse(pk_state *s) {
         case PK_SETITEM: {
             pk_item val = pk_pop(s);
             pk_item key = pk_pop(s);
-            /* If this is a state_dict entry, assign name to the last tensor */
-            if (key.type == PK_T_STRING && s->result.n_tensors > 0) {
-                pkl_tensor_info *last = &s->result.tensors[s->result.n_tensors - 1];
-                if (last->name[0] == '\0') {
-                    strncpy(last->name, key.sval, sizeof(last->name) - 1);
-                }
-            }
-            (void)val;
+            pk_name_pair(s, &key, &val);
             break;
         }
         case PK_SETITEMS: {
             int mark = pk_find_mark(s);
-            if (mark < 0) break;
-            /* Walk key-value pairs and assign tensor names.
-             * Stack between mark+1 and sp has pairs: key, value, key, value, ...
-             * But the stack may have overflowed (PK_STACK_MAX=256) if there are
-             * many tensors. In that case, items were silently dropped. */
-            int name_idx = 0;
-            for (int i = mark + 1; i + 1 < s->sp; i += 2) {
-                if (s->stack[i].type == PK_T_STRING) {
-                    /* Find next unnamed tensor and assign */
-                    for (int t = name_idx; t < s->result.n_tensors; t++) {
-                        if (s->result.tensors[t].name[0] == '\0') {
-                            strncpy(s->result.tensors[t].name, s->stack[i].sval,
-                                    sizeof(s->result.tensors[t].name) - 1);
-                            name_idx = t + 1;
-                            break;
-                        }
-                    }
-                }
+            if (mark < 0) {
+                pt_err(s->err, s->err_cap, "SETITEMS without MARK at offset %zu", s->pos - 1);
+                return -1;
             }
+            /* key, value, key, value, ... above the mark: values that are tensors take the key as name */
+            if ((s->sp - mark - 1) % 2 != 0) {
+                pt_err(s->err, s->err_cap, "SETITEMS with an odd item count at offset %zu", s->pos - 1);
+                return -1;
+            }
+            for (int i = mark + 1; i + 1 < s->sp; i += 2)
+                pk_name_pair(s, &s->stack[i], &s->stack[i + 1]);
             s->sp = mark; /* pop mark + all items */
             break;
         }
 
-        case PK_SHORT_BINUNICODE: {
-            if (s->pos >= s->size) return -1;
-            uint8_t len = s->data[s->pos++];
+        case PK_SHORT_BINUNICODE:
+        case PK_BINUNICODE:
+        case PK_SHORT_BINSTRING:
+        case PK_SHORT_BINBYTES:
+        case PK_BINBYTES: {
+            size_t w = (op == PK_BINUNICODE || op == PK_BINBYTES) ? 4 : 1;
+            if (s->pos + w > s->size) return -1;
+            uint32_t len = w == 1 ? s->data[s->pos] : read_u32(s->data + s->pos);
+            s->pos += w;
+            if (len > s->size - s->pos) return -1;
             pk_item str = {0};
-            str.type = PK_T_STRING;
+            str.type = (op == PK_SHORT_BINBYTES || op == PK_BINBYTES) ? PK_T_BYTES : PK_T_STRING;
             pk_read_string(s, str.sval, sizeof(str.sval), len);
             pk_push(s, str);
             break;
         }
-        case PK_BINUNICODE: {
-            if (s->pos + 4 > s->size) return -1;
-            uint32_t len = read_u32(s->data + s->pos);
-            s->pos += 4;
-            pk_item str = {0};
-            str.type = PK_T_STRING;
-            pk_read_string(s, str.sval, sizeof(str.sval), len);
-            pk_push(s, str);
-            break;
-        }
-        case PK_SHORT_BINSTRING: {
-            if (s->pos >= s->size) return -1;
-            uint8_t len = s->data[s->pos++];
-            pk_item str = {0};
-            str.type = PK_T_STRING;
-            pk_read_string(s, str.sval, sizeof(str.sval), len);
-            pk_push(s, str);
-            break;
-        }
-
         case PK_BININT1: {
             if (s->pos >= s->size) return -1;
             pk_item n = {0};
@@ -613,26 +684,6 @@ static int pk_parse(pk_state *s) {
             break;
         }
 
-        case PK_SHORT_BINBYTES: {
-            if (s->pos >= s->size) return -1;
-            uint8_t len = s->data[s->pos++];
-            pk_item b = {0};
-            b.type = PK_T_BYTES;
-            pk_read_string(s, b.sval, sizeof(b.sval), len);
-            pk_push(s, b);
-            break;
-        }
-        case PK_BINBYTES: {
-            if (s->pos + 4 > s->size) return -1;
-            uint32_t len = read_u32(s->data + s->pos);
-            s->pos += 4;
-            pk_item b = {0};
-            b.type = PK_T_BYTES;
-            pk_read_string(s, b.sval, sizeof(b.sval), len);
-            pk_push(s, b);
-            break;
-        }
-
         case PK_GLOBAL: {
             /* Read "module\nclass\n" */
             pk_item g = {0};
@@ -650,11 +701,12 @@ static int pk_parse(pk_state *s) {
             if (s->pos < s->size) s->pos++; /* skip \n */
             snprintf(g.sval, sizeof(g.sval), "%s.%s", module, cls);
 
-            /* Security: only allow known torch/collections classes */
-            if (strstr(g.sval, "torch") == NULL &&
-                strstr(g.sval, "collections") == NULL &&
-                strstr(g.sval, "_codecs") == NULL) {
-                fprintf(stderr, "pth: blocked GLOBAL: %s\n", g.sval);
+            /* Security: only allow known torch/collections classes (strict: exactly the state_dict set) */
+            if ((s->flags & PT_OPEN_STRICT) ? !pk_strict_global(g.sval)
+                                            : (strstr(g.sval, "torch") == NULL &&
+                                               strstr(g.sval, "collections") == NULL &&
+                                               strstr(g.sval, "_codecs") == NULL)) {
+                pt_err(s->err, s->err_cap, "blocked GLOBAL %s", g.sval);
                 return -1;
             }
             pk_push(s, g);
@@ -677,47 +729,47 @@ static int pk_parse(pk_state *s) {
             /* Pop args tuple, pop callable, call callable(args) */
             pk_item args = pk_pop(s);
             pk_item callable = pk_pop(s);
+            pk_item r = {0};
+            r.type = PK_T_NONE;
 
             if (callable.type == PK_T_GLOBAL &&
                 strstr(callable.sval, "_rebuild_tensor_v2")) {
-                /* args is a tuple: (storage, offset, shape, stride, ...) */
-                /* storage is a PERSID, shape is a tuple of ints */
-                if (args.type == PK_T_TUPLE && args.seq.count >= 3) {
+                /* args: (storage PERSID, offset, shape tuple, stride tuple, requires_grad, hooks) */
+                int ok = args.type == PK_T_TUPLE && args.seq.count >= 4 &&
+                         args.seq.items[0].type == PK_T_PERSID && args.seq.items[1].type == PK_T_INT &&
+                         args.seq.items[2].type == PK_T_TUPLE && args.seq.items[2].seq.count <= 8 &&
+                         args.seq.items[3].type == PK_T_TUPLE &&
+                         args.seq.items[3].seq.count == args.seq.items[2].seq.count;
+                for (int i = 0; ok && i < args.seq.items[2].seq.count; i++)
+                    ok = args.seq.items[2].seq.items[i].type == PK_T_INT &&
+                         args.seq.items[3].seq.items[i].type == PK_T_INT;
+                if (ok) {
                     pkl_tensor_info ti = {0};
-                    /* Name will be assigned later by SETITEM */
-
-                    /* Storage info from persistent ID (item 0) */
-                    pk_item *storage = &args.seq.items[0];
-                    if (storage->type == PK_T_PERSID) {
-                        /* sval is "key:torch.XxxStorage" */
-                        char *colon = strchr(storage->sval, ':');
-                        if (colon) {
-                            *colon = '\0';
-                            strncpy(ti.storage_key, storage->sval, sizeof(ti.storage_key) - 1);
-                            strncpy(ti.storage_class, colon + 1, sizeof(ti.storage_class) - 1);
-                            /* Extract just the storage class name */
-                            char *dot = strrchr(ti.storage_class, '.');
-                            if (dot) {
-                                memmove(ti.storage_class, dot + 1, strlen(dot + 1) + 1);
-                            }
-                        }
+                    /* Name will be assigned later by SETITEM(S) */
+                    /* sval is "key:torch.XxxStorage" */
+                    char sv[sizeof(args.seq.items[0].sval)];
+                    memcpy(sv, args.seq.items[0].sval, sizeof(sv));
+                    char *colon = strchr(sv, ':');
+                    if (colon) {
+                        *colon = '\0';
+                        strncpy(ti.storage_key, sv, sizeof(ti.storage_key) - 1);
+                        const char *dot = strrchr(colon + 1, '.');
+                        strncpy(ti.storage_class, dot ? dot + 1 : colon + 1, sizeof(ti.storage_class) - 1);
                     }
-
-                    /* Offset (item 1) */
-                    if (args.seq.items[1].type == PK_T_INT)
-                        ti.offset = args.seq.items[1].ival;
-
-                    /* Shape (item 2) - tuple of ints */
-                    pk_item *shape = &args.seq.items[2];
-                    if (shape->type == PK_T_TUPLE) {
-                        ti.ndim = shape->seq.count < 8 ? shape->seq.count : 8;
-                        for (int i = 0; i < ti.ndim; i++) {
-                            if (shape->seq.items[i].type == PK_T_INT)
-                                ti.shape[i] = shape->seq.items[i].ival;
-                        }
+                    ti.offset = args.seq.items[1].ival;
+                    ti.ndim = args.seq.items[2].seq.count;
+                    ti.nstride = ti.ndim;
+                    for (int i = 0; i < ti.ndim; i++) {
+                        ti.shape[i] = args.seq.items[2].seq.items[i].ival;
+                        ti.stride[i] = args.seq.items[3].seq.items[i].ival;
                     }
-
+                    r.type = PK_T_TENSOR;
+                    r.ival = s->result.n_tensors;
                     pkl_add_tensor(&s->result, &ti);
+                } else if (s->flags & PT_OPEN_STRICT) {
+                    pt_err(s->err, s->err_cap, "_rebuild_tensor_v2 with unexpected arguments at offset %zu",
+                           s->pos - 1);
+                    return -1;
                 }
                 /* Free tuple items */
                 if (args.type == PK_T_TUPLE && args.seq.items) {
@@ -737,14 +789,18 @@ static int pk_parse(pk_state *s) {
                     free(args.seq.items);
                 break;
             } else {
-                /* Unknown REDUCE — push None */
+                if (s->flags & PT_OPEN_STRICT) {
+                    pt_err(s->err, s->err_cap, "REDUCE on %s at offset %zu is not part of a plain state_dict",
+                           callable.type == PK_T_GLOBAL ? callable.sval : "a non-GLOBAL", s->pos - 1);
+                    return -1;
+                }
+                /* Unknown REDUCE: a wrapper of a tensor (e.g. _rebuild_parameter) passes it on, else None */
+                if (args.type == PK_T_TUPLE && args.seq.count > 0 && args.seq.items[0].type == PK_T_TENSOR)
+                    r = args.seq.items[0];
                 if (args.type == PK_T_TUPLE && args.seq.items)
                     free(args.seq.items);
             }
 
-            /* Push a placeholder result */
-            pk_item r = {0};
-            r.type = PK_T_NONE;
             pk_push(s, r);
             break;
         }
@@ -761,44 +817,28 @@ static int pk_parse(pk_state *s) {
             pk_handle_persid(s);
             break;
 
-        case PK_BINPUT: {
-            if (s->pos >= s->size) return -1;
-            int idx = s->data[s->pos++];
-            if (idx < PK_MEMO_MAX && s->sp > 0) {
-                s->memo[idx] = s->stack[s->sp - 1];
-                s->memo_used[idx] = 1;
-            }
-            break;
-        }
+        case PK_BINPUT:
         case PK_LONG_BINPUT: {
-            if (s->pos + 4 > s->size) return -1;
-            uint32_t idx = read_u32(s->data + s->pos);
-            s->pos += 4;
-            if (idx < PK_MEMO_MAX && s->sp > 0) {
-                s->memo[idx] = s->stack[s->sp - 1];
-                s->memo_used[idx] = 1;
-            }
+            size_t w = op == PK_BINPUT ? 1 : 4;
+            if (s->pos + w > s->size) return -1;
+            uint32_t idx = w == 1 ? s->data[s->pos] : read_u32(s->data + s->pos);
+            s->pos += w;
+            if (pk_memo_put(s, idx) != 0) return -1;
             break;
         }
-        case PK_BINGET: {
-            if (s->pos >= s->size) return -1;
-            int idx = s->data[s->pos++];
-            if (idx < PK_MEMO_MAX && s->memo_used[idx])
-                pk_push(s, s->memo[idx]);
-            else {
-                pk_item n = {0};
-                n.type = PK_T_NONE;
-                pk_push(s, n);
-            }
-            break;
-        }
+        case PK_BINGET:
         case PK_LONG_BINGET: {
-            if (s->pos + 4 > s->size) return -1;
-            uint32_t idx = read_u32(s->data + s->pos);
-            s->pos += 4;
-            if (idx < PK_MEMO_MAX && s->memo_used[idx])
+            size_t w = op == PK_BINGET ? 1 : 4;
+            if (s->pos + w > s->size) return -1;
+            uint32_t idx = w == 1 ? s->data[s->pos] : read_u32(s->data + s->pos);
+            s->pos += w;
+            if (idx < s->memo_cap && s->memo_used[idx]) {
                 pk_push(s, s->memo[idx]);
-            else {
+            } else {
+                if (s->flags & PT_OPEN_STRICT) {
+                    pt_err(s->err, s->err_cap, "BINGET of unset memo %u at offset %zu", idx, s->pos);
+                    return -1;
+                }
                 pk_item n = {0};
                 n.type = PK_T_NONE;
                 pk_push(s, n);
@@ -806,22 +846,13 @@ static int pk_parse(pk_state *s) {
             break;
         }
         case PK_MEMOIZE: {
-            /* Memoize top of stack at next memo index */
-            /* Find next free slot */
-            for (int i = 0; i < PK_MEMO_MAX; i++) {
-                if (!s->memo_used[i]) {
-                    if (s->sp > 0) {
-                        s->memo[i] = s->stack[s->sp - 1];
-                        s->memo_used[i] = 1;
-                    }
-                    break;
-                }
-            }
+            /* Memoize top of stack at index len(memo), as pickle does */
+            if (pk_memo_put(s, s->memo_count) != 0) return -1;
             break;
         }
 
         default:
-            fprintf(stderr, "pth: unknown pickle opcode 0x%02x at offset %zu\n",
+            pt_err(s->err, s->err_cap, "unknown pickle opcode 0x%02x at offset %zu",
                     op, s->pos - 1);
             return -1;
         }
@@ -857,106 +888,110 @@ struct pt_file {
 };
 
 pt_file *pt_open(const char *path) {
+    return pt_open_ex(path, 0, NULL, 0);
+}
+
+pt_file *pt_open_ex(const char *path, unsigned flags, char *err, size_t err_cap) {
+    if (err && err_cap) err[0] = '\0';
     if (!path) return NULL;
 
-    zip_archive *zip = zip_open(path);
+    zip_archive *zip = zip_open(path, err, err_cap);
     if (!zip) return NULL;
 
-    /* Find the pickle file */
+    pt_file *f = NULL;
+    pk_state *pks = NULL;
     const zip_entry *pkl_entry = zip_find_suffix(zip, "data.pkl");
-    if (!pkl_entry || !pkl_entry->data) {
-        zip_close(zip);
-        return NULL;
-    }
+    if (!pkl_entry) { pt_err(err, err_cap, "%s: no data.pkl", path); goto fail; }
+    const uint8_t *pkl_bytes = zip_entry_bytes(pkl_entry, err, err_cap);
+    if (!pkl_bytes) goto fail;
 
-    /* Parse pickle */
-    pk_state *pks = calloc(1, sizeof(pk_state));
-    if (!pks) { zip_close(zip); return NULL; }
-    pks->data = pkl_entry->data;
+    pks = calloc(1, sizeof(pk_state));
+    if (!pks) goto fail;
+    pks->data = pkl_bytes;
     pks->size = pkl_entry->data_size;
+    pks->flags = flags;
+    pks->err = err;
+    pks->err_cap = err_cap;
 
-    /* Single-pass parse: REDUCE adds tensors (unnamed), SETITEM/SETITEMS
-     * assigns names retroactively from the dict key strings. */
-    if (pk_parse(pks) < 0) {
-        free(pks->result.tensors);
-        free(pks);
-        zip_close(zip);
-        return NULL;
-    }
+    /* Single pass: REDUCE adds tensors (unnamed), SETITEM(S) names them from the dict keys. */
+    if (pk_parse(pks) < 0) goto fail;
+    if (pks->broken & 2) { pt_err(err, err_cap, "%s: pickle stack overflow", path); goto fail; }
 
     pkl_result *pkl = &pks->result;
-
-    /* Resolve storages: map each tensor's storage_key to a ZIP entry */
-    pt_file *f = malloc(sizeof(pt_file));
-    if (!f) {
-        free(pkl->tensors);
-        free(pks);
-        zip_close(zip);
-        return NULL;
-    }
-
+    f = calloc(1, sizeof(pt_file));
+    if (!f) goto fail;
     f->zip = zip;
     f->n_tensors = pkl->n_tensors;
-    f->tensors = calloc(pkl->n_tensors, sizeof(pt_tensor));
-    if (!f->tensors) {
-        free(pkl->tensors);
-        free(pks);
-        free(f);
-        zip_close(zip);
-        return NULL;
-    }
+    f->tensors = calloc(pkl->n_tensors ? pkl->n_tensors : 1, sizeof(pt_tensor));
+    if (!f->tensors) goto fail;
 
+    /* Storage entries sit beside data.pkl: "<prefix>data/<key>" (prefix "archive/" or the model name) */
+    size_t prefix_len = strlen(pkl_entry->name) - strlen("data.pkl");
     for (int i = 0; i < pkl->n_tensors; i++) {
         pkl_tensor_info *ti = &pkl->tensors[i];
         pt_tensor *pt = &f->tensors[i];
 
+        if (ti->name[0] == '\0') { pt_err(err, err_cap, "%s: tensor %d has no name", path, i); goto fail; }
+        for (int j = 0; j < i; j++)
+            if (strcmp(f->tensors[j].name, ti->name) == 0) {
+                pt_err(err, err_cap, "%s: duplicate tensor %s", path, ti->name);
+                goto fail;
+            }
         strncpy(pt->name, ti->name, sizeof(pt->name) - 1);
         pt->dtype = storage_class_to_dtype(ti->storage_class);
+        if (pt->dtype == FS_DTYPE_UNKNOWN) {
+            pt_err(err, err_cap, "%s: %s: unknown storage %s", path, ti->name, ti->storage_class);
+            goto fail;
+        }
         pt->ndim = ti->ndim;
         memcpy(pt->shape, ti->shape, sizeof(pt->shape));
+        memcpy(pt->stride, ti->stride, sizeof(pt->stride));
+        pt->storage_offset = ti->offset;
 
-        /* Compute total element count and data size */
+        /* Row-major only: any other layout would be read as the wrong values */
         size_t n_elements = 1;
-        for (int d = 0; d < pt->ndim; d++) n_elements *= (size_t)pt->shape[d];
+        for (int d = pt->ndim - 1; d >= 0; d--) {
+            if (pt->shape[d] < 0 || (pt->shape[d] > 1 && pt->stride[d] != (int64_t)n_elements)) {
+                pt_err(err, err_cap, "%s: %s: not a contiguous row-major tensor", path, ti->name);
+                goto fail;
+            }
+            n_elements *= (size_t)pt->shape[d];
+        }
         size_t elem_size = fs_dtype_size(pt->dtype);
         pt->data_size = n_elements * elem_size;
 
-        /* Find ZIP entry for this storage */
-        /* Try multiple naming patterns:
-         * "archive/data/KEY", "data/KEY", "archive/data.pkl/../data/KEY" */
-        char entry_name[512];
-        const zip_entry *ze = NULL;
-
-        /* Pattern 1: archive/data/KEY */
-        snprintf(entry_name, sizeof(entry_name), "archive/data/%s", ti->storage_key);
-        ze = zip_find(zip, entry_name);
-
-        if (!ze) {
-            /* Pattern 2: Try with prefix from pkl entry name */
-            /* e.g. if pkl is "RWKV-x070-World-0.1B.../data.pkl",
-             * storage is "RWKV-x070-World-0.1B.../data/0" */
-            const char *pkl_name = pkl_entry->name;
-            const char *pkl_suffix = strstr(pkl_name, "data.pkl");
-            if (pkl_suffix) {
-                size_t prefix_len = (size_t)(pkl_suffix - pkl_name);
-                snprintf(entry_name, sizeof(entry_name), "%.*sdata/%s",
-                         (int)prefix_len, pkl_name, ti->storage_key);
-                ze = zip_find(zip, entry_name);
-            }
+        char entry_name[640];
+        snprintf(entry_name, sizeof(entry_name), "%.*sdata/%s", (int)prefix_len, pkl_entry->name, ti->storage_key);
+        const zip_entry *ze = zip_find(zip, entry_name);
+        if (!ze) { pt_err(err, err_cap, "%s: %s: storage %s missing", path, ti->name, entry_name); goto fail; }
+        const uint8_t *bytes = zip_entry_bytes(ze, err, err_cap);
+        if (!bytes) goto fail;
+        if (ti->offset < 0 || (size_t)ti->offset > ze->data_size / elem_size ||
+            pt->data_size > ze->data_size - (size_t)ti->offset * elem_size) {
+            pt_err(err, err_cap, "%s: %s: tensor runs past its storage (%zu bytes)", path, ti->name,
+                   ze->data_size);
+            goto fail;
         }
-
-        if (ze && ze->data) {
-            size_t byte_offset = (size_t)ti->offset * elem_size;
-            if (byte_offset + pt->data_size <= ze->data_size)
-                pt->data = ze->data + byte_offset;
-            else if (byte_offset < ze->data_size)
-                pt->data = ze->data + byte_offset;
-        }
+        pt->data = bytes + (size_t)ti->offset * elem_size;
     }
 
     free(pkl->tensors);
+    free(pks->memo);
+    free(pks->memo_used);
     free(pks);
     return f;
+
+fail:
+    if (f) { free(f->tensors); free(f); }
+    if (pks) {
+        if (err && err_cap && !err[0]) pt_err(err, err_cap, "%s: bad pickle near offset %zu", path, pks->pos);
+        free(pks->result.tensors);
+        free(pks->memo);
+        free(pks->memo_used);
+        free(pks);
+    }
+    zip_close(zip);
+    return NULL;
 }
 
 int pt_tensor_count(const pt_file *f) {
