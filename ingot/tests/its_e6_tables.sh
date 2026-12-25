@@ -24,7 +24,7 @@ $8 == "FAIL" { failed[$1 " " $2 " " $3 " " $4 " " $5 " " $6 $7] = 1; nfail++; ne
 }
 function rt(r, b) { return b > 0 ? sprintf("%.2f", r / b) : "-" }
 function mb(v) { return v != "" ? sprintf("%.0f", v / 1024) : "-" }
-function rel(a, b) { return b > 0 ? sprintf("%.3f", a / b) : "-" }
+function rel(a, b) { return (a != "" && b > 0) ? sprintf("%.3f", a / b) : "-" }
 function upd(name, v, ctx) { if (!(name in worst) || v < worst[name]) { worst[name] = v; wctx[name] = ctx } }
 END {
     for (i = 1; i <= n; i++) {
@@ -50,8 +50,8 @@ END {
                 enc[k, "zstd19"], dec[k, "ours1"], dec[k, "ours2"], rnd[k, "ours2"], \
                 mb(rss[k, "ours2"])
             if (raw[k] < 65536) continue   # tiny parts: frame overhead, not the coder
-            if (fb[k, "ours1"] > 0) upd(m " fast ratio", fb[k, "zstd3"] / fb[k, "ours1"], ctx)
-            if (fb[k, "ours2"] > 0) upd(m " high ratio", fb[k, "zstd19"] / fb[k, "ours2"], ctx)
+            if (fb[k, "ours1"] > 0 && fb[k, "zstd3"] != "") upd(m " fast ratio", fb[k, "zstd3"] / fb[k, "ours1"], ctx)
+            if (fb[k, "ours2"] > 0 && fb[k, "zstd19"] != "") upd(m " high ratio", fb[k, "zstd19"] / fb[k, "ours2"], ctx)
             upd(m " fast enc", enc[k, "ours1"] + 0, ctx)
             upd(m " high enc", enc[k, "ours2"] + 0, ctx)
             if (f[4] == 1 && (f[5] == 0 || f[5] == 4)) {
