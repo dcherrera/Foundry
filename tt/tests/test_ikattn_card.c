@@ -20,7 +20,8 @@
  * Usage: FT_TT_FIRMWARE_DIR=<prog>/ikattn FT_TT_TENSIX_INDEX=76 ./build-ikattn/test_ikattn_card
  *   <prog>/ikattn
  *
- * @status New 2026-12-18; the gate and the running-state models 2026-12-19; hi / lo inputs 2026-12-23.
+ * @status New 2026-12-18; the gate and the running-state models 2026-12-19; hi / lo inputs 2026-12-23; three
+ *   pieces and the h3 model (tests/ft_tt_ikattn_h3_model.h) 2026-12-24.
  * @issues None
  * @todo None
  */
@@ -46,7 +47,7 @@
 #include "../ft_tt_watchdog.h"
 #include "ft_tt_attention_reference.h"
 #include "ft_tt_hardware_session.h"
-#include "ft_tt_ikattn_hilo_model.h"
+#include "ft_tt_ikattn_h3_model.h"
 #include "ft_tt_program_directory.h"
 #include "ft_tt_test_report.h"
 
@@ -63,7 +64,8 @@
 #define DIM_TILES (HEAD_DIM / TILE_DIM)
 #define GROUP     (Q_HEADS / KV_HEADS)
 #define REL       FT_TT_OP_IKATTN_REL_DIM
-#define AUX_TILES (1u + Q_HEADS * REL / TILE_DIM) /* logical: each a hi / lo pair */
+#define AUX_TILES (1u + Q_HEADS * REL / TILE_DIM) /* logical: each a piece triple */
+#define PIECES    FT_TT_OP_IKATTN_PIECES
 /** NOT group 0: a Q or aux offset that ignored the group would read head 0 and still look
  *  plausible. Group 5 = heads 15..17, whose relative queries straddle two aux tiles. */
 #define TEST_GROUP 5u
@@ -71,7 +73,7 @@
 #define MAX_KV_TILES (MAX_KV / TILE_DIM)
 #define TABLE_ROWS   (MAX_KV + 2048u)
 
-#define BLOCK_TILES_DEFAULT 8u
+#define BLOCK_TILES_DEFAULT 4u
 #define BLOCK_TILES_ENVIRONMENT "FT_TT_ATTN_BLOCK_TILES"
 
 /* Banks 2..5 (bank 1 is avoided on this card), at a base no engine uses during a test job. */
@@ -118,11 +120,11 @@ static float g_control[GROUP * HEAD_DIM];
 static float g_model[GROUP * HEAD_DIM];
 static float g_model16[GROUP * HEAD_DIM];
 static float g_modelll[GROUP * HEAD_DIM];
-static uint16_t g_query_tiles[Q_HEADS * 2u * DIM_TILES * TILE_ELEMENTS]; /* a head: its hi tiles, its lo tiles */
-static uint16_t g_aux_tiles[2u * AUX_TILES * TILE_ELEMENTS];
+static uint16_t g_query_tiles[Q_HEADS * PIECES * DIM_TILES * TILE_ELEMENTS]; /* a head: its pieces 0, 1, 2 */
+static uint16_t g_aux_tiles[PIECES * AUX_TILES * TILE_ELEMENTS];
 static uint16_t g_aux_half[AUX_TILES * TILE_ELEMENTS];
 static uint16_t g_output_tiles[Q_HEADS * DIM_TILES * TILE_ELEMENTS];
-static uint16_t g_region_tiles[MAX_KV_TILES * 2u * DIM_TILES * TILE_ELEMENTS];
+static uint16_t g_region_tiles[MAX_KV_TILES * PIECES * DIM_TILES * TILE_ELEMENTS];
 static uint16_t g_constants[FT_TT_OP_ATTENTION_CONST_TILES * TILE_ELEMENTS];
 
 static int device_write(const ft_tt_noc_access *noc, ft_tt_noc_coord where, uint32_t address,
@@ -191,18 +193,18 @@ static void row_from_tiles(const uint16_t *tiles, uint32_t first_tile, uint32_t 
                 tiles[(size_t)(first_tile + tile) * TILE_ELEMENTS + ft_tt_tile_face_index(row, col)]);
 }
 
-/** One head's cache (ft_tt_op_ikattn_kv_layout_init: a position tile's hi dim tiles, then its lo). */
+/** One head's cache (ft_tt_op_ikattn_kv_layout_init: a position tile's piece-0 dim tiles, then piece 1, then 2). */
 static void build_kv_region(const float *rows, uint32_t positions, uint16_t *out)
 {
     memset(out, 0, (size_t)g_cache.capacity_tiles * g_cache.dim_tiles * TILE_ELEMENTS * sizeof(out[0]));
     for (uint32_t p = 0; p < positions; p++)
         for (uint32_t e = 0; e < HEAD_DIM; e++) {
             const size_t face = ft_tt_tile_face_index(ft_tt_op_memory_position_row(p), e % TILE_DIM);
-            uint16_t hi, lo;
+            uint16_t piece[PIECES];
 
-            ft_tt_op_ikattn_hilo(rows[(size_t)p * HEAD_DIM + e], &hi, &lo);
-            out[ft_tt_op_ikattn_kv_tile_offset(&g_cache, 0u, p, e / TILE_DIM, 0u) / sizeof(out[0]) + face] = hi;
-            out[ft_tt_op_ikattn_kv_tile_offset(&g_cache, 0u, p, e / TILE_DIM, 1u) / sizeof(out[0]) + face] = lo;
+            ft_tt_op_ikattn_split3(rows[(size_t)p * HEAD_DIM + e], piece);
+            for (uint32_t q = 0; q < PIECES; q++)
+                out[ft_tt_op_ikattn_kv_tile_offset(&g_cache, 0u, p, e / TILE_DIM, q) / sizeof(out[0]) + face] = piece[q];
         }
 }
 
@@ -252,7 +254,8 @@ static void reference(const problem *p, float *out)
     }
 }
 
-/** The group's output under a model: 0 the card's hi / lo, 1 hi / lo with the lo x lo products, 2 the bf16 points. */
+/** The group's output under a model: 0 the card's three pieces (ft_ikm_h3), 1 the 2026-12-23 hi / lo kernel's,
+ *  2 the 2026-12-19 bf16 points. */
 static void model(const problem *p, int which, float *out)
 {
     for (uint32_t h = 0; h < GROUP; h++) {
@@ -261,7 +264,10 @@ static void model(const problem *p, int which, float *out)
         if (which == 2)
             ft_ikm_points16(&m, g_block_tiles * TILE_DIM, out + h * HEAD_DIM);
         else
-            ft_ikm_hilo(&m, g_block_tiles * TILE_DIM, which == 1, out + h * HEAD_DIM);
+            if (which == 1)
+                ft_ikm_hilo(&m, g_block_tiles * TILE_DIM, false, out + h * HEAD_DIM);
+            else
+                ft_ikm_h3(&m, g_block_tiles * TILE_DIM, out + h * HEAD_DIM);
     }
 }
 
@@ -380,7 +386,7 @@ static int run_one(const ft_tt_hardware_session *session, const problem *p)
     r.capacity_tiles = g_cache.capacity_tiles;
     r.query_row = ft_tt_op_memory_position_row(p->pos);
     r.bias_row0 = ft_tt_op_ikattn_bias_row0(p->d_at_row0, p->pos, 0u);
-    operand(&r.query, DRAM_BANK_Q, DRAM_BASE + TEST_GROUP * GROUP * 2u * DIM_TILES * TILE_BYTES);
+    operand(&r.query, DRAM_BANK_Q, DRAM_BASE + TEST_GROUP * GROUP * PIECES * DIM_TILES * TILE_BYTES);
     r.aux_address = DRAM_AUX_BASE;
     operand(&r.keys, DRAM_BANK_K, DRAM_BASE);
     operand(&r.values, DRAM_BANK_V, DRAM_BASE);
@@ -415,17 +421,26 @@ static int run_one(const ft_tt_hardware_session *session, const problem *p)
                                       &completed);
 }
 
-/** The aux operand's logical tiles as hi / lo pairs: `logical` [32 x AUX_TILES * 32] row-major fp32. */
-static void aux_pairs(const float *logical, uint16_t *out)
+/** One piece of x (ft_tt_op_ikattn_split3), as fp32. */
+static float piece_of(float x, uint32_t q)
 {
-    static float half[TILE_DIM * AUX_TILES * TILE_DIM];
+    uint16_t piece[PIECES];
 
-    for (int lo = 0; lo < 2; lo++) {
+    ft_tt_op_ikattn_split3(x, piece);
+    return ft_float_from_bf16(piece[q]);
+}
+
+/** The aux operand's logical tiles as piece triples: `logical` [32 x AUX_TILES * 32] row-major fp32. */
+static void aux_triples(const float *logical, uint16_t *out)
+{
+    static float part[TILE_DIM * AUX_TILES * TILE_DIM];
+
+    for (uint32_t q = 0; q < PIECES; q++) {
         for (size_t i = 0; i < TILE_DIM * AUX_TILES * TILE_DIM; i++)
-            half[i] = lo ? logical[i] - bf(logical[i]) : logical[i];
-        to_tiles(half, TILE_DIM, AUX_TILES * TILE_DIM, g_aux_half);
+            part[i] = piece_of(logical[i], q);
+        to_tiles(part, TILE_DIM, AUX_TILES * TILE_DIM, g_aux_half);
         for (uint32_t t = 0; t < AUX_TILES; t++)
-            memcpy(out + (size_t)(2u * t + (uint32_t)lo) * TILE_ELEMENTS, g_aux_half + (size_t)t * TILE_ELEMENTS,
+            memcpy(out + (size_t)(PIECES * t + q) * TILE_ELEMENTS, g_aux_half + (size_t)t * TILE_ELEMENTS,
                    TILE_ELEMENTS * sizeof(out[0]));
     }
 }
@@ -458,32 +473,33 @@ static void generate(const problem *p, uint64_t seed, float dead, float outlier,
         g_gate[i] = bf(3.0f * ft_tt_attention_random());
 }
 
-/** generate(), then everything uploaded hi / lo (Q scaled by the host in fp32), the table, the output poisoned. */
+/** generate(), then everything uploaded as three pieces (Q scaled by the host in fp32), the table, the output
+ *  poisoned. */
 static int upload(const ft_tt_hardware_session *session, const problem *p, uint64_t seed, float dead,
                   float outlier, float sink_level)
 {
     const uint32_t padded = ft_tt_op_attention_padded_tiles(p->kv, g_block_tiles) * TILE_DIM;
     const size_t region_bytes = (size_t)g_cache.capacity_tiles * g_cache.dim_tiles * TILE_BYTES;
     const float scale = 1.0f / sqrtf((float)HEAD_DIM);
-    static float activation[TILE_DIM * Q_HEADS * 2u * HEAD_DIM];
+    static float activation[TILE_DIM * Q_HEADS * PIECES * HEAD_DIM];
     static float aux[TILE_DIM * AUX_TILES * TILE_DIM];
     const uint32_t width = Q_HEADS * HEAD_DIM, row = ft_tt_op_memory_position_row(p->pos);
     int rc;
 
     generate(p, seed, dead, outlier, sink_level);
 
-    /* Q: head h's 2 * DIM_TILES tiles, Qs = q x scale's hi then its lo, in the query's row */
-    for (uint32_t i = 0; i < TILE_DIM * 2u * width; i++)
+    /* Q: head h's 3 * DIM_TILES tiles, Qs = q x scale's pieces 0, 1, 2, in the query's row */
+    for (uint32_t i = 0; i < TILE_DIM * PIECES * width; i++)
         activation[i] = bf(ft_tt_attention_random());
     for (uint32_t h = 0; h < Q_HEADS; h++)
         for (uint32_t e = 0; e < HEAD_DIM; e++) {
             const float x = g_query[h * HEAD_DIM + e] * scale;
-            float *at = activation + (size_t)row * 2u * width + (size_t)h * 2u * HEAD_DIM + e;
+            float *at = activation + (size_t)row * PIECES * width + (size_t)h * PIECES * HEAD_DIM + e;
 
-            at[0] = bf(x);
-            at[HEAD_DIM] = x - bf(x);
+            for (uint32_t q = 0; q < PIECES; q++)
+                at[q * HEAD_DIM] = piece_of(x, q);
         }
-    to_tiles(activation, TILE_DIM, 2u * width, g_query_tiles);
+    to_tiles(activation, TILE_DIM, PIECES * width, g_query_tiles);
     rc = device_write(&session->noc, g_dram[DRAM_BANK_Q], DRAM_BASE, g_query_tiles, sizeof(g_query_tiles));
 
     /* the gate strip: Q's plain layout (one plane), bf16 values in the query's row (the reader packs it as Q) */
@@ -495,14 +511,14 @@ static int upload(const ft_tt_hardware_session *session, const problem *p, uint6
         rc = device_write(&session->noc, g_dram[DRAM_BANK_Q], DRAM_GATE_BASE, g_query_tiles,
                           (size_t)Q_HEADS * DIM_TILES * TILE_BYTES);
 
-    /* aux: row 0 = the sinks (logical tile 0), then the relative queries; rows 1..31 noise; hi / lo pairs */
+    /* aux: row 0 = the sinks (logical tile 0), then the relative queries; rows 1..31 noise; piece triples */
     for (uint32_t i = 0; i < TILE_DIM * AUX_TILES * TILE_DIM; i++)
         aux[i] = bf(ft_tt_attention_random());
     for (uint32_t i = 0; i < TILE_DIM; i++)
         aux[i] = i < Q_HEADS ? g_sink[i] : 7.0f;
     for (uint32_t i = 0; i < Q_HEADS * REL; i++)
         aux[TILE_DIM + i] = g_rel[i];
-    aux_pairs(aux, g_aux_tiles);
+    aux_triples(aux, g_aux_tiles);
     if (rc == FT_TT_OK)
         rc = device_write(&session->noc, g_dram[DRAM_BANK_Q], DRAM_AUX_BASE, g_aux_tiles, sizeof(g_aux_tiles));
 
@@ -528,6 +544,7 @@ static int upload(const ft_tt_hardware_session *session, const problem *p, uint6
 
 static double g_worst_max_abs;
 static bool g_model_only;
+static size_t g_miss3, g_misshl, g_nout; /* the model-only arm: outputs off bf16(fp64), pooled over the shapes */
 static unsigned g_shape_index;
 
 /** FT_TT_IKATTN_DUMP=DIR (on the card): each shape's group output as DIR/shape<k>.f32. FT_TT_IKATTN_CARD=DIR (model-only):
@@ -575,12 +592,14 @@ static void compare_variants(const char *label, const problem *p)
     printf("\n");
 }
 
-/** FT_TT_IKATTN_MODEL_ONLY=1 (no card): the models against the definition on the same inputs, so the bars can be
- *  set from the models before a card run. */
+/** The model-only arm: the three-piece model must pass the card's bars vs fp64; its misses against the fp64 output
+ *  rounded to bf16 are pooled for main's fp32 check; the bf16-point and hi / lo models alongside. Sets the worst max-abs from the models before a card run. */
 static void model_score(const char *label, problem p, uint64_t seed, float dead, float outlier, float sink_level)
 {
     const size_t n = GROUP * HEAD_DIM;
-    double pcc, max_abs, pcc16, max16, near16, ll;
+    static float rounded[GROUP * HEAD_DIM];
+    double pcc, max_abs, pcc16, max16, near16, hl;
+    size_t miss3, misshl;
     char text[200];
 
     generate(&p, seed, dead, outlier, sink_level);
@@ -588,21 +607,25 @@ static void model_score(const char *label, problem p, uint64_t seed, float dead,
     model(&p, 0, g_model);
     model(&p, 1, g_modelll);
     model(&p, 2, g_model16);
+    for (size_t i = 0; i < n; i++)
+        rounded[i] = bf(g_expected[i]);
     pcc = ft_tt_attention_pcc(g_expected, g_model, n);
     max_abs = ft_tt_attention_max_abs(g_expected, g_model, n);
     pcc16 = ft_tt_attention_pcc(g_expected, g_model16, n);
     max16 = ft_tt_attention_max_abs(g_expected, g_model16, n);
     near16 = mean_abs(g_model16, g_model, n);
-    ll = mean_abs(g_modelll, g_model, n);
+    hl = mean_abs(g_modelll, g_model, n);
+    miss3 = n - same_bits(rounded, g_model, n);
+    misshl = n - same_bits(rounded, g_modelll, n);
     if (max_abs > g_worst_max_abs)
         g_worst_max_abs = max_abs;
     compare_variants(label, &p);
-    snprintf(text, sizeof text, "%s: the hi / lo model passes the card's bars vs fp64", label);
+    snprintf(text, sizeof text, "%s: the three-piece model passes the card's bars vs fp64", label);
     ft_tt_test_check_fmt(text, pcc >= 0.99999 && max_abs < 0.003, "pcc %.9f max-abs %.6f", pcc, max_abs);
-    printf("      %-44s hi/lo: pcc %.9f max-abs %.6f mean-abs %.3g | bf16 points: pcc %.9f max-abs %.6f, "
-           "%.3g from hi/lo | lolo moves %.3g (%zu/%zu same)\n",
-           label, pcc, max_abs, mean_abs(g_expected, g_model, n), pcc16, max16, near16, ll,
-           same_bits(g_modelll, g_model, n), n);
+    g_miss3 += miss3, g_misshl += misshl, g_nout += n;
+    printf("      %-44s h3: pcc %.9f max-abs %.6f mean-abs %.3g | bf16 points: pcc %.9f max-abs %.6f, "
+           "%.3g from h3 | hi/lo %.3g from h3 | misses vs bf16(fp64): h3 %zu, hi/lo %zu of %zu\n",
+           label, pcc, max_abs, mean_abs(g_expected, g_model, n), pcc16, max16, near16, hl, miss3, misshl, n);
 }
 
 /** Upload, run, score; and the two controls on the same output. */
@@ -699,27 +722,34 @@ static void run_and_score(const ft_tt_hardware_session *session, const char *lab
     }
     {
         const size_t n = GROUP * HEAD_DIM;
-        double near_hl, near_ll, near16, model_ref, ll_ref;
-        size_t same;
+        static float rounded[GROUP * HEAD_DIM];
+        double near_h3, near_hl, near16, model_ref, hl_ref;
+        size_t same, fp32_same;
 
         model(&p, 0, g_model);
         model(&p, 1, g_modelll);
         model(&p, 2, g_model16);
-        near_hl = mean_abs(g_model, g_actual, n);
-        near_ll = mean_abs(g_modelll, g_actual, n);
+        for (size_t i = 0; i < n; i++)
+            rounded[i] = bf(g_expected[i]);
+        near_h3 = mean_abs(g_model, g_actual, n);
+        near_hl = mean_abs(g_modelll, g_actual, n);
         near16 = mean_abs(g_model16, g_actual, n);
         model_ref = mean_abs(g_model, g_expected, n);
-        ll_ref = mean_abs(g_modelll, g_model, n);
+        hl_ref = mean_abs(g_modelll, g_model, n);
         same = same_bits(g_model, g_actual, n);
-        snprintf(text, sizeof text, "%s: the card is the hi / lo arithmetic (>= 10x nearer it than the bf16 points)",
+        fp32_same = same_bits(rounded, g_actual, n);
+        snprintf(text, sizeof text, "%s: the card is the three-piece arithmetic (>= 10x nearer it than the bf16 points)",
                  label);
-        ft_tt_test_check_fmt(text, near_hl * 10.0 <= near16, "mean-abs %.3g vs the bf16 points' %.3g", near_hl, near16);
-        snprintf(text, sizeof text, "%s: >= 95%% of the outputs equal the hi / lo model's bit for bit", label);
+        ft_tt_test_check_fmt(text, near_h3 * 10.0 <= near16, "mean-abs %.3g vs the bf16 points' %.3g", near_h3, near16);
+        snprintf(text, sizeof text, "%s: the card is nearer the three-piece model than the hi / lo kernel's", label);
+        ft_tt_test_check_fmt(text, near_h3 < near_hl, "mean-abs %.3g vs %.3g", near_h3, near_hl);
+        snprintf(text, sizeof text, "%s: >= 95%% of the outputs equal the three-piece model's bit for bit", label);
         ft_tt_test_check_fmt(text, (double)same >= 0.95 * (double)n, "%zu of %zu", same, n);
-        printf("      %-44s pcc %.9f max-abs %.6f mean-abs %.3g | vs hi/lo %.3g (%zu/%zu same), +lolo %.3g, "
-               "bf16 points %.3g | model vs fp64 %.3g, lolo moves the model %.3g (no bias %.4f, no sink %.4f)\n",
-               label, pcc, max_abs, mean_abs(g_expected, g_actual, n), near_hl, same, n, near_ll, near16, model_ref,
-               ll_ref, no_bias, no_sink);
+        printf("      %-44s pcc %.9f max-abs %.6f mean-abs %.3g | vs h3 %.3g (%zu/%zu same), hi/lo %.3g, "
+               "bf16 points %.3g | = bf16(fp64) %zu/%zu | h3 vs fp64 %.3g, hi/lo from h3 %.3g (no bias %.4f, "
+               "no sink %.4f)\n",
+               label, pcc, max_abs, mean_abs(g_expected, g_actual, n), near_h3, same, n, near_hl, near16, fp32_same, n,
+               model_ref, hl_ref, no_bias, no_sink);
     }
 }
 
@@ -810,7 +840,11 @@ int main(int argc, char **argv)
         g_model_only = true;
         memset(&session, 0, sizeof(session));
         run_shapes(&session);
-        printf("      worst max-abs %.6f (the hi / lo model)\n", g_worst_max_abs);
+        printf("      worst max-abs %.6f (the three-piece model)\n", g_worst_max_abs);
+        ft_tt_test_check_fmt("pooled: the three-piece model rounds like fp32 (vs bf16 of fp64: <= 0.2% misses, at most "
+                             "a quarter of the hi / lo model's)",
+                             (double)g_miss3 <= 0.002 * (double)g_nout && 4u * g_miss3 <= g_misshl,
+                             "misses %zu, hi / lo %zu of %zu", g_miss3, g_misshl, g_nout);
         return ft_tt_test_finish();
     }
     rc = ft_tt_hardware_session_open(&session);
