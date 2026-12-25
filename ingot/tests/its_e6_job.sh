@@ -9,6 +9,7 @@
 #
 # Usage: sh ingot/tests/its_e6_job.sh OUT suites
 #        sh ingot/tests/its_e6_job.sh OUT MACHINE CORPUS DIR PART:DICTS...   (DIR = c3: generated here)
+#        sh ingot/tests/its_e6_job.sh OUT dec MACHINE DIR   (decode only: its_e6_dec.sh run)
 set -u
 cd "$(dirname "$0")/.." || exit 2
 OUT=$1
@@ -41,6 +42,16 @@ if [ "$1" = suites ]; then
     make CC="$CC" CFLAGS="$FLAGS" its-enc-test > "$OUT/its-enc-test.log" 2>&1 || rc=1
     tail -n 5 "$OUT"/*.log
     echo "its_e6_job: suites exit $rc"
+    exit $rc
+fi
+if [ "$1" = dec ]; then
+    RES=$OUT/e6_dec_$2.tsv
+    sh tests/its_e6_dec.sh run "$RES" "$2" "$3"
+    rc=$?
+    awk -F'\t' '$1 != "machine" { printf "@assay metric step=0 %s_l%s_d%s_dec_mbps=%s\n", $2, $3, $4, $6 }' "$RES"
+    cat "$RES"
+    echo "@assay done"
+    echo "its_e6_job: dec exit $rc"
     exit $rc
 fi
 MACH=$1
