@@ -84,10 +84,21 @@ elif cmp -s <(regs "$OUT/header_without_new.h") <(regs "$OUT/base_without_new.h"
 else
     note "other modules' PTX differs from the base header (nvcc run-to-run; sources unchanged)"
 fi
-# The header to commit: the base header's modules as they are, plus the new blocks.
-{ sed '/^#endif \/\* FC_CUDA_PTX_H \*\//d' "$OUT/base_without_new.h"
-  awk '/^#define FC_PTX_HAVE_(VOCODER_OPS)/{on=1} on' cuda/fc_cuda_ptx.h; } > "$OUT/fc_cuda_ptx.commit.h"
+# The header to commit: the base header's modules as they are, the vocoder_ops block from this build.
+bash cuda/tests/ptx_header_assemble.sh "$OUT/base_header.h" cuda/fc_cuda_ptx.h VOCODER_OPS \
+    > "$OUT/fc_cuda_ptx.commit.h" || fail "assemble the commit header"
+have() { grep -E '^#define FC_PTX_HAVE_' "$1" | sort; }
+[ -z "$(have "$OUT/fc_cuda_ptx.commit.h" | uniq -d)" ] || fail "commit header defines a module twice"
+cmp -s <(have "$OUT/fc_cuda_ptx.commit.h") <(have cuda/fc_cuda_ptx.h) ||
+    fail "commit header's modules differ from the regenerated header's"
 note "commit header md5 $(md5sum "$OUT/fc_cuda_ptx.commit.h" | cut -d' ' -f1)"
+# The tree's header (as checked out) against this build, vocoder_ops block only.
+vblock() { awk '/^#define FC_PTX_HAVE_VOCODER_OPS/{on=1} on{print; if (/^    ;$/) exit}' "$1"; }
+if cmp -s <(vblock "$OUT/base_header.h" | regs /dev/stdin) <(vblock cuda/fc_cuda_ptx.h | regs /dev/stdin); then
+    note "the tree's vocoder_ops block matches this build (up to nvcc register numbering)"
+else
+    note "the tree's vocoder_ops block differs from this build: commit fc_cuda_ptx.commit.h"
+fi
 "$CUDA/bin/ptxas" -arch=sm_37 -v -o "$OUT/vocoder_ops.cubin" cuda_kernels/vocoder_ops.ptx \
     > "$OUT/ptxas_vocoder_ops.txt" 2>&1 || fail "ptxas vocoder_ops"
 grep -E 'Compiling|Used|stack frame|spill' "$OUT/ptxas_vocoder_ops.txt" >> "$OUT/summary.txt"
@@ -127,7 +138,6 @@ for n in 12 13 14 15 16 17; do red "$n" test_vocoder_aux; done
 for n in 19 20 21 22 23 24 25; do red "$n" test_vocoder_codec; done
 
 build "" vocoder_ops || fail "restore build"
-vblock() { awk '/^#define FC_PTX_HAVE_VOCODER_OPS/{on=1} on' "$1"; }
 cmp -s <(vblock cuda/fc_cuda_ptx.h | regs /dev/stdin) <(vblock "$OUT/fc_cuda_ptx.h" | regs /dev/stdin) ||
     fail "restored vocoder_ops block differs"
 note "restored vocoder_ops block matches (up to nvcc register numbering)"
