@@ -201,7 +201,7 @@ safetensors/safetensors.o: safetensors/safetensors.c safetensors/safetensors.h
 	$(CC) $(CFLAGS) -c $< -o $@
 
 # Test targets
-test: test-progress test-tensor test-tokenizer test-safetensors test-lora test-rfa-train test-rfa-parallel test-data test-quantization test-export test-attention test-turboquant test-distributed test-eval test-optim test-hdc test-hybridmem test-threadpool test-rwkvx test-barswap test-pth test-q2-0-half-round test-ingot
+test: test-progress test-tensor test-tokenizer test-safetensors test-lora test-rfa-train test-rfa-parallel test-data test-quantization test-export test-attention test-turboquant test-distributed test-eval test-optim test-hdc test-hybridmem test-threadpool test-rwkvx test-barswap test-pth test-q2-0-half-round test-encoder-math test-encoder-ref test-dit-audio-ref test-ingot test-vocoder-math test-vocoder-ref test-vocoder-aux-ref test-dit-ref
 
 # Ingot: exact BF16 weight compression (own Makefile, strict warnings)
 test-ingot:
@@ -214,6 +214,57 @@ test-q2-0-half-round: cuda_kernels/tests/test_q2_0_half_round
 
 cuda_kernels/tests/test_q2_0_half_round: cuda_kernels/tests/test_q2_0_half_round.c
 	$(CC) -Wall -Wextra -std=c11 -O2 -o $@ $<
+
+# Audio encoder exp / erf / GELU accuracy and its C references vs double math (host only).
+# Own flags: the references round every operation IEEE, as the kernels do.
+ENC_REF_CFLAGS = -Wall -Wextra -std=c11 -O2 -fno-fast-math -ffp-contract=off -I.
+test-encoder-math: cuda/tests/test_encoder_math
+	./cuda/tests/test_encoder_math
+
+cuda/tests/test_encoder_math: cuda/tests/test_encoder_math.c cuda_kernels/encoder_math.h
+	$(CC) $(ENC_REF_CFLAGS) -o $@ $< -lm
+
+test-encoder-ref: cuda/tests/test_encoder_ref
+	./cuda/tests/test_encoder_ref
+
+cuda/tests/test_encoder_ref: cuda/tests/test_encoder_ref.c cuda/fc_encoder_ref.c cuda/fc_encoder_ref.h cuda/fc_attn_bidir.h cuda_kernels/encoder_math.h
+	$(CC) $(ENC_REF_CFLAGS) -o $@ cuda/tests/test_encoder_ref.c cuda/fc_encoder_ref.c -lm
+
+# DiT / VAE C references vs double math (host only), same flags.
+test-dit-ref: cuda/tests/test_dit_ref
+	./cuda/tests/test_dit_ref
+
+cuda/tests/test_dit_ref: cuda/tests/test_dit_ref.c cuda/fc_dit_ref.c cuda/fc_dit_ref.h cuda_kernels/dit_math.h cuda_kernels/encoder_math.h
+	$(CC) $(ENC_REF_CFLAGS) -o $@ cuda/tests/test_dit_ref.c cuda/fc_dit_ref.c -lm
+
+# Audio DiT / 1-D VAE C references vs plain double conv / FSQ / f16 definitions (host only).
+test-dit-audio-ref: cuda/tests/test_dit_audio_ref
+	./cuda/tests/test_dit_audio_ref
+
+cuda/tests/test_dit_audio_ref: cuda/tests/test_dit_audio_ref.c cuda/fc_dit_audio_ref.c cuda/fc_dit_audio_ref.h cuda/fc_conv1d_len.h
+	$(CC) $(ENC_REF_CFLAGS) -o $@ cuda/tests/test_dit_audio_ref.c cuda/fc_dit_audio_ref.c -lm
+
+# Vocoder (TTS) sin / cos / atan2 / sigmoid / Mish accuracy and the vocoder kernels' C references
+# vs plain double math (host only); same IEEE flags as the encoder references.
+test-vocoder-math: cuda/tests/test_vocoder_math
+	./cuda/tests/test_vocoder_math
+
+cuda/tests/test_vocoder_math: cuda/tests/test_vocoder_math.c cuda_kernels/vocoder_math.h cuda_kernels/encoder_math.h
+	$(CC) $(ENC_REF_CFLAGS) -o $@ $< -lm
+
+VOC_REF_SRC = cuda/fc_vocoder_ref.c cuda/fc_vocoder_ref_seq.c cuda/fc_vocoder_ref_aux.c
+VOC_REF_DEPS = $(VOC_REF_SRC) cuda/fc_vocoder_ref.h cuda_kernels/vocoder_math.h cuda_kernels/encoder_math.h
+test-vocoder-ref: cuda/tests/test_vocoder_ref
+	./cuda/tests/test_vocoder_ref
+
+cuda/tests/test_vocoder_ref: cuda/tests/test_vocoder_ref.c $(VOC_REF_DEPS)
+	$(CC) $(ENC_REF_CFLAGS) -o $@ cuda/tests/test_vocoder_ref.c $(VOC_REF_SRC) -lm
+
+test-vocoder-aux-ref: cuda/tests/test_vocoder_aux_ref
+	./cuda/tests/test_vocoder_aux_ref
+
+cuda/tests/test_vocoder_aux_ref: cuda/tests/test_vocoder_aux_ref.c $(VOC_REF_DEPS) cuda_kernels/vocoder_shapes.h
+	$(CC) $(ENC_REF_CFLAGS) -o $@ cuda/tests/test_vocoder_aux_ref.c $(VOC_REF_SRC) -lm
 
 test-progress: progress/tests/test_progress
 	./progress/tests/test_progress
@@ -576,7 +627,7 @@ endif
 ifdef USE_CUDA
 cuda: cuda/fc_cuda.o
 
-cuda/fc_cuda.o: cuda/fc_cuda.c cuda/fc_cuda.h cuda/fc_cuda_ptx.h cuda/fc_megak.c cuda/fc_megak.h cuda_kernels/megak_abi.h cuda_kernels/megak_reg.h
+cuda/fc_cuda.o: cuda/fc_cuda.c cuda/fc_cuda.h cuda/fc_cuda_ptx.h cuda/fc_megak.c cuda/fc_megak.h cuda/fc_cuda_encoder.c cuda/fc_cuda_encoder.h cuda/fc_cuda_dit_audio.c cuda/fc_cuda_dit_audio.h cuda/fc_conv1d_len.h cuda_kernels/megak_abi.h cuda_kernels/megak_reg.h cuda/fc_cuda_vocoder.c cuda/fc_cuda_vocoder_seq.c cuda/fc_cuda_vocoder.h cuda_kernels/vocoder_shapes.h cuda/fc_cuda_vocoder_aux.c cuda/fc_cuda_dit.c cuda/fc_cuda_dit.h cuda/fc_attn_bidir.h
 	$(CC) $(CFLAGS) -c $< -o $@
 
 test-cuda: cuda/tests/test_cuda
@@ -784,6 +835,59 @@ test-hyper-conn: cuda/tests/test_hyper_conn
 cuda/tests/test_hyper_conn: cuda/tests/test_hyper_conn.c cuda/fc_cuda.c cuda/fc_cuda.h cuda/fc_cuda_ptx.h
 	$(CC) $(CFLAGS) -o $@ cuda/tests/test_hyper_conn.c cuda/fc_cuda.c -lm -ldl
 
+# fp32 flash prefill + device-position decode vs a double host attention at head_dim 64/128/256 (ONE die).
+test-attn-flash-hd: cuda/tests/test_attn_flash_hd
+	./cuda/tests/test_attn_flash_hd
+
+cuda/tests/test_attn_flash_hd: cuda/tests/test_attn_flash_hd.c cuda/fc_cuda.c cuda/fc_cuda.h cuda/fc_cuda_ptx.h
+	$(CC) $(CFLAGS) -o $@ cuda/tests/test_attn_flash_hd.c cuda/fc_cuda.c -lm -ldl
+
+# Audio encoder kernels vs their C references, bit for bit, and the cuBLAS linear layers' error
+# bound at the encoder's shapes (ONE K80 die). Own flags: the references round IEEE.
+test-audio-encoder: cuda/tests/test_audio_encoder
+	./cuda/tests/test_audio_encoder
+
+cuda/tests/test_audio_encoder: cuda/tests/test_audio_encoder.c cuda/fc_cuda.c cuda/fc_cuda.h cuda/fc_cuda_ptx.h cuda/fc_cuda_encoder.c cuda/fc_cuda_encoder.h cuda/fc_cuda_dit.c cuda/fc_cuda_dit.h cuda/fc_attn_bidir.h cuda/fc_encoder_ref.c cuda/fc_encoder_ref.h cuda_kernels/encoder_math.h
+	$(CC) $(CFLAGS) -fno-fast-math -ffp-contract=off -o $@ cuda/tests/test_audio_encoder.c cuda/fc_cuda.c cuda/fc_encoder_ref.c -lm -ldl
+
+# DiT / VAE kernels (dit_ops.cu, the general im2col and bidirectional attention in
+# audio_encoder.cu) vs their C references bit for bit, the Q8_0 + cuBLAS GEMM path's error
+# bound, and their times, at a 6B DiT's and a VAE's shapes (ONE K80 die). Own flags as above.
+DIT_GPU_DEPS = cuda/fc_cuda.c cuda/fc_cuda.h cuda/fc_cuda_ptx.h cuda/fc_cuda_encoder.c cuda/fc_cuda_encoder.h cuda/fc_cuda_dit.c cuda/fc_cuda_dit.h cuda/fc_attn_bidir.h cuda/fc_dit_ref.c cuda/fc_dit_ref.h cuda/fc_encoder_ref.c cuda/fc_encoder_ref.h cuda_kernels/encoder_math.h cuda_kernels/dit_math.h
+test-dit-ops: cuda/tests/test_dit_ops cuda/tests/test_dit_gemm cuda/tests/test_dit_attn
+	./cuda/tests/test_dit_ops && ./cuda/tests/test_dit_gemm && ./cuda/tests/test_dit_attn
+
+cuda/tests/test_dit_ops: cuda/tests/test_dit_ops.c $(DIT_GPU_DEPS)
+	$(CC) $(CFLAGS) -fno-fast-math -ffp-contract=off -o $@ cuda/tests/test_dit_ops.c cuda/fc_cuda.c cuda/fc_dit_ref.c cuda/fc_encoder_ref.c -lm -ldl
+
+cuda/tests/test_dit_gemm: cuda/tests/test_dit_gemm.c $(DIT_GPU_DEPS)
+	$(CC) $(CFLAGS) -fno-fast-math -ffp-contract=off -o $@ cuda/tests/test_dit_gemm.c cuda/fc_cuda.c cuda/fc_dit_ref.c -lm -ldl
+
+cuda/tests/test_dit_attn: cuda/tests/test_dit_attn.c $(DIT_GPU_DEPS)
+	$(CC) $(CFLAGS) -fno-fast-math -ffp-contract=off -o $@ cuda/tests/test_dit_attn.c cuda/fc_cuda.c cuda/fc_encoder_ref.c -lm -ldl
+
+# Audio DiT / 1-D VAE kernels vs their C references, bit for bit, at ACE-Step 1.5 shapes, and the
+# cuBLAS conv / DiT GEMMs' error bound (ONE K80 die). Own flags: the references round IEEE.
+test-dit-audio: cuda/tests/test_dit_audio
+	./cuda/tests/test_dit_audio
+
+cuda/tests/test_dit_audio: cuda/tests/test_dit_audio.c cuda/fc_cuda.c cuda/fc_cuda.h cuda/fc_cuda_ptx.h cuda/fc_cuda_encoder.c cuda/fc_cuda_encoder.h cuda/fc_cuda_dit_audio.c cuda/fc_cuda_dit_audio.h cuda/fc_dit_audio_ref.c cuda/fc_dit_audio_ref.h cuda/fc_conv1d_len.h
+	$(CC) $(CFLAGS) -fno-fast-math -ffp-contract=off -o $@ cuda/tests/test_dit_audio.c cuda/fc_cuda.c cuda/fc_dit_audio_ref.c -lm -ldl
+# Vocoder (TTS) kernels (vocoder_ops.cu) vs their C references bit for bit at Kokoro /
+# Chatterbox shapes, with times (ONE K80 die). Own flags as above.
+VOC_GPU_DEPS = cuda/fc_cuda.c cuda/fc_cuda.h cuda/fc_cuda_ptx.h cuda/fc_cuda_vocoder.c cuda/fc_cuda_vocoder_seq.c cuda/fc_cuda_vocoder_aux.c cuda/fc_cuda_vocoder.h cuda/tests/vocoder_gpu_util.h $(VOC_REF_DEPS) cuda_kernels/vocoder_shapes.h
+test-vocoder-ops: cuda/tests/test_vocoder_ops cuda/tests/test_vocoder_seq cuda/tests/test_vocoder_aux
+	./cuda/tests/test_vocoder_ops && ./cuda/tests/test_vocoder_seq && ./cuda/tests/test_vocoder_aux
+
+cuda/tests/test_vocoder_ops: cuda/tests/test_vocoder_ops.c $(VOC_GPU_DEPS)
+	$(CC) $(CFLAGS) -fno-fast-math -ffp-contract=off -o $@ cuda/tests/test_vocoder_ops.c cuda/fc_cuda.c $(VOC_REF_SRC) -lm -ldl
+
+cuda/tests/test_vocoder_seq: cuda/tests/test_vocoder_seq.c $(VOC_GPU_DEPS)
+	$(CC) $(CFLAGS) -fno-fast-math -ffp-contract=off -o $@ cuda/tests/test_vocoder_seq.c cuda/fc_cuda.c $(VOC_REF_SRC) -lm -ldl
+
+cuda/tests/test_vocoder_aux: cuda/tests/test_vocoder_aux.c $(VOC_GPU_DEPS)
+	$(CC) $(CFLAGS) -fno-fast-math -ffp-contract=off -o $@ cuda/tests/test_vocoder_aux.c cuda/fc_cuda.c $(VOC_REF_SRC) -lm -ldl
+
 # The HC Q8_0 lanes layout (fc_hc_q8l_pack) read back as the kernels read it (host only, no device).
 test-hc-q8l-pack: cuda/tests/test_hc_q8l_pack
 	./cuda/tests/test_hc_q8l_pack
@@ -824,6 +928,15 @@ test-moe-expert-quants:
 test-kvq4-scale:
 	@echo "CUDA disabled. Build with USE_CUDA=1 to enable."
 test-hyper-conn:
+	@echo "CUDA disabled. Build with USE_CUDA=1 to enable."
+test-attn-flash-hd:
+	@echo "CUDA disabled. Build with USE_CUDA=1 to enable."
+test-audio-encoder:
+	@echo "CUDA disabled. Build with USE_CUDA=1 to enable."
+test-dit-ops:
+	@echo "CUDA disabled. Build with USE_CUDA=1 to enable."
+test-dit-audio:
+test-vocoder-ops:
 	@echo "CUDA disabled. Build with USE_CUDA=1 to enable."
 test-qsa-dpos:
 	@echo "CUDA disabled. Build with USE_CUDA=1 to enable."
@@ -1249,4 +1362,4 @@ compare-test: bin/compare_helper
 compare-test-quick: bin/compare_helper
 	cd tensor/testing_suite && python3 run_all.py --quick
 
-.PHONY: bench-dispatch all clean test test-progress test-tensor test-tokenizer test-safetensors test-lora test-data test-byte-data test-quantization test-export test-attention test-turboquant validate-turboquant test-distributed test-eval test-optim test-hdc test-hybridmem test-threadpool test-rwkvx test-rfa-train test-rfa-parallel test-barswap test-pth test-swarm test-metal test-cuda test-cuda-multi test-tt test-ingot vram-persist compute-persist xcard-persist roundrobin-persist gpu-switch-probe worker-switch gpu-owner examples train bench-hybridmem rwkvx-generate rfa-generate rfa-train rfa-lora-merge quantize-model pth-convert swarm swarm-bin compare-helper compare-test compare-test-quick $(MODULES)
+.PHONY: bench-dispatch all clean test test-progress test-tensor test-tokenizer test-safetensors test-lora test-data test-byte-data test-quantization test-export test-attention test-turboquant validate-turboquant test-distributed test-eval test-optim test-hdc test-hybridmem test-threadpool test-rwkvx test-rfa-train test-rfa-parallel test-barswap test-pth test-swarm test-metal test-cuda test-cuda-multi test-tt test-ingot test-encoder-math test-encoder-ref test-audio-encoder test-attn-flash-hd test-dit-audio-ref test-dit-audio vram-persist compute-persist xcard-persist roundrobin-persist gpu-switch-probe worker-switch gpu-owner examples train bench-hybridmem rwkvx-generate rfa-generate rfa-train rfa-lora-merge quantize-model pth-convert swarm swarm-bin compare-helper compare-test compare-test-quick $(MODULES) test-vocoder-math test-vocoder-ref test-vocoder-ops test-vocoder-aux-ref test-dit-ref test-dit-ops

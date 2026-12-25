@@ -16,12 +16,12 @@
  * past inputs oldest first, then x), each step one IEEE fp32 multiply or add (the SFPU's: ft_ikm_mul / ft_ikm_add),
  * then + cur when a residual is added. x and the history are bf16 (a matmul's output), the taps fp32.
  *
- * THE MIX (not host-exact): rows x_r, queries q_j. The card takes x_r and q_j at hi / lo (h, m: 2^-17) and every product
- * as hh + hl + lh (lo x lo dropped), summed in fp32 (the FPU; its order is not modelled: here exact, then rounded):
+ * THE MIX (not host-exact): rows x_r at hi / lo (h + m: 16 bits), queries q_j at their three pieces (exact). G and D
+ * are the card's SFPU fp32 dots in its order (ft_ikr_dot_card):
  *   G_r = x_r . x_r, D_jr = q_j . x_r, inv_r = 1 / sqrt(G_r / E + 1e-6), s_jr = D_jr inv_r / sqrt(E),
- *   p_jr = exp(s_jr - max_r s_jr) over the selected rows, c_jr = p_jr inv_r / sum_r p_jr,
- *   O_j = sum_r c_jr x_r (c at hi / lo), and with a norm: out_j = (O_j inv_j) gamma, inv_j = 1 / sqrt(O_j . O_j / E + eps)
- *   with O_j and gamma at hi / lo and h3. That is the CPU's sum_r softmax_r(rms(x_r) . q_j / sqrt(E)) rms(x_r)
+ *   p_jr = exp(s_jr - max_r s_jr) over the selected rows, c_jr = p_jr inv_r / sum_r p_jr (the sum in fp32, in order),
+ *   O_j = sum_r c_jr x_r in fp32 in order, c at hi / lo and x at h then m (each product exact: the card's SFPU), and
+ *   with a norm: out_j = (O_j inv_j) gamma, inv_j = 1 / sqrt(O_j . O_j / E + eps) with O_j and gamma at hi / lo and h3. That is the CPU's sum_r softmax_r(rms(x_r) . q_j / sqrt(E)) rms(x_r)
  *   reassociated (rms(x_r) = x_r inv_r): the card never forms the normed rows. The output is fp32; the card packs it
  *   bf16 nearest-even (ft_ikm_bf), where its consumers round it now.
  */
@@ -56,17 +56,58 @@ static inline float ft_ikr_conv(float x, const float hist[3], const float w[4], 
     return cur ? ft_ikm_add(*cur, out) : out;
 }
 
-/** a . b at hi / lo: sum of ah bh + ah bl + al bh over n, exact, rounded once to fp32. */
-static inline float ft_ikr_dot(const float *a, const float *b, int n)
+/**
+ * THE CARD'S DOT (kernels/ft_tensix_sfpu_ikres.h ft_tensix_math_ikr_reduce_place, resident_ikres_compute.c step 1):
+ * q . x (q NULL: x . x) over E values in the dense layout (value c at dense tile c / 1024, tile row (c / 32) % 32,
+ * column c % 32). Per tile element, over the dense tiles in order: v = h + m of x (exact), then acc += v v (q NULL) or
+ * acc += q_p v for q's three pieces h, m, l (each product exact), each one IEEE add. Then the reduce: lane L of the
+ * SFPU's 32 sums its 32 registers in Dst order (register v = face v / 8, row group (v % 8) / 2, odd columns when v is
+ * odd; lane L = row L / 8 of the group, column pair L % 8) from register 0's; t_c = ((s_c + s_8+c) + s_16+c) + s_24+c; then in
+ * eight lanes u = t + ror1(t), u + ror2(u), u + ror4(u) (lane c takes lane c - k mod 8); lane `c` (the target
+ * column / 2) is the total, placed as (u 2^-5) 32 added to +0.
+ */
+static inline float ft_ikr_dot_card(const float *q, const float *x, int E, int c)
 {
-    double t = 0.0;
+    float acc[32][32]; /* 4 KB: callers may run it on several threads */
+    float s[32], t[8], u[8], w[8];
+    const int dt = (E + 1023) / 1024;
 
-    for (int i = 0; i < n; i++) {
-        const double ah = ft_ikm_bf(a[i]), al = ft_ikm_lo(a[i]), bh = ft_ikm_bf(b[i]), bl = ft_ikm_lo(b[i]);
+    for (int i = 0; i < 32; i++)
+        for (int k = 0; k < 32; k++)
+            acc[i][k] = 0.0f;
+    for (int d = 0; d < dt; d++)
+        for (int row = 0; row < 32; row++)
+            for (int col = 0; col < 32; col++) {
+                const int e = d * 1024 + row * 32 + col;
+                const float xv = e < E ? ft_ikm_add(ft_ikm_bf(x[e]), ft_ikm_lo(x[e])) : 0.0f;
 
-        t += ah * bh + ah * bl + al * bh;
-    }
-    return (float)t;
+                if (!q) {
+                    acc[row][col] = ft_ikm_add(acc[row][col], ft_ikm_mul(xv, xv));
+                } else {
+                    float h, m, l;
+
+                    ft_ikr_split3(e < E ? q[e] : 0.0f, &h, &m, &l);
+                    acc[row][col] = ft_ikm_add(acc[row][col], ft_ikm_mul(h, xv));
+                    acc[row][col] = ft_ikm_add(acc[row][col], ft_ikm_mul(m, xv));
+                    acc[row][col] = ft_ikm_add(acc[row][col], ft_ikm_mul(l, xv));
+                }
+            }
+    for (int v = 0; v < 32; v++)
+        for (int L = 0; L < 32; L++) {
+            const int f = v / 8, i = v % 8;
+            const int row = (f / 2) * 16 + 4 * (i / 2) + L / 8, col = (f % 2) * 16 + (L % 8) * 2 + (i % 2);
+
+            s[L] = v == 0 ? acc[row][col] : ft_ikm_add(s[L], acc[row][col]);
+        }
+    for (int k = 0; k < 8; k++)
+        t[k] = ft_ikm_add(ft_ikm_add(ft_ikm_add(s[k], s[8 + k]), s[16 + k]), s[24 + k]);
+    for (int k = 0; k < 8; k++)
+        u[k] = ft_ikm_add(t[k], t[(k + 7) % 8]);
+    for (int k = 0; k < 8; k++)
+        w[k] = ft_ikm_add(u[k], u[(k + 6) % 8]);
+    for (int k = 0; k < 8; k++)
+        u[k] = ft_ikm_add(w[k], w[(k + 4) % 8]);
+    return ft_ikm_add(0.0f, ft_ikm_mul(ft_ikm_mul(u[c], 0.03125f), 32.0f));
 }
 
 /**
@@ -82,13 +123,13 @@ static inline void ft_ikr_mix(const float *const *rows, int nr, const float *q, 
     if (nr < 1 || nr > 32)
         abort();
     for (int r = 0; r < nr; r++)
-        inv[r] = 1.0f / sqrtf(ft_ikr_dot(rows[r], rows[r], E) / (float)E + 1e-6f);
+        inv[r] = 1.0f / sqrtf(ft_ikr_dot_card(NULL, rows[r], E, r / 2) / (float)E + 1e-6f);
     for (int j = 0; j < nq; j++) {
         float s[32], mx = -INFINITY, l = 0.0f;
         float *o = out + (size_t)j * (size_t)E;
 
         for (int r = 0; r < nr; r++) {
-            s[r] = ft_ikm_mul(ft_ikm_mul(ft_ikr_dot(q + (size_t)j * (size_t)E, rows[r], E), inv[r]), scale);
+            s[r] = ft_ikm_mul(ft_ikm_mul(ft_ikr_dot_card(q + (size_t)j * (size_t)E, rows[r], E, r / 2), inv[r]), scale);
             mx = fmaxf(mx, ft_ikm_bf(s[r]));
         }
         for (int r = 0; r < nr; r++) {
@@ -98,15 +139,15 @@ static inline void ft_ikr_mix(const float *const *rows, int nr, const float *q, 
         for (int r = 0; r < nr; r++)
             c[r] = ft_ikm_mul(ft_ikm_mul(s[r], inv[r]), ft_ikm_recip(l));
         for (int i = 0; i < E; i++) {
-            double t = 0.0;
+            float t = 0.0f;
 
             for (int r = 0; r < nr; r++) {
-                const double ch = ft_ikm_bf(c[r]), cl = ft_ikm_lo(c[r]);
-                const double xh = ft_ikm_bf(rows[r][i]), xl = ft_ikm_lo(rows[r][i]);
+                const float cf = ft_ikm_add(ft_ikm_bf(c[r]), ft_ikm_lo(c[r]));
 
-                t += ch * xh + ch * xl + cl * xh;
+                t = ft_ikm_add(t, ft_ikm_mul(cf, ft_ikm_bf(rows[r][i])));
+                t = ft_ikm_add(t, ft_ikm_mul(cf, ft_ikm_lo(rows[r][i])));
             }
-            o[i] = (float)t;
+            o[i] = t;
         }
         if (gamma) {
             double ss = 0.0;

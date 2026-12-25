@@ -12,7 +12,7 @@
  *
  * The builders lay host fp32 data out in the program's layouts (bf16 tiles in face order, `uint16_t` arrays of
  * FT_TT_OP_IKRES_TILE_VALUES a tile): a stream vector (dense, three pieces), the conv taps (dense, three pieces), the
- * queries (row-stacked hi / lo), gamma (row-stacked, three pieces), the constants operand.
+ * queries and gamma (dense, three pieces), the constants operand.
  */
 #ifndef FT_TT_OP_IKRES_H
 #define FT_TT_OP_IKRES_H
@@ -88,9 +88,10 @@ void ft_tt_op_ikres_build_vector(const float *x, uint32_t strip_tiles, uint16_t 
 void ft_tt_op_ikres_read_vector(const uint16_t *tiles, uint32_t strip_tiles, float *out);
 /** The conv taps w [E][4] (the model's layout) as 4 x 3 x dense tiles. */
 void ft_tt_op_ikres_build_taps(const float *w, uint32_t strip_tiles, uint16_t *out);
-/** nq queries [nq][E] row-stacked at hi / lo: 2 * strip_tiles tiles. */
+/** nq queries [nq][E], each a dense three-piece vector (ft_tt_op_ikres_build_vector's layout): 3 * nq * dense_tiles
+ *  tiles. */
 void ft_tt_op_ikres_build_queries(const float *q, uint32_t nq, uint32_t strip_tiles, uint16_t *out);
-/** gamma [E] row-stacked in every row, three pieces: 3 * strip_tiles tiles. */
+/** gamma [E] as a dense three-piece vector (ft_tt_op_ikres_build_vector's layout): 3 * dense_tiles tiles. */
 void ft_tt_op_ikres_build_gamma(const float *gamma, uint32_t strip_tiles, uint16_t *out);
 /** x's three exact bf16 pieces. */
 void ft_tt_op_ikres_split3(float x, uint16_t *h, uint16_t *m, uint16_t *l);
