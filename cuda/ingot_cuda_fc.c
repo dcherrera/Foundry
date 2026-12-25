@@ -499,10 +499,11 @@ typedef struct {
     fc_buffer *full;       /* the decoded tensor */
     fc_buffer *compact;    /* rows later batches read (row units), slot order */
     uint32_t *slot;        /* [rows]: slot in compact, or NO_SLOT */
-    uint8_t *need;         /* [rows]: read by a later batch */
+    uint8_t *need;         /* [rows]: read by another batch */
     uint32_t nrows;        /* compact rows */
     int whole;             /* a later batch reads it by columns: keep it full */
-    long batch, last;      /* its batch (non-match: -1) and the last batch reading it */
+    long batch, mark;      /* its batch (non-match: -1); the last reader batch counted */
+    uint32_t pending;      /* other batches reading it, not decoded yet */
     int decoded, requested;
     uint64_t rows, cols;
 } lane_tensor;
@@ -514,7 +515,7 @@ struct ingot_fc_match {
     lane_entry *me;
     long *pos;             /* [count]: index in me, or -1 */
     lane_tensor *t;        /* [count] */
-    uint32_t batches, done;
+    uint32_t batches;
     int broken;            /* a batch failed: everything else goes to the CPU */
     uint64_t held, pool;
     ingot_fc_match_stats st;
@@ -557,7 +558,8 @@ static int plan_reads(ingot_fc_match *m, const lane_entry *le, const ingot_match
         lane_tensor *src = &m->t[le->src[s]];
         if (p->source[s].self)
             continue;
-        src->last = (long)le->batch > src->last ? (long)le->batch : src->last;
+        if (src->batch != (long)le->batch && src->mark != (long)le->batch)
+            src->mark = (long)le->batch, src->pending++;
         if (src->batch == (long)le->batch)
             continue; /* in the same walk: read from its full output */
         if (p->source[s].axis != INGOT_PREDICT_ROWS || src->batch < 0)
@@ -594,7 +596,7 @@ int ingot_fc_match_open(ingot_fc *k, const ingot_reader *r, ingot_fc_match **out
     for (size_t i = 0; !rc && i < m->count; i++) {
         const ingot_entry *e = ingot_reader_entry(r, i);
         m->pos[i] = -1;
-        m->t[i].batch = m->t[i].last = -1;
+        m->t[i].batch = m->t[i].mark = -1;
         ingot_entry_rows_cols(e, &m->t[i].rows, &m->t[i].cols);
         if (e->mode != INGOT_MODE_MATCH)
             continue;
@@ -640,6 +642,7 @@ int ingot_fc_match_open(ingot_fc *k, const ingot_reader *r, ingot_fc_match **out
     }
     for (size_t i = 0; !rc && i < m->count; i++) {
         lane_tensor *t = &m->t[i];
+        t->mark = -1; /* decode_needed counts the readers down with it */
         if (!t->need || t->whole)
             continue;
         if (!(t->slot = malloc(t->rows * sizeof(uint32_t))))
@@ -725,7 +728,7 @@ static int compact_rows(ingot_fc_match *m, lane_tensor *t) {
 static void lane_release(ingot_fc_match *m) {
     for (size_t i = 0; i < m->count; i++) {
         lane_tensor *t = &m->t[i];
-        const int later = t->last >= (long)m->done;
+        const int later = t->pending > 0;
         if (t->compact && !later)
             lane_free(m, &t->compact, 1);
         if (t->full && (t->batch < 0 ? !later
@@ -890,6 +893,38 @@ static int decode_batch(ingot_fc_match *m, size_t first, uint32_t n) {
     return rc;
 }
 
+/* Batch b, after the batches it reads (each source is earlier in payload order: this ends). Only
+ * what a request needs is decoded, so a loader's order holds about one layer, not a prefix. */
+static int decode_needed(ingot_fc_match *m, uint32_t b) {
+    size_t first = 0;
+    while (first < m->n && m->me[first].batch < b)
+        first++;
+    uint32_t n = 0;
+    while (first + n < m->n && m->me[first + n].batch == b)
+        n++;
+    if (!n || m->t[m->me[first].entry].decoded)
+        return 0;
+    int rc = 0;
+    for (uint32_t q = 0; !rc && q < n; q++)
+        for (uint32_t s = 0; !rc && s < m->me[first + q].nsrc; s++) {
+            long sb = m->t[m->me[first + q].src[s]].batch;
+            if (sb >= 0 && sb != (long)b)
+                rc = decode_needed(m, (uint32_t)sb);
+        }
+    if (!rc)
+        rc = decode_batch(m, first, n);
+    for (uint32_t q = 0; !rc && q < n; q++)
+        for (uint32_t s = 0; s < m->me[first + q].nsrc; s++) {
+            lane_tensor *src = &m->t[m->me[first + q].src[s]];
+            if (src->batch != (long)b && src->mark != (long)b)
+                src->mark = (long)b, src->pending--;
+        }
+    if (rc)
+        m->broken = 1;
+    lane_release(m);
+    return rc;
+}
+
 int ingot_fc_match_to_host(ingot_fc_match *m, size_t i, uint8_t *dst) {
     if (!m || !dst || i >= m->count)
         return -INGOT_EINVAL;
@@ -897,19 +932,8 @@ int ingot_fc_match_to_host(ingot_fc_match *m, size_t i, uint8_t *dst) {
         return -INGOT_EUNSUPPORTED;
     lane_tensor *t = &m->t[i];
     int rc = m->broken ? -INGOT_ENOMEM : 0;
-    while (!rc && !t->decoded && m->done <= (uint32_t)t->batch) {
-        size_t first = 0;
-        while (first < m->n && m->me[first].batch < m->done)
-            first++;
-        uint32_t n = 0;
-        while (first + n < m->n && m->me[first + n].batch == m->done)
-            n++;
-        rc = decode_batch(m, first, n);
-        m->done++;
-        if (rc)
-            m->broken = 1;
-        lane_release(m);
-    }
+    if (!rc && !t->decoded)
+        rc = decode_needed(m, (uint32_t)t->batch);
     if (!rc && (!t->decoded || !t->full))
         rc = -INGOT_ENOMEM; /* an earlier failure left it to the CPU */
     const double t0 = now_s();

@@ -172,11 +172,11 @@ typedef struct ingot_fc_match ingot_fc_match;
 int ingot_fc_match_open(ingot_fc *k, const ingot_reader *r, ingot_fc_match **out);
 
 /**
- * Entry i's decoded bytes into dst (its source_size). The first request in a batch decodes, in
- * payload order, every batch up to and including entry i's, each in one walk launch; a decoded
- * entry stays on the die until it is requested; afterwards only the rows later batches read
- * stay, in a compact per-tensor buffer, until their last reader's batch is decoded. The caller
- * checks the hash.
+ * Entry i's decoded bytes into dst (its source_size). The first request in a batch decodes that
+ * batch after the batches it reads (and theirs), each in one walk launch, so any request order
+ * works and holds only what the request needs; a decoded entry stays on the die until it is
+ * requested; afterwards only the rows other batches read stay, in a compact per-tensor buffer,
+ * until every batch reading them is decoded. The caller checks the hash.
  * @return 0, -INGOT_EUNSUPPORTED (not a match entry), -INGOT_ENOMEM (no room on the die: decode
  *         it on the CPU), -INGOT_ECORRUPT (a block failed its checks or a wait gave up),
  *         -INGOT_EINVAL or -INGOT_EIO
