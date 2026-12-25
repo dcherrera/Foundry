@@ -7,7 +7,8 @@
  *   row), the history, the taps, cur; then the output vector's pieces back to the pool. ADD: cur, v, the output. MIX:
  *   the constants, the rows' dense h / m pieces pushed as read (CB_STAGE: the compute's G, D and O), the queries'
  *   dense three pieces, gamma one dense tile at a time (norm), and each output's dense tiles scattered to row 0 of its
- *   strip (dense row p of tile d is strip tile 32 d + p).
+ *   strip (dense row p of tile d is strip tile 32 d + p), and of each of the strip's mirrors the host's replica table
+ *   names (resident_output_replicas.h; the MoE's input, so its 48 readers spread over the banks).
  * @status New 2026-12-24 (Inkling p150: the residual stream on the card).
  * @issues None
  * @todo None
@@ -27,6 +28,7 @@
 #include "resident_precondition.h"
 #include "resident_attention_protocol.h"
 #include "resident_ikres_protocol.h"
+#include "resident_output_replicas.h"
 
 #define CB_CONST ft_tensix_compile_time_arg(0)
 #define CB_X ft_tensix_compile_time_arg(1)
@@ -236,6 +238,13 @@ static bool read_mix(ftq_context *ctx, volatile FTQ_L1_PTR uint32_t *w, const fi
 {
     const uint32_t T = s->strip_tiles;
     const bool norm = (s->flags & kIrFlagNorm) != 0u;
+    uint32_t dx[FT_TT_REPLICA_MAX_DESTINATIONS], dy[FT_TT_REPLICA_MAX_DESTINATIONS];
+    uint32_t dbase[FT_TT_REPLICA_MAX_DESTINATIONS];
+    /* The output strip's mirrors (resident_output_replicas.h, keyed on its primary): once a descriptor; no table or
+     * a miss is 1, the unmirrored writes as before. */
+    const uint32_t copies =
+        ftr_resolve_destinations((const volatile uint32_t *)(uintptr_t)FT_TT_REPLICA_TABLE_ADDRESS,
+                                 fta_coord_x(w[kIrCCoord]), fta_coord_y(w[kIrCCoord]), w[kIrCBase], dx, dy, dbase);
 
     IKR_MARK(ctx, 0x20);
     if (!read_consts(ctx, w, (s->red & kIrRedMask) ? (uint32_t)kIrMaxRows : s->nr))
@@ -259,12 +268,15 @@ static bool read_mix(ftq_context *ctx, volatile FTQ_L1_PTR uint32_t *w, const fi
             }
             if (!ftq_cb_wait_front_stoppable(ctx, (int32_t)CB_OUT, 1, WAIT_MODE))
                 return false;
-            for (uint32_t p = 0; p < 32u && 32u * d + p < T; p++)
-                for (uint32_t half = 0; half < 2u; half++)
-                    ft_tensix_noc_write(ft_tensix_cb_read_pointer(CB_OUT) + fir_row_offset(p, half),
-                                        at(w[kIrCCoord], w[kIrCBase] + j * w[kIrOrder] + (32u * d + p) * TILE_BYTES +
-                                                             fir_row_offset(0u, half)),
-                                        HALF_ROW);
+            for (uint32_t c = 0; c < copies; c++)
+                for (uint32_t p = 0; p < 32u && 32u * d + p < T; p++)
+                    for (uint32_t half = 0; half < 2u; half++)
+                        ft_tensix_noc_write(ft_tensix_cb_read_pointer(CB_OUT) + fir_row_offset(p, half),
+                                            ft_tensix_noc_address(dx[c], dy[c],
+                                                                  dbase[c] + j * w[kIrOrder] +
+                                                                      (32u * d + p) * TILE_BYTES +
+                                                                      fir_row_offset(0u, half)),
+                                            HALF_ROW);
             ft_tensix_noc_write_barrier();
             ft_tensix_cb_pop_front(CB_OUT, 1);
         }

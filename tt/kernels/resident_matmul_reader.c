@@ -1170,17 +1170,26 @@ static bool read_matmul_nvfp4(ftq_context *ctx, volatile FTQ_L1_PTR uint32_t *pa
                             ((((nt + column) & 1u) ^ swap) != 0u ? ftnv_reader_a2 : 0u);
                         const uint32_t column_offset = pairs ? pair_offset : b_next;
 
-                        for (uint32_t t = 0u; t < depth; t++) {
-                            const uint32_t page = (column * depth + t) * FT_TT_NVFP4_TILE_BYTES;
-                            const uint64_t tile =
-                                ft_tensix_noc_address(b_x, b_y, b_base + column_offset + t * B_DRAM_TILE_BYTES);
-
-                            ft_tensix_noc_read(tile + FT_TT_NVFP4_SCALE_BYTES, codes + page + FT_TT_NVFP4_SCALE_BYTES,
-                                               FT_TT_NVFP4_CODE_BYTES);
-                            ft_tensix_noc_read(tile, scales + page, FT_TT_NVFP4_SCALE_BYTES);
-                        }
+                        /* The column's `depth` tiles are contiguous in DRAM (scales then codes, 576 B a tile, a
+                         * multiple of 64): ONE read lands them on the codes pages; below, each page's first 64 B
+                         * (the scales) are copied to the scales page and the codes page's exponent preset
+                         * (ftnv_preset_ring) is put back, so L1 ends as the two reads a tile (512 + 64 B) left it. */
+                        ft_tensix_noc_read(ft_tensix_noc_address(b_x, b_y, b_base + column_offset),
+                                           codes + column * depth * FT_TT_NVFP4_TILE_BYTES,
+                                           depth * FT_TT_NVFP4_TILE_BYTES);
                     }
                     ft_tensix_noc_read_barrier();
+                    ft_bh_l1_cache_invalidate(); /* read what the NoC wrote, not a stale line */
+                    for (uint32_t page = 0u; page < columns * depth; page++) {
+                        volatile uint32_t *from = (volatile uint32_t *)(uintptr_t)(codes + page * FT_TT_NVFP4_TILE_BYTES);
+                        volatile uint32_t *to = (volatile uint32_t *)(uintptr_t)(scales + page * FT_TT_NVFP4_TILE_BYTES);
+
+                        for (uint32_t w = 0u; w < FT_TT_NVFP4_SCALE_BYTES / 4u; w++) {
+                            to[w] = from[w];
+                            from[w] = FT_TT_NVFP4_EXPONENT_127_WORD;
+                        }
+                    }
+                    ft_bh_l1_cache_invalidate(); /* the stores land before the pages are pushed */
                 }
                 ft_tensix_cb_push_back(cb_codes, (int32_t)b_pages);
                 ft_tensix_cb_push_back(cb_scales, (int32_t)b_pages);
