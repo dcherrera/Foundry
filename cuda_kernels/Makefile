@@ -51,7 +51,8 @@ NVCCFLAGS_EXTRA ?=
 %.ptx: %.cu
 	$(NVCC) -ptx -arch=$(ARCH) -ccbin $(HOST_CC) -Wno-deprecated-gpu-targets -isystem nvcc_shim $(NVCCFLAGS_EXTRA) -o $@ $<
 
-ingot_decode.ptx: ../ingot/cuda/ingot_cuda_kernels.cu ../ingot/cuda/ingot_cuda_device.h
+ingot_decode.ptx: ../ingot/cuda/ingot_cuda_kernels.cu ../ingot/cuda/ingot_cuda_device.h \
+                  ../ingot/cuda/ingot_cuda_walk.h ../ingot/cuda/ingot_cuda_walk_kernel.cuh
 
 # Embed all .ptx files into a single C header
 $(PTX_HEADER): $(PTX_FILES)

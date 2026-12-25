@@ -25,7 +25,7 @@ CONTAINER_SRC := container/ingot_header.c container/ingot_layout.c container/ing
                  container/ingot_reader.c container/ingot_stream.c container/ingot_base.c \
                  container/ingot_dirtail.c \
                  $(ROOT)/safetensors/safetensors.c
-CUDA_HOST_SRC := cuda/ingot_cuda_image.c cuda/ingot_cuda_reference.c
+CUDA_HOST_SRC := cuda/ingot_cuda_image.c cuda/ingot_cuda_reference.c cuda/ingot_cuda_walk_host.c
 LIB_SRC := $(CORE_SRC) $(CODEC_SRC) $(CONTAINER_SRC) $(CUDA_HOST_SRC)
 HEADERS := $(wildcard core/*.h codec/*.h container/*.h cuda/*.h)
 TESTS := $(B)/test_ingot_rans $(B)/test_ingot_codec $(B)/test_ingot_container $(B)/test_ingot_red \
@@ -38,7 +38,7 @@ TESTS := $(B)/test_ingot_rans $(B)/test_ingot_codec $(B)/test_ingot_container $(
          $(B)/test_ingot_grid $(B)/test_ingot_grid_red1 $(B)/test_ingot_grid_red2 \
          $(B)/test_ingot_grid_red3 \
          $(B)/test_ingot_parallel $(B)/test_ingot_sha256 $(B)/test_ingot_sha256_portable \
-         $(B)/test_ingot_cuda_reference
+         $(B)/test_ingot_cuda_reference $(B)/test_ingot_cuda_walk $(B)/test_ingot_cuda_walk_red
 
 # IngotTS: our own Zstandard decoder (ingotts/, RFC 8878).  `make its-test` needs the zstd CLI
 # (it writes the round-trip frames); `make its-asan` runs the must-fail suite under ASan+UBSan;
@@ -71,8 +71,7 @@ FUZZ_CC ?= /opt/homebrew/opt/llvm/bin/clang -isysroot $(shell xcrun --show-sdk-p
 
 .PHONY: all test clean bench its its-test its-asan its-fuzz parallel-tsan parallel-asan
 .PHONY: its2 its2-test its2-asan its2-tsan its2-fuzz its-enc-test its-enc-fuzz ingot-fuzz grid-asan grid-fuzz
-bench: $(B)/bench_ingot_qtensor $(B)/bench_ingot_plain_blocks $(B)/bench_ingot_reader $(B)/bench_ingot_sha256 \
-       $(B)/bench_ingot_match_deps $(B)/bench_ingot_match_speed $(B)/bench_ingot_source_sha
+bench: $(B)/bench_ingot_qtensor $(B)/bench_ingot_plain_blocks $(B)/bench_ingot_reader $(B)/bench_ingot_sha256 $(B)/bench_ingot_match_deps $(B)/bench_ingot_match_speed $(B)/bench_ingot_source_sha
 all: $(B)/ingot $(TESTS)
 
 $(B):
@@ -188,7 +187,20 @@ grid-fuzz: $(B)/fuzz_ingot_grid
 
 ingot-fuzz: $(B)/fuzz_ingot_header
 
-$(B)/test_ingot_%: tests/test_ingot_%.c tests/ingot_test_files.h $(LIB_SRC) $(HEADERS) | $(B)
+$(B)/test_ingot_%: tests/test_ingot_%.c tests/ingot_test_files.h tests/ingot_walk_files.h \
+                  $(LIB_SRC) $(HEADERS) | $(B)
+	$(CC) $(CFLAGS) -o $@ $< $(LIB_SRC) $(LDLIBS)
+
+# Per-tensor SHA-256 of a .ingot's source file: build/bench_ingot_source_sha FILE.ingot SOURCE [match]
+$(B)/bench_ingot_source_sha: tests/bench_ingot_source_sha.c $(LIB_SRC) $(HEADERS) | $(B)
+	$(CC) $(CFLAGS) -o $@ $< $(LIB_SRC) $(LDLIBS)
+
+# CPU match decode speed on a payload-order prefix: build/bench_ingot_match_speed FILE.ingot THREADS
+$(B)/bench_ingot_match_speed: tests/bench_ingot_match_speed.c $(LIB_SRC) $(HEADERS) | $(B)
+	$(CC) $(CFLAGS) -o $@ $< $(LIB_SRC) $(LDLIBS)
+
+# Match-tensor dependency shape (on-device decode bounds): build/bench_ingot_match_deps FILE.ingot...
+$(B)/bench_ingot_match_deps: tests/bench_ingot_match_deps.c $(LIB_SRC) $(HEADERS) | $(B)
 	$(CC) $(CFLAGS) -o $@ $< $(LIB_SRC) $(LDLIBS)
 
 # The predict suite's integer-predictor tests again at -O0: contexts must not depend on the
@@ -219,6 +231,11 @@ $(B)/test_ingot_grid_asan: tests/test_ingot_grid.c tests/ingot_test_files.h $(LI
 grid-asan: $(B)/test_ingot_grid_asan
 	./$(B)/test_ingot_grid_asan
 	./$(B)/test_ingot_grid_asan mutate 20000
+
+# The walk's CPU reference with its waits removed: its interleaved walks must fail.
+$(B)/test_ingot_cuda_walk_red: tests/test_ingot_cuda_walk.c tests/ingot_walk_files.h $(LIB_SRC) \
+                               $(HEADERS) | $(B)
+	$(CC) $(CFLAGS) -DINGOT_CUDA_RED_NOWAIT -o $@ $< $(LIB_SRC) $(LDLIBS)
 
 $(B)/test_ingot_match_O0: tests/test_ingot_match.c tests/ingot_test_files.h $(LIB_SRC) \
                           $(HEADERS) | $(B)
@@ -254,18 +271,6 @@ $(B)/bench_ingot_sha256: tests/bench_ingot_sha256.c $(ROOT)/tt/convert/ft_sha256
 
 # Loader-style random-access decode speed: build/bench_ingot_reader FILE.ingot THREADS each|many
 $(B)/bench_ingot_reader: tests/bench_ingot_reader.c $(LIB_SRC) $(HEADERS) | $(B)
-	$(CC) $(CFLAGS) -o $@ $< $(LIB_SRC) $(LDLIBS)
-
-# Match-tensor dependency shape (on-device decode bounds): build/bench_ingot_match_deps FILE.ingot...
-$(B)/bench_ingot_match_deps: tests/bench_ingot_match_deps.c $(LIB_SRC) $(HEADERS) | $(B)
-	$(CC) $(CFLAGS) -o $@ $< $(LIB_SRC) $(LDLIBS)
-
-# CPU match decode speed on a payload-order prefix: build/bench_ingot_match_speed FILE.ingot THREADS
-$(B)/bench_ingot_match_speed: tests/bench_ingot_match_speed.c $(LIB_SRC) $(HEADERS) | $(B)
-	$(CC) $(CFLAGS) -o $@ $< $(LIB_SRC) $(LDLIBS)
-
-# Per-tensor SHA-256 of a .ingot's source file: build/bench_ingot_source_sha FILE.ingot SOURCE [match]
-$(B)/bench_ingot_source_sha: tests/bench_ingot_source_sha.c $(LIB_SRC) $(HEADERS) | $(B)
 	$(CC) $(CFLAGS) -o $@ $< $(LIB_SRC) $(LDLIBS)
 
 # The same with the source-grid decoder broken (INGOT_Q8GRID_RED, as test_ingot_grid_redN): on a
@@ -312,6 +317,8 @@ test: $(TESTS) $(B)/ingot $(B)/test_its_zstd $(B)/test_its_container $(B)/test_i
 	./$(B)/test_ingot_sha256_portable
 	./$(B)/test_ingot_parallel
 	./$(B)/test_ingot_cuda_reference
+	./$(B)/test_ingot_cuda_walk
+	! ./$(B)/test_ingot_cuda_walk_red > $(B)/test_ingot_cuda_walk_red.txt 2>&1
 	./tests/test_ingot_cli.sh
 
 clean:
@@ -325,10 +332,12 @@ CUDA_INC ?= /usr/local/cuda-11.4/include
 NVCC_HOST_CC ?= gcc-11
 NVCC_FLAGS := -arch=sm_37 -ccbin $(NVCC_HOST_CC) -Wno-deprecated-gpu-targets \
               -isystem $(ROOT)/cuda_kernels/nvcc_shim -I$(ROOT)
-CUDA_DEVICE := cuda/ingot_cuda_kernels.cu cuda/ingot_cuda_device.h
+CUDA_DEVICE := cuda/ingot_cuda_kernels.cu cuda/ingot_cuda_device.h cuda/ingot_cuda_walk.h \
+               cuda/ingot_cuda_walk_kernel.cuh
 
 .PHONY: cuda cuda-red
 cuda: $(B)/ingot_cuda.ptx $(B)/ingot_cuda.cubin $(B)/test_ingot_cuda_gpu $(B)/test_ingot_cuda_file \
+      $(B)/test_ingot_cuda_walk_gpu $(B)/red/ingot_cuda_nowait.ptx \
       $(B)/bench_ingot_cuda_experts $(B)/test_ingot_cuda_fc $(B)/test_ingot_cuda_fc_file
 cuda-red: $(B)/red/ingot_cuda.ptx
 
@@ -341,6 +350,21 @@ $(B)/ingot_cuda.cubin: $(CUDA_DEVICE) | $(B)
 $(B)/red/ingot_cuda.ptx: $(CUDA_DEVICE) | $(B)
 	mkdir -p $(B)/red
 	$(NVCC) -ptx $(NVCC_FLAGS) -DINGOT_CUDA_RED_WORDS -DINGOT_CUDA_RED_SLOTS -o $@ $<
+
+# The walk with per-item cycle counters (test_ingot_cuda_walk_gpu with INGOT_WALK_PROFILE=1)
+$(B)/prof/ingot_cuda.ptx: $(CUDA_DEVICE) | $(B)
+	mkdir -p $(B)/prof
+	$(NVCC) -ptx $(NVCC_FLAGS) -DINGOT_CUDA_WALK_PROFILE -o $@ $<
+
+# The walk with its waits removed (the GPU walk test must fail on it)
+$(B)/red/ingot_cuda_nowait.ptx: $(CUDA_DEVICE) | $(B)
+	mkdir -p $(B)/red
+	$(NVCC) -ptx $(NVCC_FLAGS) -DINGOT_CUDA_RED_NOWAIT -o $@ $<
+
+$(B)/test_ingot_cuda_walk_gpu: tests/test_ingot_cuda_walk_gpu.c tests/ingot_walk_files.h \
+                               cuda/ingot_cuda_runtime.c $(LIB_SRC) $(HEADERS) | $(B)
+	$(CC) $(CFLAGS) -isystem $(CUDA_INC) -o $@ $< cuda/ingot_cuda_runtime.c $(LIB_SRC) \
+	    $(LDLIBS) -lcuda
 
 $(B)/test_ingot_cuda_gpu: tests/test_ingot_cuda_gpu.c tests/ingot_cuda_cases.h \
                           cuda/ingot_cuda_runtime.c $(LIB_SRC) $(HEADERS) | $(B)
