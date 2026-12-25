@@ -34,13 +34,15 @@ cd "$FOUNDRY" || fail cd
 [ -f "$OUT/base_header.h" ] || cp cuda/fc_cuda_ptx.h "$OUT/base_header.h"
 
 TESTS="cuda/tests/test_vocoder_ops cuda/tests/test_vocoder_seq cuda/tests/test_vocoder_aux cuda/tests/test_vocoder_codec"
-# Rebuild the named .ptx files (extra nvcc flags in $1), the embedded header and the GPU tests.
+# Rebuild the named .ptx files (extra nvcc flags in $1), the embedded header and the GPU tests
+# ($BUILD_TESTS: all of them unless a red names its one test).
 build() {
     local flags=$1; shift
+    local tests=${BUILD_TESTS:-$TESTS}
     for p in "$@"; do rm -f "cuda_kernels/$p.ptx"; done
     rm -f $TESTS
     make -C cuda_kernels NVCC="$CUDA/bin/nvcc" NVCCFLAGS_EXTRA="$flags" > "$OUT/make_ptx.txt" 2>&1 &&
-        make USE_CUDA=1 CC=gcc $TESTS > "$OUT/make_test.txt" 2>&1
+        make USE_CUDA=1 CC=gcc $tests > "$OUT/make_test.txt" 2>&1
 }
 
 # The kernels build from cuda_kernels/ alone (a consumer copies just that directory):
@@ -113,7 +115,7 @@ done
 
 # One red: rebuild vocoder_ops with -DFC_VOC_RED=$1, run test $2, it must exit 1.
 red() {
-    build "-DFC_VOC_RED=$1" vocoder_ops || fail "red build $1"
+    BUILD_TESTS="cuda/tests/$2" build "-DFC_VOC_RED=$1" vocoder_ops || fail "red build $1"
     "./cuda/tests/$2" > "$OUT/red_$1.txt" 2>&1
     local rrc=$?
     note "red $1 ($2) rc=$rrc: $(grep -E 'FAIL\]' "$OUT/red_$1.txt" | head -3 | tr -s ' ' | tr '\n' ';')"
