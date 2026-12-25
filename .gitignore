@@ -90,6 +90,10 @@ cuda/tests/test_hc_q8l_pack
 cuda/tests/test_audio_encoder
 cuda/tests/test_encoder_math
 cuda/tests/test_encoder_ref
+cuda/tests/test_dit_ref
+cuda/tests/test_dit_ops
+cuda/tests/test_dit_gemm
+cuda/tests/test_dit_attn
 cuda/tests/test_dit_audio
 cuda/tests/test_dit_audio_ref
 cuda/tests/test_vocoder_math

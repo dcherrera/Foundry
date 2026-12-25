@@ -474,6 +474,7 @@ struct fc_cuda_ctx {
     CUmodule   mod_qsa;     /* qsa_decode.ptx */
     CUmodule   mod_hc;      /* hyper_conn.ptx */
     CUmodule   mod_enc;     /* audio_encoder.ptx (fc_cuda_encoder.c) */
+    CUmodule   mod_dit;     /* dit_ops.ptx (fc_cuda_dit.c) */
     CUmodule   mod_da;      /* dit_audio.ptx (fc_cuda_dit_audio.c) */
     CUmodule   mod_voc;     /* vocoder_ops.ptx (fc_cuda_vocoder.c) */
 
@@ -716,7 +717,12 @@ struct fc_cuda_ctx {
     CUfunction kern_hc_norm;
     /* Audio encoder (audio_encoder.ptx, fc_cuda_encoder.c); NULL on an older PTX header. */
     CUfunction kern_enc_ln_bias, kern_enc_gelu, kern_enc_bias_add, kern_enc_bias_gelu;
-    CUfunction kern_enc_im2col, kern_enc_attn_win;
+    CUfunction kern_enc_im2col, kern_enc_attn_win;   /* attn_win: fc_attn_bidir_d64 */
+    CUfunction kern_enc_attn_d128, kern_enc_attn_d512;
+    /* DiT / VAE (dit_ops.ptx, fc_cuda_dit.c); NULL on an older PTX header. */
+    CUfunction kern_dit_modulate, kern_dit_gated_add, kern_dit_swiglu, kern_dit_upsample;
+    CUfunction kern_dit_q8_f32, kern_dit_rope3, kern_dit_gn_partial, kern_dit_gn_stats;
+    CUfunction kern_dit_gn_apply;
     /* Audio DiT / 1-D VAE (dit_audio.ptx, fc_cuda_dit_audio.c); NULL on an older PTX header. */
     CUfunction kern_da_im2col, kern_da_col2im, kern_da_fsq, kern_da_f16;
     /* Vocoder (vocoder_ops.ptx, fc_cuda_vocoder.c FC_VK_*); NULL on an older PTX header. */
@@ -1047,12 +1053,14 @@ static int fc_load_ptx_module(const char *ptx, CUmodule *mod,
  * Missing/empty modules are non-fatal — the affected kernels stay NULL
  * and their dispatch functions no-op, matching the original behavior. */
 static void fc_encoder_load_kernels(fc_cuda_ctx *ctx);   /* fc_cuda_encoder.c */
+static void fc_dit_load_kernels(fc_cuda_ctx *ctx);       /* fc_cuda_dit.c */
 static void fc_dit_audio_load_kernels(fc_cuda_ctx *ctx);   /* fc_cuda_dit_audio.c */
 static void fc_vocoder_load_kernels(fc_cuda_ctx *ctx);   /* fc_cuda_vocoder.c */
 
 static void fc_ctx_load_kernels(fc_cuda_ctx *ctx)
 {
     fc_encoder_load_kernels(ctx);
+    fc_dit_load_kernels(ctx);
     fc_dit_audio_load_kernels(ctx);
     fc_vocoder_load_kernels(ctx);
     {
@@ -1718,6 +1726,7 @@ void fc_cuda_ctx_free(fc_cuda_ctx *ctx)
     if (ctx->mod_qsa_pf  && p_cuModuleUnload) p_cuModuleUnload(ctx->mod_qsa_pf);
     if (ctx->mod_hc   && p_cuModuleUnload) p_cuModuleUnload(ctx->mod_hc);
     if (ctx->mod_enc  && p_cuModuleUnload) p_cuModuleUnload(ctx->mod_enc);
+    if (ctx->mod_dit  && p_cuModuleUnload) p_cuModuleUnload(ctx->mod_dit);
     if (ctx->mod_da   && p_cuModuleUnload) p_cuModuleUnload(ctx->mod_da);
     if (ctx->mod_voc  && p_cuModuleUnload) p_cuModuleUnload(ctx->mod_voc);
 
@@ -9213,5 +9222,6 @@ int fc_qsa_attn_decode_kvt_ctx(fc_cuda_ctx *ctx, fc_buffer *q, fc_buffer *z,
 /* The decode megakernel's host side: part of this translation unit (see its header). */
 #include "cuda/fc_megak.c"
 #include "cuda/fc_cuda_encoder.c"
+#include "cuda/fc_cuda_dit.c"
 #include "cuda/fc_cuda_dit_audio.c"
 #include "cuda/fc_cuda_vocoder.c"

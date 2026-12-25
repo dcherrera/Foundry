@@ -10,8 +10,9 @@
  * [2, 26]; GELU within 1 float ulp of libm's double GELU rounded to float, over every float
  * in [-12, 12] at a stride and a dense grid near 0.
  *
- * Red proof: build with -DFC_EM_RED=1 (an erf series one term short) or 2 (a continued
- * fraction 40 levels shallower); each must fail.
+ * Red proof: build with -DFC_EM_RED=1 (an erf series one term short), 2 (a continued
+ * fraction 40 levels shallower) or 3 (the expm1 series of tanh cut to 10 terms); each must
+ * fail.
  *
  * Build: make test-encoder-math (compiled -fno-fast-math -ffp-contract=off).
  */
@@ -21,6 +22,9 @@
 #endif
 #if defined(FC_EM_RED) && FC_EM_RED == 2
 #define FC_EM_ERFC_DEPTH 20
+#endif
+#if defined(FC_EM_RED) && FC_EM_RED == 3
+#define FC_EM_EXPM1_TERMS 10
 #endif
 
 #include "lib/test.h"
@@ -119,6 +123,37 @@ static void test_gelu_accuracy(void)
     ASSERT_TRUE(fc_em_gelu_erf(30.0f) == 30.0f);
 }
 
+static void test_tanh_accuracy(void)
+{
+    double worst = 0.0, worst_x = 0.0;
+    for (double x = -25.0; x <= 25.0; x += 0.000913) {
+        double u = ulps_between(fc_em_tanh(x), tanh(x));
+        if (u > worst) { worst = u; worst_x = x; }
+    }
+    for (double x = -1e-6; x <= 1e-6; x += 1.37e-10) {   /* the series near 0 */
+        double u = ulps_between(fc_em_tanh(x), tanh(x));
+        if (u > worst) { worst = u; worst_x = x; }
+    }
+    printf("  tanh: worst %.2f ulp at x = %.6g\n", worst, worst_x);
+    ASSERT_TRUE(worst <= 4.0);
+    long n = 0, exact = 0;
+    int worst_f = 0;
+    for (float x = -12.0f; x <= 12.0f; x = nextafterf(x, INFINITY)) {
+        int d = abs(float_ordinal(fc_em_tanhf(x)) - float_ordinal((float)tanh((double)x)));
+        if (d > worst_f)
+            worst_f = d;
+        exact += d == 0;
+        n++;
+        for (int s = 0; s < 4093 && x <= 12.0f; s++)
+            x = nextafterf(x, INFINITY);
+    }
+    printf("  tanhf: %ld points, %.4f%% exactly libm's rounding, worst %d ulp\n", n,
+           100.0 * (double)exact / (double)n, worst_f);
+    ASSERT_TRUE(worst_f <= 1);
+    ASSERT_TRUE(fc_em_tanhf(30.0f) == 1.0f && fc_em_tanhf(-30.0f) == -1.0f);
+    ASSERT_TRUE(fc_em_tanhf(0.0f) == 0.0f);
+}
+
 int main(void)
 {
     printf("encoder_math accuracy\n");
@@ -126,6 +161,7 @@ int main(void)
     RUN_TEST(erf_accuracy);
     RUN_TEST(erfc_tail_accuracy);
     RUN_TEST(gelu_accuracy);
+    RUN_TEST(tanh_accuracy);
     TEST_REPORT();
     return __ft_failed ? 1 : 0;
 }

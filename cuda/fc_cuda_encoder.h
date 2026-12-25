@@ -17,6 +17,8 @@
 #ifndef FC_CUDA_ENCODER_H
 #define FC_CUDA_ENCODER_H
 
+#include "cuda/fc_attn_bidir.h"
+
 /* Are the audio encoder kernels loaded on ctx? */
 int fc_encoder_available_ctx(fc_cuda_ctx *ctx);
 
@@ -51,13 +53,32 @@ typedef struct {
 int fc_im2col_3x3s2_ctx(fc_cuda_ctx *ctx, fc_buffer *x, fc_buffer *col,
                         const fc_im2col_shape *shape);
 
+/* im2col for a 3x3 conv2d with a stride, padding and an output-row chunk:
+ * Ho = (H + pad_t + pad_b - 3) / stride + 1, likewise Wo; col: [B*n_ho*Wo][C*9], rows as
+ * above over the chunk. A VAE's downsample (pad 0,1,0,1) and a chunked large conv fit. */
+typedef struct {
+    fc_im2col_shape in;   /* input dims, element strides, row order */
+    int stride;           /* 1 or 2 */
+    int pad_t, pad_b, pad_l, pad_r;   /* zero padding per side */
+    int ho0, n_ho;        /* output rows [ho0, ho0 + n_ho); n_ho 0 = through the last */
+} fc_im2col_ex_shape;
+int fc_im2col_3x3_ctx(fc_cuda_ctx *ctx, fc_buffer *x, fc_buffer *col,
+                      const fc_im2col_ex_shape *shape);
+
 /* Bidirectional attention inside windows: window w = rows [cu_seqlens[w], cu_seqlens[w+1])
  * (device ints, n_win + 1 of them); head h = columns [64h, 64h + 64). q, k, v rows have
  * stride ld_qkv floats (views of one fused buffer work: fc_buffer_offset_view), out rows
- * ld_out. Head dim 64 only. */
+ * ld_out. Head dim 64 only; the same kernel and bits as fc_attn_bidir_ctx at head dim 64. */
 int fc_attn_window_bidir_ctx(fc_cuda_ctx *ctx, fc_buffer *q, fc_buffer *k, fc_buffer *v,
                              fc_buffer *out, int ld_qkv, int ld_out, fc_buffer *cu_seqlens,
                              int n_win, int n_heads, float scale);
+
+/* Bidirectional attention, general (cuda/fc_attn_bidir.h): head dim 64 / 128 / 512, GQA,
+ * cross (n_q != n_k), sliding radius, key_mask (u8 [n_k], 0 = skip; NULL = none). cu_q / cu_k
+ * (device ints, n_win + 1 each) give the windows; both NULL = one window (n_win 1). */
+int fc_attn_bidir_ctx(fc_cuda_ctx *ctx, fc_buffer *q, fc_buffer *k, fc_buffer *v,
+                      fc_buffer *out, const fc_attn_bidir_shape *shape, fc_buffer *key_mask,
+                      fc_buffer *cu_q, fc_buffer *cu_k, int n_win);
 
 /* Linear layer through cuBLAS: row-major C[M][N] = A[M][K] x W[N][K]^T (W as a PyTorch
  * weight [out][in]). cuBLAS's reduction order is its own: not bit-exact, error bounded
