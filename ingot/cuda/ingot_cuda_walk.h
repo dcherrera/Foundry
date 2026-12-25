@@ -28,7 +28,7 @@
 #ifndef FOUNDRY_INGOT_CUDA_WALK_H
 #define FOUNDRY_INGOT_CUDA_WALK_H
 
-#include "ingot/cuda/ingot_cuda_device.h"
+#include "ingot_cuda_device.h"
 
 #ifdef __cplusplus
 extern "C" {
