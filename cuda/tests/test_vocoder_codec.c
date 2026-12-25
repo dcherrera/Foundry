@@ -88,7 +88,7 @@ static void test_gather(void)
     float *table = rnd_array((size_t)CB * V * D, 0.0f, 1.0f), *ref = calloc((size_t)T * D, 4);
     int *ids = malloc(sizeof(int) * (size_t)CB * T);
     for (int i = 0; i < CB * T; i++)
-        ids[i] = (int)(g_rng = g_rng * 1664525u + 1013904223u) % V;
+        ids[i] = (int)((g_rng = g_rng * 1664525u + 1013904223u) % (uint32_t)V);
     fc_buffer *dt = upload(table, (size_t)CB * V * D * 4), *di = upload(ids, sizeof(int) * (size_t)CB * T);
     fc_buffer *dy = upload(NULL, (size_t)T * D * 4);
     int rc = 0;
