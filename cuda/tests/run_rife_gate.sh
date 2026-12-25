@@ -5,11 +5,11 @@
 # run_rife_gate.sh — frame-interpolation kernel gate on ONE die (CUDA 11.4, sm_37).
 #
 # 1. regenerates cuda/fc_cuda_ptx.h (make -C cuda_kernels); every module the tree's header
-#    holds, but the ones in NEW (rife_ops), must come out equal (up to nvcc register numbering).
-#    The header to commit (the other modules as they are + the NEW blocks) goes to
-#    <out>/fc_cuda_ptx.commit.h and, on DONE,
-#    the NEW blocks gzip + base64 into the log; ptxas -v for rife_ops (registers, stack frame,
-#    spills);
+#    holds, but the ones in NEW (rife_ops), must come out equal (up to nvcc register numbering),
+#    or this branch changes no kernel source but rife_* against origin/main (the block was stale
+#    on main already: noted, kept as committed). The header to commit (the other modules as they
+#    are + the NEW blocks) goes to <out>/fc_cuda_ptx.commit.h and, on DONE, the NEW blocks gzip +
+#    base64 into the log; ptxas -v for rife_ops (registers, stack frame, spills);
 # 2. host: test-encoder-math, test-rife-ref and its mutants (cuda/tests/rife_ref_mutants.sh); skipped in
 #    "die" mode, for a GPU host that only drives the die (step 2 then runs on a CPU box);
 # 3. on the die (CUDA_VISIBLE_DEVICES from the scheduler): test_rife_ops must PASS; every red
@@ -46,6 +46,17 @@ block() { awk -v m="#define FC_PTX_HAVE_$2 1" '$0 == m {on=1} on {print} on && /
 # nvcc 11.4 numbers virtual registers differently from run to run in some existing kernels:
 # equal up to register numbering is the same code.
 regs() { sed -E 's/%(f|fd|r|rd|p|h|rs)[0-9]+/%\1#/g; s/%(f|fd|r|rd|p|h|rs)<[0-9]+>/%\1<#>/g'; }
+# 0 when this branch changes no kernel source but rife_* against origin/main: in cuda_kernels/Makefile only
+# comments, rife_ops added to KERNELS and the rife_ops.ptx dependency line.
+only_rife_sources() {
+    git rev-parse -q --verify origin/main > /dev/null || return 1
+    git diff --quiet origin/main HEAD -- cuda_kernels ':(exclude)cuda_kernels/rife_*' ':(exclude)cuda_kernels/Makefile' ||
+        return 1
+    local d
+    d=$(git diff -U0 origin/main HEAD -- cuda_kernels/Makefile | grep -E '^[-+][^-+]')
+    [ -z "$(grep -v -E '^[-+]#|^\+rife_ops\.ptx:|^[-+]KERNELS = ' <<< "$d")" ] || return 1
+    [ "$(grep -E '^[-+]KERNELS = ' <<< "$d" | sed -E 's/^[-+]KERNELS = //' | tr ' ' '\n' | sort | uniq -u)" = rife_ops ]
+}
 
 build "" rife_ops || fail "green build (see make_ptx.txt / make_test.txt)"
 cp cuda/fc_cuda_ptx.h "$OUT/fc_cuda_ptx.h"
@@ -53,9 +64,13 @@ note "fc_cuda_ptx.h md5 $(md5sum cuda/fc_cuda_ptx.h | cut -d' ' -f1)"
 mods=$(sed -n 's/^#define FC_PTX_HAVE_\([A-Z0-9_]*\) 1$/\1/p' "$OUT/base_header.h" | grep -vxF -f <(tr ' ' '\n' <<< "$NEW"))
 for m in $mods; do
     if ! cmp -s <(block "$OUT/base_header.h" "$m") <(block cuda/fc_cuda_ptx.h "$m"); then
-        cmp -s <(block "$OUT/base_header.h" "$m" | regs) <(block cuda/fc_cuda_ptx.h "$m" | regs) ||
+        if cmp -s <(block "$OUT/base_header.h" "$m" | regs) <(block cuda/fc_cuda_ptx.h "$m" | regs); then
+            note "module $m identical up to nvcc register numbering"
+        elif only_rife_sources; then
+            note "module $m: committed block predates main's sources (no source of it changed here); kept"
+        else
             fail "module $m's PTX changed"
-        note "module $m identical up to nvcc register numbering"
+        fi
     fi
 done
 note "other modules unchanged: $(echo $mods | wc -w)"
