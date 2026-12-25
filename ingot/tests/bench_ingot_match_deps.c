@@ -16,6 +16,8 @@
  *          order by the first free of P workers, which wait (spin) on the rows they need.
  *          --barrier: one tensor at a time (a loader that decodes tensor by tensor);
  *          --barrier-layer: one walk per layer (runs of ".layers.N.").
+ *          --stages N (<= 8): bytes of partner rows each stage of an even layer split reads from
+ *          other stages (a multi-die load copies them into the reading die's pool).
  *   Out:   "#"-free tab lines: mode / match / selfdist / fanin / resident / path; with -v one
  *          "tensor" line per match entry. Times are in steps (16 weights).
  */
@@ -42,6 +44,9 @@ typedef struct {
     long last_use;   /* last global position of an entry reading it, or -1 */
     long whole_last; /* last reader of the whole tensor (column units), or -1 */
     int32_t *row_last; /* [rows]: last reader of each row unit (NULL: none yet; -1 none) */
+    int stage;         /* --stages: the pipeline stage of its layer, -1 outside the layers */
+    uint8_t *xmask;    /* [rows]: bit t = stage t (another stage) reads this row */
+    uint32_t xwhole;   /* bit t = stage t reads it by columns (the whole tensor) */
 } tens;
 
 static tens *all;
@@ -181,6 +186,27 @@ static int mark_row(tens *s, uint64_t r, long gpos) {
     return 0;
 }
 
+static int stages; /* --stages N: rows read across an even split of the layers into N stages */
+
+static long name_layer(const char *name) {
+    const char *at = strstr(name, ".layers.");
+    return at ? strtol(at + 8, NULL, 10) : -1;
+}
+
+/* Stage t reads row r of s (r = -1: the whole tensor). @return 0 or -1 (no memory) */
+static int mark_cross(tens *s, int t, int64_t r) {
+    if (!stages || s->stage < 0 || t < 0 || s->stage == t)
+        return 0;
+    if (r < 0) {
+        s->xwhole |= 1u << t;
+        return 0;
+    }
+    if (!s->xmask && !(s->xmask = calloc(s->rows ? s->rows : 1, 1)))
+        return -1;
+    s->xmask[r] |= (uint8_t)(1u << t);
+    return 0;
+}
+
 static int strict_model;
 static int verbose;
 
@@ -233,8 +259,10 @@ static int do_match(ingot_reader *r, size_t i, long gpos, long first, totals *tt
         if (g.src[s] && g.src[s] != d) {
             fanin++;
             g.src[s]->last_use = gpos;
-            if (p->source[s].axis != INGOT_PREDICT_ROWS)
+            if (p->source[s].axis != INGOT_PREDICT_ROWS) {
                 g.src[s]->whole_last = gpos;
+                mark_cross(g.src[s], d->stage, -1);
+            }
             tstart = g.src[s]->tdone > tstart ? g.src[s]->tdone : tstart;
             if (p->source[s].axis != INGOT_PREDICT_ROWS && g.src[s]->row_done) {
                 uint64_t n = g.src[s]->rows;
@@ -275,7 +303,7 @@ static int do_match(ingot_reader *r, size_t i, long gpos, long first, totals *tt
             if (p->source[s].axis == INGOT_PREDICT_ROWS) {
                 float v = src ? row_done_of(src, idx) : 0.f;
                 dep = v > dep ? v : dep;
-                if (src && src != d && mark_row(src, idx, gpos)) {
+                if (src && src != d && (mark_row(src, idx, gpos) || mark_cross(src, d->stage, (int64_t)idx))) {
                     rc = -INGOT_ENOMEM;
                     break;
                 }
@@ -361,6 +389,8 @@ int main(int argc, char **argv) {
             barrier_mode = 1;
         else if (!strcmp(argv[a], "--barrier-layer"))
             barrier_mode = 2;
+        else if (!strcmp(argv[a], "--stages") && a + 1 < argc)
+            stages = atoi(argv[++a]) > 8 ? 8 : atoi(argv[a]);
         else if (!strcmp(argv[a], "-v"))
             verbose = 1;
         else
@@ -389,6 +419,12 @@ int main(int argc, char **argv) {
         for (long w = 0; w < chains_p; w++)
             heap_push(0.0);
     }
+    long max_layer = -1;
+    for (int f = 0; stages && f < nfiles; f++)
+        for (size_t i = 0; i < ingot_reader_count(rd[f]); i++) {
+            long l = name_layer(ingot_reader_entry(rd[f], i)->name);
+            max_layer = l > max_layer ? l : max_layer;
+        }
     totals tt = {0};
     for (int f = 0; f < nfiles; f++)
         for (size_t i = 0; i < ingot_reader_count(rd[f]); i++) {
@@ -399,6 +435,8 @@ int main(int argc, char **argv) {
             t->bytes = e->source_size;
             t->last_use = -1;
             t->whole_last = -1;
+            long layer = name_layer(e->name);
+            t->stage = stages && layer >= 0 ? (int)(layer * stages / (max_layer + 1)) : -1;
             ingot_entry_rows_cols(e, &t->rows, &t->cols);
             int m = (int)e->mode < MODES ? (int)e->mode : MODES - 1;
             tt.entries[m]++;
@@ -497,9 +535,29 @@ int main(int argc, char **argv) {
            barrier_mode == 2 ? "+layer" : barrier_mode ? "+barrier" : "", chains_p, (double)mw / STEP, tt.cp,
            tt.cp_name ? tt.cp_name : "-", tt.tcp, tt.tcp_name ? tt.tcp_name : "-",
            tt.cp > 0 ? (double)mw / STEP / tt.cp : 0.0);
+    if (stages) {
+        double in[8] = {0}, whole[8] = {0};
+        for (long g = 0; g < all_count; g++) {
+            const tens *t = &all[g];
+            for (int st = 0; st < stages; st++) {
+                if (t->xwhole >> st & 1) {
+                    whole[st] += (double)t->bytes;
+                    continue;
+                }
+                for (uint64_t r = 0; t->xmask && r < t->rows; r++)
+                    in[st] += (t->xmask[r] >> st & 1) ? 2.0 * (double)t->cols : 0.0;
+            }
+        }
+        printf("stages\t%d (layers 0..%ld split evenly)", stages, max_layer);
+        for (int st = 0; st < stages; st++)
+            printf("\tstage %d in %.3f GiB (+ whole %.3f)", st, in[st] / (1ull << 30),
+                   whole[st] / (1ull << 30));
+        printf("\n");
+    }
     for (long g = 0; g < all_count; g++) {
         free(all[g].row_done);
         free(all[g].row_last);
+        free(all[g].xmask);
     }
     for (int f = 0; f < nfiles; f++)
         ingot_reader_close(rd[f]);
