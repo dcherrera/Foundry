@@ -41,7 +41,8 @@ pt_file*          pt_open(const char *path);
 
 /* Open with flags; on failure returns NULL and writes the reason to err (when err_cap > 0, else
  * stderr). Always refused: compressed or zip64 entries, tensors outside their storage, non-row-major
- * strides, unknown storage types, unnamed or duplicate tensors. */
+ * strides, unknown storage types, unnamed or duplicate tensors. Outside PT_OPEN_STRICT, a file that holds one
+ * tensor and no names (a bare torch.save(tensor)) reads as that tensor with the name "". */
 pt_file*          pt_open_ex(const char *path, unsigned flags, char *err, size_t err_cap);
 
 /* Number of tensors in the file */
