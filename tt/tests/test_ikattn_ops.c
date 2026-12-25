@@ -5,7 +5,7 @@
  * @brief Off-hardware: the ikattn words the host encodes are the ones the kernels decode
  *   (kernels/resident_ikattn_protocol.h compiled here), the refusals, the CB placement, and the
  *   bias table (row of a distance, the window mask, bias_row0), the fused gate's flag and extension words.
- * @status New 2026-12-18; the gate 2026-12-19.
+ * @status New 2026-12-18; the gate 2026-12-19; three pieces and the spread layout 2026-12-24.
  * @issues None
  * @todo None
  */
@@ -127,7 +127,7 @@ static void test_gate(void)
 
 static void test_cbs(void)
 {
-    ft_tt_op_ikattn_residency residency = { 3u, 4u, 8u, FT_TT_OP_TILE_BYTES_BF16 };
+    ft_tt_op_ikattn_residency residency = { 3u, 4u, 4u, FT_TT_OP_TILE_BYTES_BF16 };
     ft_tt_launch_cb_entry entries[FT_TT_OP_IKATTN_CB_COUNT];
     static unsigned char buffer[64u * 16u];
     uint64_t mask = 0u;
@@ -139,10 +139,10 @@ static void test_cbs(void)
                          (mask & ((1ull << 15) | (1ull << 17) | (1ull << 18) | (1ull << 19))) ==
                              ((1ull << 15) | (1ull << 17) | (1ull << 18) | (1ull << 19)),
                          "mask 0x%llx", (unsigned long long)mask);
-    ft_tt_test_check_fmt("block 8 fits the arena", ft_tt_op_ikattn_l1_bytes(&residency) <=
+    ft_tt_test_check_fmt("block 4 fits the arena", ft_tt_op_ikattn_l1_bytes(&residency) <=
                                                          (size_t)(FT_TT_OP_CB_ARENA_END - FT_TT_OP_CB_ARENA_BASE),
                          "%zu", ft_tt_op_ikattn_l1_bytes(&residency));
-    printf("      max block_tiles at Inkling's shape: %u (%zu bytes at block 8)\n", ft_tt_op_ikattn_max_block_tiles(3u, 4u),
+    printf("      max block_tiles at Inkling's shape: %u (%zu bytes at block 4)\n", ft_tt_op_ikattn_max_block_tiles(3u, 4u),
            ft_tt_op_ikattn_l1_bytes(&residency));
 }
 
@@ -150,16 +150,36 @@ static void test_kv_layout(void)
 {
     ft_tt_kv_cache_layout layout;
 
-    ft_tt_test_step("the hi / lo K / V layout");
+    ft_tt_test_step("the three-piece K / V layout");
     ft_tt_test_check("8 heads of 128 at 1024 positions", ft_tt_op_ikattn_kv_layout_init(8u, 128u, 1024u, &layout) ==
                                                               FT_TT_OK, "");
-    ft_tt_test_check_fmt("a position tile is 4 hi tiles then 4 lo tiles",
+    ft_tt_test_check_fmt("a position tile is 4 piece-0 tiles, 4 piece-1, then 4 piece-2",
                          ft_tt_op_ikattn_kv_tile_offset(&layout, 0u, 0u, 1u, 0u) == 2048u &&
                              ft_tt_op_ikattn_kv_tile_offset(&layout, 0u, 0u, 1u, 1u) == 5u * 2048u &&
-                             ft_tt_op_ikattn_kv_tile_offset(&layout, 0u, 32u, 0u, 0u) == 8u * 2048u &&
-                             ft_tt_op_ikattn_kv_tile_offset(&layout, 1u, 0u, 0u, 0u) == 32u * 8u * 2048u,
-                         "%llu %llu", (unsigned long long)ft_tt_op_ikattn_kv_tile_offset(&layout, 0u, 0u, 1u, 1u),
+                             ft_tt_op_ikattn_kv_tile_offset(&layout, 0u, 0u, 1u, 2u) == 9u * 2048u &&
+                             ft_tt_op_ikattn_kv_tile_offset(&layout, 0u, 32u, 0u, 0u) == 12u * 2048u &&
+                             ft_tt_op_ikattn_kv_tile_offset(&layout, 1u, 0u, 0u, 0u) == 32u * 12u * 2048u,
+                         "%llu %llu", (unsigned long long)ft_tt_op_ikattn_kv_tile_offset(&layout, 0u, 0u, 1u, 2u),
                          (unsigned long long)ft_tt_op_ikattn_kv_tile_offset(&layout, 1u, 0u, 0u, 0u));
+}
+
+static void test_spread(void)
+{
+    ft_tt_test_step("the spread layout and the seed pages (§5)");
+    ft_tt_test_check("1 / 2 heads one tile, 3 / 4 two, 32 sixteen",
+                     fik_spread_tiles(1u) == 1u && fik_spread_tiles(2u) == 1u && fik_spread_tiles(3u) == 2u &&
+                         fik_spread_tiles(4u) == 2u && fik_spread_tiles(32u) == 16u, "");
+    ft_tt_test_check("head h in tile h / 2 at row 16 (h % 2)",
+                     fik_head_tile(2u) == 1u && fik_head_row(2u) == 0u && fik_head_tile(3u) == 1u &&
+                         fik_head_row(3u) == 16u, "");
+    ft_tt_test_check_fmt("Inkling's group: CB_Q 3 x 2 x 4 + 4 = 28 pages, seed 12 = the host's",
+                         fik_q_pages(3u, 4u) == 28u && fik_seed_pages(3u) == 12u &&
+                             FT_TT_OP_IKATTN_SEED_PAGES(3u) == fik_seed_pages(3u), "%u %u", fik_q_pages(3u, 4u),
+                         fik_seed_pages(3u));
+    ft_tt_test_check("seed indices distinct and inside the CB (T = 2)",
+                     fik_seed_ones(2u) == 2u && fik_seed_zero(2u) == 3u && fik_seed_residue(2u) == 4u &&
+                         fik_seed_row0(2u) == 5u && fik_seed_sink(2u, 0u, 0u) == 6u && fik_seed_sink(2u, 1u, 1u) == 9u &&
+                         fik_seed_select(2u, 0u) == 10u && fik_seed_select(2u, 1u) == 11u, "");
 }
 
 static void test_table(void)
@@ -169,36 +189,38 @@ static void test_table(void)
     const uint16_t mask = ft_bf16_from_float(FT_TT_OP_ATTENTION_MASK_VALUE);
     uint32_t row0;
     bool ok = true;
-
-    const uint32_t R = FT_TT_OP_IKATTN_BIAS_ROW_VALUES, L = FT_TT_OP_IKATTN_BIAS_HALF_VALUES;
-    uint16_t hi, lo;
-    size_t lo_nonzero = 0u, hilo_bad = 0u;
+    const uint32_t R = FT_TT_OP_IKATTN_BIAS_ROW_VALUES, L = FT_TT_OP_IKATTN_BIAS_PIECE_VALUES;
+    uint16_t p[3];
+    size_t p2_nonzero = 0u, sum_bad = 0u;
 
     for (uint32_t i = 0; i < 1024u * 16u; i++)
-        rel[i] = (float)i * 0.25f + (float)i * 1.0e-4f; /* not bf16: every weight has a lo */
+        rel[i] = (float)i * 0.25f + (float)i * 1.0e-4f; /* not bf16: every weight has a piece 1 */
     ft_tt_test_step("the bias table");
+    ft_tt_test_check("a row is 192 bytes, three 64-byte pieces", FT_TT_OP_IKATTN_BIAS_ROW_BYTES == 192u &&
+                                                                    (uint32_t)kIkBiasRowBytes == 192u &&
+                                                                    (uint32_t)kIkBiasPieceBytes == 2u * L, "");
     ft_tt_op_ikattn_build_table(rel, 1024u, 1024u, 2000, 2200u, table);
     /* row w is distance 2000 - w */
-    ft_tt_op_ikattn_hilo(rel[5u * 16u + 3u], &hi, &lo);
-    ok &= table[(2000u - 5u) * R + 3u] == hi && table[(2000u - 5u) * R + L + 3u] == lo && lo != 0u;
+    ft_tt_op_ikattn_split3(rel[5u * 16u + 3u], p);
+    ok &= table[(2000u - 5u) * R + 3u] == p[0] && table[(2000u - 5u) * R + L + 3u] == p[1] &&
+          table[(2000u - 5u) * R + 2u * L + 3u] == p[2] && p[1] != 0u;
     ok &= table[(2000u - 5u) * R + 16u] == 0u && table[(2000u - 5u) * R + L + 16u] == 0u;
-    ft_tt_op_ikattn_hilo(rel[1023u * 16u + 15u], &hi, &lo);
-    ok &= table[(2000u - 1023u) * R + 15u] == hi && table[(2000u - 1023u) * R + L + 15u] == lo;
     ok &= table[(2000u - 1024u) * R + 16u] == mask && table[(2000u - 1024u) * R + 0u] == 0u &&
-          table[(2000u - 1024u) * R + L + 0u] == 0u && table[(2000u - 1024u) * R + L + 16u] == 0u;
+          table[(2000u - 1024u) * R + L + 0u] == 0u && table[(2000u - 1024u) * R + 2u * L + 16u] == 0u;
     ok &= table[2100u * R + 0u] == 0u && table[2100u * R + 16u] == 0u; /* negative distance */
-    ft_tt_test_check("distance rows (hi and lo halves), the window's mask, negative distances empty", ok, "");
+    ft_tt_test_check("distance rows (three pieces), the window's mask in piece 0, negative distances empty", ok, "");
     for (uint32_t d = 0; d < 1024u; d++)
         for (uint32_t k = 0; k < 16u; k++) {
             const float x = rel[d * 16u + k];
             const uint16_t *row = table + (size_t)(2000u - d) * R;
-            const double sum = (double)ft_float_from_bf16(row[k]) + (double)ft_float_from_bf16(row[L + k]);
+            const float sum = (ft_float_from_bf16(row[k]) + ft_float_from_bf16(row[L + k])) +
+                              ft_float_from_bf16(row[2u * L + k]);
 
-            lo_nonzero += row[L + k] != 0u;
-            hilo_bad += fabs(sum - (double)x) > fabs((double)x) * 1.0e-5; /* 2^-17 = 7.6e-6 */
+            p2_nonzero += row[2u * L + k] != 0u;
+            sum_bad += sum != x;
         }
-    ft_tt_test_check_fmt("hi + lo carries each weight to 2^-17", hilo_bad == 0u && lo_nonzero > 15000u,
-                         "%zu off, %zu lo nonzero", hilo_bad, lo_nonzero);
+    ft_tt_test_check_fmt("the three pieces sum to each weight exactly", sum_bad == 0u && p2_nonzero > 1000u,
+                         "%zu off, %zu piece 2 nonzero", sum_bad, p2_nonzero);
     ft_tt_op_ikattn_build_table(rel, 1024u, 0u, 2000, 2200u, table);
     ft_tt_test_check("no window: distance 1500 is zero, unmasked",
                      table[(2000u - 1500u) * R + 16u] == 0u && table[(2000u - 1500u) * R + 1u] == 0u, "");
@@ -214,6 +236,7 @@ int main(void)
     test_gate();
     test_cbs();
     test_kv_layout();
+    test_spread();
     test_table();
     return ft_tt_test_finish();
 }

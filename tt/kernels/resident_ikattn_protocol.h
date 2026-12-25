@@ -2,7 +2,8 @@
 /**
  * @file resident_ikattn_protocol.h
  * @brief The device half of ft_tt_op_ikattn.h: the biased, sinked flash-decode attention's words.
- * @status New 2026-12-18 (Inkling p150 attention on the card); 2026-12-23 every input at hi / lo (§5).
+ * @status New 2026-12-18 (Inkling p150 attention on the card); 2026-12-23 every input at hi / lo; 2026-12-24 three pieces and spread
+ *   sums (§5).
  * @issues None
  * @todo None
  */
@@ -37,7 +38,7 @@
 //   `max(0, s - sink)` / `+ exp(0 - max)` rewritten unshifted (they are the same softmax).
 // - Q heads are q_first .. q_first + q_rows - 1 (q_rows <= 32): the reader finds each one's
 //   relative query and sink in the AUX operand by that index.
-// - EVERY INPUT IS HI / LO (§5): two bf16 values whose sum carries the fp32 value to 2^-17.
+// - EVERY INPUT IS THREE BF16 PIECES (§5), whose sum is the fp32 value, and every dot product is spread.
 //
 // ===========================================================================
 // 2. THE AUX OPERAND (on Q's DRAM coordinate)
@@ -45,7 +46,7 @@
 // Logical tile 0: the sinks, logical row 0, column h = head h (h < 32). Logical tiles 1..: the
 // relative queries, logical row 0, head h's 16 values at columns 16h .. 16h + 15 of the flat row,
 // i.e. logical tile 1 + h / 2, face column half h % 2: one 32-byte face row each. Logical tile i
-// is the PAIR of tiles 2i (hi) and 2i + 1 (lo) (§5).
+// is the triple of tiles 3i + p, piece p (§5).
 //
 // ===========================================================================
 // 3. THE WORDS
@@ -61,8 +62,8 @@ enum { kIkHeads = 0 };
 /** Flag: the output gate fused. out = sigmoid(gate) x attention in fp32 before the one rounding;
  *  the gate's strip (Q's layout: head h's dims at flat columns h * head_dim ..) is at the
  *  extension block's kIkxGateCoord / kIkxGateBase (§4's block, written in either mode), and the
- *  reader packs the group's gate tiles as Q's (row query_row), into CB_Q after Q's. CB_Q cycles
- *  2 * dim_tiles pages a descriptor, gated or not (an ungated one pushes an empty half). */
+ *  reader packs the group's gate tiles as the plain Q pack (row h), into CB_Q after the Q pieces. CB_Q
+ *  cycles fik_q_pages pages a descriptor, gated or not (an ungated one pushes an empty gate). */
 enum { kIkFlagGate = 1 };
 /** byte 0 dim_tiles, byte 1 block_tiles. */
 enum { kIkTiles = 1 };
@@ -89,21 +90,13 @@ enum { kIkWords = 16 };
 /** Standard constant tiles before the bias table (scaler, scale, the 32 tail masks, the 32
  *  causal tiles: the plain op's builder, unchanged). */
 enum { kIkConstTiles = kAttnConstTiles };
-/** Bytes of one bias-table row: its hi half (32 bf16: 16 weights, the mask column, zeros), then its lo half (the
- *  16 weights' lo, zeros). */
-enum { kIkBiasRowBytes = 128 };
-enum { kIkBiasHalfBytes = 64 };
+/** Bytes of one bias-table row: three pieces (§5) of 32 bf16 each (16 weights, the mask column in piece 0, zeros). */
+enum { kIkBiasRowBytes = 192 };
+enum { kIkBiasPieceBytes = 64 };
 /** Relative weights a head carries, and the column of the mask weight. */
 enum { kIkRelDim = 16 };
 enum { kIkMaskColumn = 16 };
-/** The seed CB's pages: the sinks as the first running max (column 0), a ONES tile (the first sum,
- *  the row sum's "values" and the broadcast multiplier), a zero tile. Held for the whole descriptor. */
-enum { kIkSeedMax = 0 };
-enum { kIkSeedOnes = 1 };
-enum { kIkSeedZero = 2 };
-/** Row h = sink_h - bf16(sink_h) (the sink's lo) in every column: the first sum is exp of it (§5). */
-enum { kIkSeedLo = 3 };
-enum { kIkSeedPages = 4 };
+/* The seed CB's pages: fik_seed_pages and its index functions (§5). Held for the whole descriptor. */
 
 // ===========================================================================
 // 4. PRE MODE (the `ikattn_pre` program, -DIKATTN_PRE): the group's pre-ops in the reader
@@ -133,23 +126,71 @@ enum { kIkFlagGlobal = 1 };
 enum { kIkConv = 4 };        /* the short conv's length (3 past inputs + this one) */
 
 // ===========================================================================
-// 5. HI / LO (2026-12-23)
+// 5. THREE PIECES, SPREAD SUMS (2026-12-24, Inkling p150 build 17)
 // ===========================================================================
-// Every attention input reaches the compute as hi = bf16_rne(x) and lo = bf16_rne(x - hi):
-// - K / V: a cache position tile holds 2 * dim_tiles tiles, its dim tiles' hi then their lo
-//   (ft_tt_op_memory.h's layout at twice the head dim); a block is 2 * block_tiles * dim_tiles tiles.
-// - Q: the compute takes Qs = q x scale (the scale folded in fp32), CB_Q pages 0 .. dim_tiles - 1
-//   its hi and dim_tiles .. 2 dim_tiles - 1 its lo, the gate (or an empty push) after: CB_Q cycles
-//   3 * dim_tiles pages a descriptor. In the plain program the host folds the scale: the Q strip
-//   holds 2 * dim_tiles tiles a head (hi, then lo) and the Q base is the group's first head's.
-//   In PRE mode the reader folds the header's scale.
-// - R and the bias: CB_R holds R's hi then lo (lo's mask column 0); a bias block is block_tiles
-//   hi tiles then block_tiles lo tiles (each table row's two halves).
-// - The sink: the first max is its hi, and the first sum is exp(lo) (kIkSeedLo), exact.
-// The compute then forms S = qh.kh + qh.kl + ql.kh + rh.bh + rh.bl + rl.bh in fp32 Dst and packs it
-// hi / lo; m = max(sink hi, rowmax S hi) (bf16, exact); P = exp((S hi - m) + S lo) packed hi / lo;
-// P . V = ph.vh + ph.vl + pl.vh and the sum ph.1 + pl.1, onto the fp32 carry. The lo x lo products
-// (about 2^-18) are the only terms dropped.
+// Every attention input reaches the compute as three bf16 pieces h = bf16(x), m = bf16(x - h), l = bf16(x - h - m)
+// (h + m + l == x for a normal fp32 x), and every value the compute carries between steps (S, P, c, l, O) leaves Dst
+// the same way, so the state is fp32 throughout. MVMUL's 16-term inner sums keep about 11 bits below their largest
+// product (foundry tests/ft_tt_fpu_mm_probe.h, measured 2026-12-24), while one nonzero product a 16-term sum is exact and
+// Dst accumulates such sums at fp32; so every dot product is SPREAD: term i of a 16-term sum goes to output row residue
+// i % 16 and the 16 residues are reduced on the SFPU in fp32.
+// - Spread tiles: head h of the group lives in tile h / 2 (kIkHeadsPerTile), rows 16 (h % 2) + k (k < 16, the
+//   residue); a group of q_rows heads has fik_spread_tiles(q_rows) of them (T).
+// - Q: CB_Q page (t * dim_tiles + dt) * 3 + p is piece p of spread Q tile t, dim tile dt: row 16 (h % 2) + k holds
+//   head h's piece at the columns c == k (mod 16) (c = k and k + 16), zeros elsewhere; then the gate's dim_tiles pages
+//   (rows h, the plain pack). CB_Q cycles fik_q_pages pages a descriptor. Qs = q x scale is folded in fp32 first.
+// - K / V: a cache position tile is 3 * dim_tiles tiles, piece p's dim tile dt at p * dim_tiles + dt
+//   (ft_tt_op_memory.h's layout at three times the head dim); a block is 3 * block_tiles * dim_tiles tiles.
+// - R: CB_R page t * 3 + p, spread as Q (the 16 relative values and the mask column 16: 1.0 in piece 0).
+// - The bias table: kIkBiasRowBytes = 192 a row, piece p's 32 bf16 (16 weights, the mask column in piece 0, zeros) at
+//   64 p; a bias block is CB_B pages p * block_tiles + t.
+// - The seed CB (fik_seed_pages): [0, T) the first running max of each spread tile (column 0 of every row of head h
+//   = sink_h's piece 0); ONES; ZERO; the residue mask (1.0 where column % 16 == row % 16); the residue-0 rows (1.0
+//   in every column of rows 0 and 16); [T + 4, 3T + 4) two pages a tile, the sink's pieces 1 and 2 at row 16 (h % 2) in
+//   every column (the first sum is exp of their sum there, exact); [3T + 4, 4T + 4) the output selectors (tile t: 1.0
+//   at (h, 16 (h % 2)) for each head h of tile t).
+// The compute then forms, per spread tile and position tile, S = sum over dim tiles and the six piece pairs (hh, hm,
+// mh, hl, mm, lh) of Q_t . K^T, then R_t . B^T, in Dst; reduces the 16 residues in place (every row of the head ends
+// with the head's score); adds the tail / dead mask; packs S as three pieces. m = max(previous, rowmax S h) (bf16,
+// exact); P = exp(((S h - m) + S m) + S l) x the residue mask (so P is spread for P . V), three pieces; c = exp(m_old -
+// m_new) three pieces; acc_o = acc_o x c + sum over positions and the six pairs of P_t . V_o (o = dim_tiles: V = ONES,
+// three pairs, the sum), carried as three pieces a residue. At the end each residue set is reduced, O / l split, the
+// selectors move head h's row to row h (one nonzero product a sum, each piece on its own), and out = bf16_rne(y
+// [x sigmoid(gate)]).
+enum { kIkPieces = 3 };
+enum { kIkHeadsPerTile = 2 };
+enum { kIkResidues = 16 };
+
+/** Spread tiles a group of `q_rows` heads needs. */
+FTQ_INLINE uint32_t fik_spread_tiles(uint32_t q_rows)
+{
+    return (q_rows + kIkHeadsPerTile - 1u) / kIkHeadsPerTile;
+}
+
+/** CB_Q pages a descriptor: the three pieces of each spread tile and dim tile, then the gate's dim tiles. */
+FTQ_INLINE uint32_t fik_q_pages(uint32_t q_rows, uint32_t dim_tiles)
+{
+    return kIkPieces * fik_spread_tiles(q_rows) * dim_tiles + dim_tiles;
+}
+
+/** Seed CB pages (§5): T maxima, ONES, ZERO, the residue mask, the residue-0 rows, 2T sink pieces, T selectors. */
+FTQ_INLINE uint32_t fik_seed_pages(uint32_t q_rows)
+{
+    return 4u * fik_spread_tiles(q_rows) + 4u;
+}
+
+/** Seed page indices (§5). */
+FTQ_INLINE uint32_t fik_seed_ones(uint32_t spread) { return spread; }
+FTQ_INLINE uint32_t fik_seed_zero(uint32_t spread) { return spread + 1u; }
+FTQ_INLINE uint32_t fik_seed_residue(uint32_t spread) { return spread + 2u; }
+FTQ_INLINE uint32_t fik_seed_row0(uint32_t spread) { return spread + 3u; }
+/** Piece 1 + q (q < 2) of the sinks of spread tile t. */
+FTQ_INLINE uint32_t fik_seed_sink(uint32_t spread, uint32_t t, uint32_t q) { return spread + 4u + 2u * t + q; }
+FTQ_INLINE uint32_t fik_seed_select(uint32_t spread, uint32_t t) { return 3u * spread + 4u + t; }
+
+/** A head's spread tile and its first row. */
+FTQ_INLINE uint32_t fik_head_tile(uint32_t h) { return h / kIkHeadsPerTile; }
+FTQ_INLINE uint32_t fik_head_row(uint32_t h) { return kIkResidues * (h % kIkHeadsPerTile); }
 
 typedef struct fik_shape {
     fta_shape base; /**< in the plain op's terms: flags 0, positions 1 */

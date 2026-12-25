@@ -4,15 +4,15 @@
  * @file test_ikattn_pre_card.c
  * @brief ON-CARD acceptance for the `ikattn_pre` program (ft_tt_op_ikattn.h PRE mode): the group's pre-ops in the
  *   reader. Over a sequence of positions from 0 (the history ring from empty), on a global layer (dynamic taps,
- *   tau) and a sliding-window one, the card's K / V cache rows, hi and lo, are compared BYTE FOR BYTE with the host
+ *   tau) and a sliding-window one, the card's K / V cache rows, three pieces, are compared BYTE FOR BYTE with the host
  *   model (kernels/ft_tt_inkling_preop.h, itself bit-exact against the CPU reference: test_inkling_preop), the
  *   history ring likewise, and the attention output against a fp64 reference over the model's fp32 q, r, K, V and
- *   against the hi / lo and bf16-point models (tests/ft_tt_ikattn_hilo_model.h: the reader's scale fold and splits
- *   are what puts the card on the hi / lo one). A red: the host model with one conv weight off must disagree with the
+ *   against the three-piece model (tests/ft_tt_ikattn_h3_model.h: the reader's scale fold and splits put the card
+ *   on it), the hi / lo kernel's and the bf16-point models. A red: the host model with one conv weight off must disagree with the
  *   card's rows.
  * Usage: FT_TT_FIRMWARE_DIR=<prog>/ikattn_pre FT_TT_TENSIX_INDEX=76 ./build-ikattn-card/test_ikattn_pre_card
  *   <prog>/ikattn_pre
- * @status New 2026-12-18; hi / lo 2026-12-23.
+ * @status New 2026-12-18; hi / lo 2026-12-23; three pieces and the h3 model 2026-12-24.
  * @issues None
  * @todo None
  */
@@ -38,7 +38,7 @@
 #include "../ft_tt_watchdog.h"
 #include "ft_tt_attention_reference.h"
 #include "ft_tt_hardware_session.h"
-#include "ft_tt_ikattn_hilo_model.h"
+#include "ft_tt_ikattn_h3_model.h"
 #include "ft_tt_program_directory.h"
 #include "ft_tt_test_report.h"
 
@@ -63,7 +63,7 @@
 #define MAX_KV_TILES (MAX_KV / TILE_DIM)
 #define TABLE_ROWS   (MAX_KV + 2048u)
 
-#define BLOCK_TILES_DEFAULT 8u
+#define BLOCK_TILES_DEFAULT 4u
 #define BLOCK_TILES_ENVIRONMENT "FT_TT_ATTN_BLOCK_TILES"
 
 /* Banks 2..5 (bank 1 is avoided on this card), at a base no engine uses during a test job. */
@@ -100,7 +100,7 @@ static uint16_t g_table[TABLE_ROWS * FT_TT_OP_IKATTN_BIAS_ROW_VALUES];
 static float g_expected[GROUP * HEAD_DIM];
 static float g_actual[GROUP * HEAD_DIM];
 static uint16_t g_output_tiles[Q_HEADS * DIM_TILES * TILE_ELEMENTS];
-static uint16_t g_region_tiles[MAX_KV_TILES * 2u * DIM_TILES * TILE_ELEMENTS];
+static uint16_t g_region_tiles[MAX_KV_TILES * 3u * DIM_TILES * TILE_ELEMENTS];
 static uint16_t g_constants[FT_TT_OP_ATTENTION_CONST_TILES * TILE_ELEMENTS];
 
 static int device_write(const ft_tt_noc_access *noc, ft_tt_noc_coord where, uint32_t address,
@@ -192,13 +192,13 @@ static float g_kconv[KD * CONV], g_vconv[KD * CONV], g_qclip[QD], g_relclip[Q_HE
 static float g_raw[TILE_DIM * RAW_TILES * TILE_DIM];
 static uint16_t g_raw_tiles[RAW_TILES * TILE_ELEMENTS];
 static float g_ring[2][CONV - 1][HEAD_DIM]; /* the model's ring for the test group: k, v */
-static uint16_t g_model_k[MAX_KV][HEAD_DIM], g_model_v[MAX_KV][HEAD_DIM];       /* hi */
-static uint16_t g_model_klo[MAX_KV][HEAD_DIM], g_model_vlo[MAX_KV][HEAD_DIM];   /* lo */
+static uint16_t g_model_k[MAX_KV][HEAD_DIM], g_model_v[MAX_KV][HEAD_DIM];       /* piece 0 */
+static uint16_t g_model_kp[2][MAX_KV][HEAD_DIM], g_model_vp[2][MAX_KV][HEAD_DIM]; /* pieces 1, 2 */
 static float g_model_kf[MAX_KV][HEAD_DIM], g_model_vf[MAX_KV][HEAD_DIM];        /* fp32 */
-static float g_hilo[GROUP * HEAD_DIM], g_points[GROUP * HEAD_DIM];
+static float g_h3[GROUP * HEAD_DIM], g_points[GROUP * HEAD_DIM], g_hl[GROUP * HEAD_DIM];
 static float g_model_q[GROUP][HEAD_DIM], g_model_r[GROUP][REL], g_model_sink[GROUP];
 static unsigned char g_pre_blob[1u << 17];
-static uint16_t g_kv_back[MAX_KV_TILES * 2u * DIM_TILES * TILE_ELEMENTS];
+static uint16_t g_kv_back[MAX_KV_TILES * 3u * DIM_TILES * TILE_ELEMENTS];
 
 /* ================================================================
  * The residency
@@ -361,10 +361,14 @@ static void model_step(uint32_t pos, int global, float tau, float qk_clip, float
     ftp_conv(vp, g_vconv + g * HEAD_DIM * CONV, hv, CONV, HEAD_DIM, global ? tv : NULL, vo);
     ftp_rmsnorm(vo, HEAD_DIM, eps);
     for (uint32_t c = 0; c < HEAD_DIM; c++) {
-        g_model_k[pos][c] = ftp_to_bf16(ko[c]);
-        g_model_v[pos][c] = ftp_to_bf16(vo[c]);
-        g_model_klo[pos][c] = ftp_to_bf16(ko[c] - ftp_from_bf16(g_model_k[pos][c]));
-        g_model_vlo[pos][c] = ftp_to_bf16(vo[c] - ftp_from_bf16(g_model_v[pos][c]));
+        {
+            uint16_t pk[3], pv[3];
+
+            ft_tt_op_ikattn_split3(ko[c], pk);
+            ft_tt_op_ikattn_split3(vo[c], pv);
+            g_model_k[pos][c] = pk[0], g_model_kp[0][pos][c] = pk[1], g_model_kp[1][pos][c] = pk[2];
+            g_model_v[pos][c] = pv[0], g_model_vp[0][pos][c] = pv[1], g_model_vp[1][pos][c] = pv[2];
+        }
         g_model_kf[pos][c] = ko[c];
         g_model_vf[pos][c] = vo[c];
     }
@@ -391,7 +395,8 @@ static void model_step(uint32_t pos, int global, float tau, float qk_clip, float
 }
 
 /* The group's attention over the model's fp32 q / r / cache rows 0..pos (no window inside 6 positions): which 0 the
- * fp64 definition, 1 the card's hi / lo arithmetic, 2 the bf16 points (ft_tt_ikattn_hilo_model.h). */
+ * fp64 definition, 1 the card's three-piece arithmetic (ft_tt_ikattn_h3_model.h), 2 the bf16 points, 3 the
+ * 2026-12-23 hi / lo kernel's. */
 static void model_attention(uint32_t pos, const float *rel_bias, uint32_t rel_rows, int which, float *out)
 {
     for (uint32_t h = 0; h < GROUP; h++) {
@@ -404,6 +409,8 @@ static void model_attention(uint32_t pos, const float *rel_bias, uint32_t rel_ro
         if (which == 0)
             ft_ikm_reference(&m, out + h * HEAD_DIM);
         else if (which == 1)
+            ft_ikm_h3(&m, g_block_tiles * TILE_DIM, out + h * HEAD_DIM);
+        else if (which == 3)
             ft_ikm_hilo(&m, g_block_tiles * TILE_DIM, false, out + h * HEAD_DIM);
         else
             ft_ikm_points16(&m, g_block_tiles * TILE_DIM, out + h * HEAD_DIM);
@@ -427,7 +434,7 @@ static void run_sequence(const ft_tt_hardware_session *session, const char *labe
     const uint32_t pre_offset = (uint32_t)(((size_t)FT_TT_OP_ATTENTION_CONST_TILES * TILE_BYTES +
                                             (size_t)TABLE_ROWS * FT_TT_OP_IKATTN_BIAS_ROW_BYTES + 63u) & ~(size_t)63u);
     size_t rows_bad = 0, ring_bad = 0, red_rows_bad = 0, compared = 0, same = 0, outputs = 0;
-    double worst_pcc = 1.0, worst_abs = 0.0, near_hl = 0.0, near16 = 0.0;
+    double worst_pcc = 1.0, worst_abs = 0.0, near_h3 = 0.0, near16 = 0.0, near_hl = 0.0, models_apart = 0.0;
     char text[200];
     int rc;
 
@@ -478,17 +485,20 @@ static void run_sequence(const ft_tt_hardware_session *session, const char *labe
         model_step(pos, global, tau, qk_clip, rel_clip, eps, 0);
         /* the card's K / V rows at pos, from its cache */
         for (int which = 0; which < 2; which++) {
-            uint16_t row[HEAD_DIM], lo[HEAD_DIM];
+            uint16_t row[HEAD_DIM], lo[2][HEAD_DIM];
             (void)device_read(&session->noc, g_dram[which ? DRAM_BANK_V : DRAM_BANK_K], DRAM_BASE, g_kv_back,
-                              (size_t)((pos / 32u + 1u) * 2u * DIM_TILES * TILE_BYTES));
+                              (size_t)((pos / 32u + 1u) * 3u * DIM_TILES * TILE_BYTES));
             for (uint32_t e = 0; e < HEAD_DIM; e++) {
                 const size_t face = ft_tt_tile_face_index(pos % TILE_DIM, e % TILE_DIM);
 
                 row[e] = g_kv_back[ft_tt_op_ikattn_kv_tile_offset(&g_cache, 0u, pos, e / TILE_DIM, 0u) / 2u + face];
-                lo[e] = g_kv_back[ft_tt_op_ikattn_kv_tile_offset(&g_cache, 0u, pos, e / TILE_DIM, 1u) / 2u + face];
+                for (uint32_t q = 0; q < 2u; q++)
+                    lo[q][e] =
+                        g_kv_back[ft_tt_op_ikattn_kv_tile_offset(&g_cache, 0u, pos, e / TILE_DIM, 1u + q) / 2u + face];
             }
             rows_bad += memcmp(row, which ? g_model_v[pos] : g_model_k[pos], sizeof(row)) != 0;
-            rows_bad += memcmp(lo, which ? g_model_vlo[pos] : g_model_klo[pos], sizeof(lo)) != 0;
+            for (uint32_t q = 0; q < 2u; q++)
+                rows_bad += memcmp(lo[q], which ? g_model_vp[q][pos] : g_model_kp[q][pos], sizeof(lo[q])) != 0;
             if (!which)
                 red_rows_bad += memcmp(row, g_model_k[MAX_KV - 1], sizeof(row)) != 0;
         }
@@ -500,8 +510,9 @@ static void run_sequence(const ft_tt_hardware_session *session, const char *labe
             row_from_tiles(g_output_tiles, TEST_GROUP * GROUP * DIM_TILES + h * DIM_TILES, DIM_TILES, 0u,
                            g_actual + h * HEAD_DIM);
         model_attention(pos, g_rel_bias, 1024u, 0, g_expected);
-        model_attention(pos, g_rel_bias, 1024u, 1, g_hilo);
+        model_attention(pos, g_rel_bias, 1024u, 1, g_h3);
         model_attention(pos, g_rel_bias, 1024u, 2, g_points);
+        model_attention(pos, g_rel_bias, 1024u, 3, g_hl);
         {
             const double pcc = ft_tt_attention_pcc(g_expected, g_actual, GROUP * HEAD_DIM);
             const double mab = ft_tt_attention_max_abs(g_expected, g_actual, GROUP * HEAD_DIM);
@@ -509,15 +520,17 @@ static void run_sequence(const ft_tt_hardware_session *session, const char *labe
                 worst_pcc = pcc;
             if (mab > worst_abs)
                 worst_abs = mab;
-            near_hl += mean_abs(g_hilo, g_actual, GROUP * HEAD_DIM);
+            near_h3 += mean_abs(g_h3, g_actual, GROUP * HEAD_DIM);
             near16 += mean_abs(g_points, g_actual, GROUP * HEAD_DIM);
+            near_hl += mean_abs(g_hl, g_actual, GROUP * HEAD_DIM);
+            models_apart += mean_abs(g_hl, g_h3, GROUP * HEAD_DIM);
             for (uint32_t i = 0; i < GROUP * HEAD_DIM; i++)
-                same += ft_inksw_model_bits(g_hilo[i]) == ft_inksw_model_bits(g_actual[i]);
+                same += ft_inksw_model_bits(g_h3[i]) == ft_inksw_model_bits(g_actual[i]);
             outputs += GROUP * HEAD_DIM;
         }
     }
-    snprintf(text, sizeof text, "%s: the card's K / V rows, hi and lo, equal the host model's, byte for byte", label);
-    ft_tt_test_check_fmt(text, compared == STEPS && rows_bad == 0u, "%zu of %zu rows differ", rows_bad, 4u * compared);
+    snprintf(text, sizeof text, "%s: the card's K / V rows, three pieces, equal the host model's, byte for byte", label);
+    ft_tt_test_check_fmt(text, compared == STEPS && rows_bad == 0u, "%zu of %zu rows differ", rows_bad, 6u * compared);
     snprintf(text, sizeof text, "%s: the history ring equals the model's", label);
     ft_tt_test_check_fmt(text, compared == STEPS && ring_bad == 0u, "%zu of %zu rows differ", ring_bad, 2u * compared);
     snprintf(text, sizeof text, "%s: red, the model with one conv weight off disagrees", label);
@@ -525,14 +538,24 @@ static void run_sequence(const ft_tt_hardware_session *session, const char *labe
     snprintf(text, sizeof text, "%s: attention PCC >= 0.99999, max-abs < 0.003 vs fp64 over the model's values", label);
     ft_tt_test_check_fmt(text, compared == STEPS && worst_pcc >= 0.99999 && worst_abs < 0.003,
                          "worst pcc %.9f max-abs %.6f", worst_pcc, worst_abs);
-    snprintf(text, sizeof text, "%s: the card is the hi / lo arithmetic (>= 10x nearer it than the bf16 points)", label);
-    ft_tt_test_check_fmt(text, compared == STEPS && near_hl * 10.0 <= near16, "mean-abs %.3g vs %.3g",
-                         near_hl / (double)STEPS, near16 / (double)STEPS);
-    snprintf(text, sizeof text, "%s: >= 95%% of the outputs equal the hi / lo model's bit for bit", label);
+    snprintf(text, sizeof text, "%s: the card is the three-piece arithmetic (>= 10x nearer it than the bf16 points)",
+             label);
+    ft_tt_test_check_fmt(text, compared == STEPS && near_h3 * 10.0 <= near16, "mean-abs %.3g vs %.3g",
+                         near_h3 / (double)STEPS, near16 / (double)STEPS);
+    /* U6b: where the two models agree exactly "nearer" is undefined, so it is skipped */
+    if (models_apart > 0.0) {
+        snprintf(text, sizeof text, "%s: the card is nearer the three-piece model than the hi / lo kernel's", label);
+        ft_tt_test_check_fmt(text, compared == STEPS && near_h3 < near_hl, "mean-abs %.3g vs %.3g",
+                             near_h3 / (double)STEPS, near_hl / (double)STEPS);
+    } else {
+        printf("      %s: the three-piece and hi / lo models agree exactly; nearer is undefined here\n", label);
+    }
+    snprintf(text, sizeof text, "%s: >= 95%% of the outputs equal the three-piece model's bit for bit", label);
     ft_tt_test_check_fmt(text, compared == STEPS && (double)same >= 0.95 * (double)outputs, "%zu of %zu", same,
                          outputs);
-    printf("      %-30s worst pcc %.9f max-abs %.6f | vs hi/lo %.3g (%zu/%zu same), bf16 points %.3g\n", label,
-           worst_pcc, worst_abs, near_hl / (double)STEPS, same, outputs, near16 / (double)STEPS);
+    printf("      %-30s worst pcc %.9f max-abs %.6f | vs h3 %.3g (%zu/%zu same), hi/lo %.3g, bf16 points %.3g\n",
+           label, worst_pcc, worst_abs, near_h3 / (double)STEPS, same, outputs, near_hl / (double)STEPS,
+           near16 / (double)STEPS);
 }
 
 static void stage_timing(const ft_tt_hardware_session *session)
