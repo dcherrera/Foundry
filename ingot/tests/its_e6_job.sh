@@ -27,8 +27,11 @@ $LOCK make -s CC="$CC" CFLAGS="$FLAGS" its its2 build/its_enc_tool build/its_enc
     { echo "its_e6_job: build failed"; exit 1; }
 if [ "$1" = suites ]; then
     # the suites read repository files through `git ls-files`: a staged copy of the whole tree
-    # (`git archive HEAD`) gets an index of its own, so they read the same files as a checkout
-    if ! git rev-parse --show-toplevel > /dev/null 2>&1; then
+    # (`git archive HEAD`) gets an index of its own, so they read the same files as a checkout;
+    # the staged copy may belong to another user than the job, so git is told it is safe (this job only)
+    GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=safe.directory GIT_CONFIG_VALUE_0=$(cd .. && pwd)
+    export GIT_CONFIG_COUNT GIT_CONFIG_KEY_0 GIT_CONFIG_VALUE_0
+    if [ -z "$(git -C .. ls-files LICENSE 2>/dev/null)" ]; then   # no index yet (or an empty one)
         [ -f ../LICENSE ] || { echo "its_e6_job: suites need the whole tree staged (git archive HEAD)"; exit 1; }
         (cd .. && git init -q && git add -A) || { echo "its_e6_job: git index failed"; exit 1; }
     fi
