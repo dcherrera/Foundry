@@ -19,7 +19,8 @@ ARCH = sm_37
 # On-die causal GQA flash attention lives in attention.cu (kernels
 # fc_attn_qz_split, fc_attn_kv_append, fc_attn_flash_prefill).
 # Hyper-connection residual mixer + combine (Qwen4) lives in hyper_conn.cu.
-# Ingot's decode kernels (ingot/cuda/) are embedded as ingot_decode for loaders on fc_cuda.
+# Ingot's decode kernels (the submodule's third_party/ingot/ingot/cuda/) are embedded as ingot_decode for
+# loaders on fc_cuda; ple_engram reads Ingot's row access decoder (ingot_q80r.h) from there too.
 # Audio encoder kernels (LayerNorm+bias, GELU erf, bias, im2col, windowed attention) live in
 # audio_encoder.cu, one .cuh per kernel; C references in ../cuda/fc_encoder_ref.c. Its im2col and
 # bidirectional attention are general (VAE convs, DiT / VAE attention: head dim 64 / 128 / 512).
@@ -51,8 +52,9 @@ NVCCFLAGS_EXTRA ?=
 %.ptx: %.cu
 	$(NVCC) -ptx -arch=$(ARCH) -ccbin $(HOST_CC) -Wno-deprecated-gpu-targets -isystem nvcc_shim $(NVCCFLAGS_EXTRA) -o $@ $<
 
-ingot_decode.ptx: ../ingot/cuda/ingot_cuda_kernels.cu ../ingot/cuda/ingot_cuda_device.h \
-                  ../ingot/cuda/ingot_cuda_walk.h ../ingot/cuda/ingot_cuda_walk_kernel.cuh
+INGOT_CUDA = ../third_party/ingot/ingot/cuda
+ingot_decode.ptx: $(INGOT_CUDA)/ingot_cuda_kernels.cu $(INGOT_CUDA)/ingot_cuda_device.h \
+                  $(INGOT_CUDA)/ingot_cuda_walk.h $(INGOT_CUDA)/ingot_cuda_walk_kernel.cuh
 
 # Embed all .ptx files into a single C header
 $(PTX_HEADER): $(PTX_FILES)
@@ -91,7 +93,7 @@ megak_interp_actldg.ptx: megak_interp.cu
 
 # moe_q80h.cu includes moe_expert_group.cu
 moe_q80h.ptx: moe_expert_group.cu
-ple_engram.ptx: ple_q80r.h
+ple_engram.ptx: $(INGOT_CUDA)/ingot_q80r.h
 qsa_decode.ptx moe_routing.ptx attention.ptx: megak_shared.cuh
 matvec_kquants.ptx matvec_q3k.ptx: matvec_nx_staging.cuh
 audio_encoder.ptx: encoder_math.h encoder_layer_norm.cuh encoder_gelu_bias.cuh encoder_im2col.cuh encoder_attn_window.cuh
@@ -105,7 +107,7 @@ MEGAK_SRC = elementwise.cu normalization.cu rope.cu matvec_kquants.cu matvec_q3k
 	megak_interp.cu
 megak_interp.ptx megak_interp_actldg.ptx: megak_prelude.cuh megak_abi.h megak_reg.h megak_cases.cuh megak_shared.cuh \
 	$(MEGAK_SRC) matvec_nx_staging.cuh moe_dedup_shx_staging.cuh kv_format.cuh kvq4_format.cuh \
-	attention_prefill_g8.cuh attention_decode_rows.cuh attention_decode_fast.cuh ple_q80r.h
+	attention_prefill_g8.cuh attention_decode_rows.cuh attention_decode_fast.cuh $(INGOT_CUDA)/ingot_q80r.h
 
 # The body registry (megak_reg.h, megak_cases.cuh) from the FC_MK_REG lines: host cc, no nvcc.
 # Both outputs are checked in; regenerate after adding or changing a registration.

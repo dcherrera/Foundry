@@ -71,7 +71,14 @@ We chose the most fundamental tool in each category. Everything else can be buil
 macOS, OpenBLAS on Linux). The default flags include `-march=native`, so build on the machine
 that will run the code, or add `PORTABLE=1` for a copyable build (`-march=x86-64-v2` on x86-64).
 
+Ingot (`third_party/ingot`, [dcherrera/Ingot](https://github.com/dcherrera/Ingot)) is a git
+submodule, so clone with it:
+
 ```
+git clone --recursive https://github.com/dcherrera/Foundry.git
+# or, in an existing clone:
+git submodule update --init
+
 # Build all modules
 make all
 
@@ -153,7 +160,8 @@ Modules in the tree that are not in the 11-tool table:
 | hdc/ | Hyperdimensional computing: binary hypervectors, Hamming-distance search |
 | hybridmem/ | Disk-backed K/V memory tier for RWKV-X, indexed with hdc/ |
 | barswap/ | K80 die time-multiplexing through one PCIe BAR slot on a specific board (BTC-S37) |
-| ingot/ | Lossless model file compression (BF16 safetensors, GGUF Q8_0/K-quants), streaming decode; own Makefile — see [`ingot/README.md`](./ingot/README.md) |
+| third_party/ingot | Ingot, lossless model file compression (BF16 safetensors, GGUF Q8_0/K-quants), streaming decode: the [dcherrera/Ingot](https://github.com/dcherrera/Ingot) submodule, `make test-ingot`. Its fc_cuda adapter is `cuda/ingot_cuda_fc.{c,h}` (`cuda/ingot_fc.mk`) |
+| ingot/ | Frozen record of Ingot up to the move to its own repository; nothing builds it (`tools/ingot_frozen_check.sh`) |
 | potluck/ | RWKV-7 LoRA training pieces: `.pth` loader, Q8_0 frozen base, JSONL data, token-budget batching (`make test-potluck-*`) |
 | swarm/ | Distributed CPU training across Docker Swarm (`make test-swarm`, not in `make test`); see [`swarm/README.md`](./swarm/README.md) |
 | dedup/ | MinHash/LSH deduplication — interface only (header + README), not implemented |

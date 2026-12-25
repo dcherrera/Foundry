@@ -1,0 +1,3 @@
+[submodule "third_party/ingot"]
+	path = third_party/ingot
+	url = https://github.com/dcherrera/Ingot.git

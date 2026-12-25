@@ -201,11 +201,36 @@ safetensors/safetensors.o: safetensors/safetensors.c safetensors/safetensors.h
 	$(CC) $(CFLAGS) -c $< -o $@
 
 # Test targets
-test: test-progress test-tensor test-tokenizer test-safetensors test-lora test-rfa-train test-rfa-parallel test-data test-quantization test-export test-attention test-turboquant test-distributed test-eval test-optim test-hdc test-hybridmem test-threadpool test-rwkvx test-barswap test-pth test-q2-0-half-round test-encoder-math test-encoder-ref test-dit-audio-ref test-ingot test-vocoder-math test-vocoder-ref test-vocoder-aux-ref test-dit-ref
+test: test-progress test-tensor test-tokenizer test-safetensors test-lora test-rfa-train test-rfa-parallel test-data test-quantization test-export test-attention test-turboquant test-distributed test-eval test-optim test-hdc test-hybridmem test-threadpool test-rwkvx test-barswap test-pth test-q2-0-half-round test-encoder-math test-encoder-ref test-dit-audio-ref test-ingot ingot-shadow-check test-vocoder-math test-vocoder-ref test-vocoder-aux-ref test-dit-ref
 
-# Ingot: exact BF16 weight compression (own Makefile, strict warnings)
-test-ingot:
-	$(MAKE) -C ingot test
+# Ingot: exact model file compression, the pinned submodule third_party/ingot
+# (github.com/dcherrera/Ingot; own Makefile, strict warnings). Foundry's ingot/ is the frozen
+# record of Ingot to the cut (tools/ingot_frozen_check.sh): no target builds it.
+INGOT_ROOT = third_party/ingot
+INGOT_DIR = $(INGOT_ROOT)/ingot
+# Before -I. so "ingot/..." resolves to the submodule, never the frozen copy (ingot-shadow-check).
+INGOT_INC = -I$(INGOT_ROOT)
+
+submodule-check:
+	@test -f $(INGOT_DIR)/core/ingot_version.h || { \
+	    echo "third_party/ingot is empty: run git submodule update --init" >&2; exit 1; }
+
+test-ingot: submodule-check
+	$(MAKE) -C $(INGOT_DIR) test
+
+# Ingot codec objects with the codec's own flags (never -ffast-math), for tests that code
+# Ingot tables (the engram row access gather) and for the fc_cuda adapter's tests.
+INGOT_TEST_SRC = $(wildcard $(INGOT_DIR)/core/*.c $(INGOT_DIR)/codec/*.c $(INGOT_DIR)/container/*.c)
+INGOT_TEST_OBJ = $(patsubst %.c,build/ingot_test/%.o,$(INGOT_TEST_SRC))
+INGOT_TEST_CFLAGS = -std=c11 -O2 -Wall -Wextra -pthread $(INGOT_INC) -I. -D_DARWIN_C_SOURCE -D_DEFAULT_SOURCE
+build/ingot_test/%.o: %.c $(wildcard $(INGOT_DIR)/*/*.h) | submodule-check
+	@mkdir -p $(dir $@)
+	$(CC) $(INGOT_TEST_CFLAGS) -c $< -o $@
+
+# The engram row access gather test (cuda/tests/test_ple_q80r, USE_CUDA=1) is built with these.
+PLE_Q80R_CFLAGS = $(INGOT_INC) $(CFLAGS)
+
+include cuda/ingot_fc.mk
 
 # Q2_0 activation-scale binary16 rounding (cuda_kernels/matvec_kquants.cu), exhaustive.
 # Own flags: -ffast-math would fold the (v + 0.5f) - 0.5f subnormal rounding.
@@ -775,35 +800,13 @@ cuda/tests/test_moe_q80_rowsplit: cuda/tests/test_moe_q80_rowsplit.c cuda/fc_cud
 test-moe-q80h: cuda/tests/test_moe_q80h
 	./cuda/tests/test_moe_q80h
 
-# Ingot codec objects with the codec's own flags (never -ffast-math), for tests that code
-# Ingot tables (the engram row access gather).
-INGOT_TEST_SRC = $(wildcard ingot/core/*.c ingot/codec/*.c ingot/container/*.c) \
-	tt/convert/ft_sha256.c safetensors/safetensors.c
-INGOT_TEST_OBJ = $(patsubst %.c,build/ingot_test/%.o,$(INGOT_TEST_SRC))
-INGOT_TEST_CFLAGS = -std=c11 -O2 -Wall -Wextra -pthread -I. -D_DARWIN_C_SOURCE -D_DEFAULT_SOURCE
-build/ingot_test/%.o: %.c $(wildcard ingot/*/*.h)
-	@mkdir -p $(dir $@)
-	$(CC) $(INGOT_TEST_CFLAGS) -c $< -o $@
-
-# Row access decoder (cuda_kernels/ple_q80r.h) on the CPU vs the codec (no CUDA needed); the
-# -red build (code context without the median) must fail.
-test-ple-q80r-ref: cuda/tests/test_ple_q80r_ref
-	./cuda/tests/test_ple_q80r_ref
-
-test-ple-q80r-ref-red: $(INGOT_TEST_OBJ)
-	$(CC) $(INGOT_TEST_CFLAGS) -DQ80R_RED=1 -o cuda/tests/test_ple_q80r_ref_red \
-		cuda/tests/test_ple_q80r_ref.c $(INGOT_TEST_OBJ) -lm
-	! ./cuda/tests/test_ple_q80r_ref_red
-
-cuda/tests/test_ple_q80r_ref: cuda/tests/test_ple_q80r_ref.c cuda_kernels/ple_q80r.h $(INGOT_TEST_OBJ)
-	$(CC) $(INGOT_TEST_CFLAGS) -o $@ cuda/tests/test_ple_q80r_ref.c $(INGOT_TEST_OBJ) -lm
-
 # Engram gather from an Ingot row access table on the K80: bit-identical to the raw gather.
+# (Its CPU reference, test_ingot_q80r_ref, runs in Ingot's own make test.)
 test-ple-q80r: cuda/tests/test_ple_q80r
 	./cuda/tests/test_ple_q80r
 
-cuda/tests/test_ple_q80r: cuda/tests/test_ple_q80r.c cuda/fc_cuda.c cuda/fc_cuda.h cuda/fc_cuda_ptx.h $(INGOT_TEST_OBJ)
-	$(CC) $(CFLAGS) -o $@ cuda/tests/test_ple_q80r.c cuda/fc_cuda.c $(INGOT_TEST_OBJ) -lm -ldl -lpthread
+cuda/tests/test_ple_q80r: cuda/tests/test_ple_q80r.c cuda/fc_cuda.c cuda/fc_cuda.h cuda/fc_cuda_ptx.h $(INGOT_TEST_OBJ) | submodule-check
+	$(CC) $(PLE_Q80R_CFLAGS) -o $@ cuda/tests/test_ple_q80r.c cuda/fc_cuda.c $(INGOT_TEST_OBJ) -lm -ldl -lpthread
 
 cuda/tests/test_moe_q80h: cuda/tests/test_moe_q80h.c cuda/fc_cuda.c cuda/fc_cuda.h cuda/fc_cuda_ptx.h
 	$(CC) $(CFLAGS) -o $@ cuda/tests/test_moe_q80h.c cuda/fc_cuda.c -lm -ldl
@@ -975,7 +978,8 @@ endif
 # Clean
 clean:
 	rm -f cuda_kernels/tests/test_q2_0_half_round
-	$(MAKE) -C ingot clean
+	[ ! -f $(INGOT_DIR)/Makefile ] || $(MAKE) -C $(INGOT_DIR) clean
+	rm -rf build/ingot_test build/ingot_fc
 	rm -f progress/*.o
 	rm -f progress/tests/test_progress
 	rm -f tensor/*.o
@@ -1362,4 +1366,4 @@ compare-test: bin/compare_helper
 compare-test-quick: bin/compare_helper
 	cd tensor/testing_suite && python3 run_all.py --quick
 
-.PHONY: bench-dispatch all clean test test-progress test-tensor test-tokenizer test-safetensors test-lora test-data test-byte-data test-quantization test-export test-attention test-turboquant validate-turboquant test-distributed test-eval test-optim test-hdc test-hybridmem test-threadpool test-rwkvx test-rfa-train test-rfa-parallel test-barswap test-pth test-swarm test-metal test-cuda test-cuda-multi test-tt test-ingot test-encoder-math test-encoder-ref test-audio-encoder test-attn-flash-hd test-dit-audio-ref test-dit-audio vram-persist compute-persist xcard-persist roundrobin-persist gpu-switch-probe worker-switch gpu-owner examples train bench-hybridmem rwkvx-generate rfa-generate rfa-train rfa-lora-merge quantize-model pth-convert swarm swarm-bin compare-helper compare-test compare-test-quick $(MODULES) test-vocoder-math test-vocoder-ref test-vocoder-ops test-vocoder-aux-ref test-dit-ref test-dit-ops
+.PHONY: bench-dispatch all clean test test-progress test-tensor test-tokenizer test-safetensors test-lora test-data test-byte-data test-quantization test-export test-attention test-turboquant validate-turboquant test-distributed test-eval test-optim test-hdc test-hybridmem test-threadpool test-rwkvx test-rfa-train test-rfa-parallel test-barswap test-pth test-swarm test-metal test-cuda test-cuda-multi test-tt test-ingot submodule-check ingot-shadow-check ingot-fc ingot-fc-gpu test-encoder-math test-encoder-ref test-audio-encoder test-attn-flash-hd test-dit-audio-ref test-dit-audio vram-persist compute-persist xcard-persist roundrobin-persist gpu-switch-probe worker-switch gpu-owner examples train bench-hybridmem rwkvx-generate rfa-generate rfa-train rfa-lora-merge quantize-model pth-convert swarm swarm-bin compare-helper compare-test compare-test-quick $(MODULES) test-vocoder-math test-vocoder-ref test-vocoder-ops test-vocoder-aux-ref test-dit-ref test-dit-ops
