@@ -25,5 +25,7 @@ void fc_ref_col2im_4x4s2(const float *cols, const float *bias, float *y, int C, 
 void fc_ref_pixel_shuffle2(const float *x, float *y, int C, int H, int W);
 void fc_ref_sigmoid_blend(const float *a, const float *b, const float *mask, float *out, int C,
                           int hw);
+void fc_ref_rgb8_to_chw(const unsigned char *rgb, float *x, int hw);
+void fc_ref_chw_to_rgb8(const float *x, unsigned char *rgb, int hw);
 
 #endif /* FC_RIFE_REF_H */

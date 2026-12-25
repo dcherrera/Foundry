@@ -159,3 +159,20 @@ void fc_ref_sigmoid_blend(const float *a, const float *b, const float *mask, flo
         }
     }
 }
+
+void fc_ref_rgb8_to_chw(const unsigned char *rgb, float *x, int hw)
+{
+    for (int c = 0; c < 3; c++)
+        for (int p = 0; p < hw; p++)
+            x[(size_t)c * hw + p] = (float)rgb[3 * (size_t)p + c] / 255.0f;
+}
+
+void fc_ref_chw_to_rgb8(const float *x, unsigned char *rgb, int hw)
+{
+    for (int p = 0; p < hw; p++)
+        for (int c = 0; c < 3; c++) {
+            float t = x[(size_t)c * hw + p] * 255.0f;
+            float v = t + 0.5f;
+            rgb[3 * (size_t)p + c] = v <= 0.0f ? 0 : v >= 255.0f ? 255 : (unsigned char)v;
+        }
+}

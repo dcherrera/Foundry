@@ -139,3 +139,33 @@ __global__ void fc_fill_f32(float *y, float v, int n)
         return;
     y[i] = v;
 }
+
+/* RGB8 pixels [hw][3] -> fp32 planes [3][hw], each value / 255 (IEEE division). */
+__global__ void fc_rgb8_to_chw(const unsigned char *rgb, float *x, int hw)
+{
+    size_t o = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (o >= (size_t)3 * hw)
+        return;
+    size_t c = o / (size_t)hw, p = o - c * (size_t)hw;
+#if FC_RIFE_RED == 12
+    x[o] = __fdiv_rn((float)rgb[3 * p + c], 256.0f);   /* red: the wrong scale */
+#else
+    x[o] = __fdiv_rn((float)rgb[3 * p + c], 255.0f);
+#endif
+}
+
+/* fp32 planes [3][hw] -> RGB8 pixels [hw][3]: v = x * 255 + 0.5 (two roundings); 0 at or below 0, 255 at
+ * or above 255, else v truncated. */
+__global__ void fc_chw_to_rgb8(const float *x, unsigned char *rgb, int hw)
+{
+    size_t o = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (o >= (size_t)3 * hw)
+        return;
+    size_t p = o / 3, c = o - 3 * p;
+#if FC_RIFE_RED == 13
+    float v = __fmul_rn(x[c * (size_t)hw + p], 255.0f);   /* red: no rounding offset */
+#else
+    float v = __fadd_rn(__fmul_rn(x[c * (size_t)hw + p], 255.0f), 0.5f);
+#endif
+    rgb[o] = v <= 0.0f ? 0 : v >= 255.0f ? 255 : (unsigned char)v;
+}

@@ -9,12 +9,13 @@
  * Bit-exact: resize (block 0 and 3 upsamples x16 / x2 of 13 channels, the 28-channel block-0
  * downsample, odd sizes), border warp (3 and 4 channels, flow +-20 px), conv epilogue, ResConv
  * (192 ch at 9x16, 32 ch at 144x256), col2im (Head 4 ch at 288x512, lastconv 52 ch at 144x256),
- * pixel shuffle (13 ch to 576x1024), sigmoid blend (3 ch at 576x1024), fill.
+ * pixel shuffle (13 ch to 576x1024), sigmoid blend (3 ch at 576x1024), fill, RGB8 <-> planes (a
+ * 1024x576 frame both ways).
  * Bounded (cuBLAS sums in its own order): conv 3x3 = fc_im2col_3x3_ctx + fc_sgemm_nt_ctx +
  * fc_bias_leaky_chw_ctx and ConvTranspose 4x4 s2 = fc_sgemm_ctx + fc_col2im_4x4s2_ctx, each
  * element within (K + 4) * 2^-24 * (sum |w x| + |b|) of the double sum (K = the GEMM depth).
  *
- * Red proof: cuda/tests/run_rife_gate.sh rebuilds rife_ops.ptx with -DFC_RIFE_RED=1..11; each
+ * Red proof: cuda/tests/run_rife_gate.sh rebuilds rife_ops.ptx with -DFC_RIFE_RED=1..13; each
  * build must end "gate=FAIL".
  *
  * Build: make USE_CUDA=1 cuda/tests/test_rife_ops (no fast-math, no FMA contraction).
@@ -241,6 +242,57 @@ static void test_blend(int C, int hw, const char *tag)
     free(a), free(b), free(m), free(r);
 }
 
+/* RGB8 <-> fp32 planes, both ways bit for bit: random bytes, and floats around every level k / 255 (one ulp
+ * either side, the half-way points) and outside 0 .. 1. */
+static void test_rgb8(int hw, const char *tag)
+{
+    size_t n = (size_t)3 * hw;
+    unsigned char *rgb = malloc(n), *want8 = malloc(n), *got8 = malloc(n);
+    float *want = malloc(n * sizeof(float)), *x = host_rand(n, -0.1f, 1.1f);
+    for (size_t i = 0; i < n; i++)
+        rgb[i] = (unsigned char)frand(0, 256);
+    rgb[0] = 0, rgb[n - 1] = 255;
+    for (size_t i = 0; i + 4 <= n && i < 256 * 4; i += 4) {
+        const float k = (float)(i / 4) / 255.0f, h = ((float)(i / 4) + 0.5f) / 255.0f;
+        x[i] = k, x[i + 1] = nextafterf(k, 2.0f), x[i + 2] = nextafterf(k, -1.0f), x[i + 3] = h;
+    }
+    fc_buffer *b8 = fc_buffer_alloc_ctx(g_ctx, n), *bx = up(NULL, n), *bf = up(x, n);
+    char nm[80];
+    if (!b8) {
+        fprintf(stderr, "device alloc of %zu bytes failed\n", n);
+        exit(2);
+    }
+    fc_buffer_from_cpu_n(b8, rgb, n);
+    fc_ref_rgb8_to_chw(rgb, want, hw);
+    if (fc_rgb8_to_chw_ctx(g_ctx, b8, bx, hw))
+        g_fail++;
+    snprintf(nm, sizeof nm, "rgb8 to planes %d px", hw);
+    expect_same(nm, bx, want, n);
+    fc_ref_chw_to_rgb8(x, want8, hw);
+    if (fc_chw_to_rgb8_ctx(g_ctx, bf, b8, hw))
+        g_fail++;
+    fc_sync_ctx(g_ctx);
+    fc_buffer_to_cpu_at(b8, got8, 0, n);
+    size_t bad = 0, first = 0;
+    for (size_t i = 0; i < n; i++)
+        if (got8[i] != want8[i] && !bad++)
+            first = i;
+    snprintf(nm, sizeof nm, "planes to rgb8 %d px", hw);
+    if (bad) {
+        printf("FAIL %-40s %zu / %zu differ, first [%zu] gpu %u ref %u (x %.9g)\n", nm, bad, n, first,
+               got8[first], want8[first], x[(first % 3) * (size_t)hw + first / 3]);
+        g_fail++;
+    } else {
+        printf("ok   %-40s %zu bytes identical\n", nm, n);
+    }
+    snprintf(nm, sizeof nm, "rgb8_in_%s", tag);
+    TIME_IT(nm, n * 5, fc_rgb8_to_chw_ctx(g_ctx, b8, bx, hw));
+    snprintf(nm, sizeof nm, "rgb8_out_%s", tag);
+    TIME_IT(nm, n * 5, fc_chw_to_rgb8_ctx(g_ctx, bf, b8, hw));
+    fc_buffer_free(b8), fc_buffer_free(bx), fc_buffer_free(bf);
+    free(rgb), free(want8), free(got8), free(want), free(x);
+}
+
 /* worst |gpu - double| / ((K + 4) 2^-24 (sum |terms| + |b|)) over the output; 1 = at the bound */
 static double g_worst;
 static void bound_check(const char *what, const float *g, const double *s, const double *mag,
@@ -373,6 +425,7 @@ int main(int argc, char **argv)
         test_pointwise(8, 4096, "q");
         test_col2im_shuffle(8, 12, 20, "q");
         test_blend(3, 4096, "q");
+        test_rgb8(4096, "q");
     } else {
         g_timing = 1;
         test_resize(13, 36, 64, 576, 1024, 16.0f, "b0_up");
@@ -389,6 +442,7 @@ int main(int argc, char **argv)
         test_col2im_shuffle(52, 144, 256, "b4");
         test_col2im_shuffle(52, 9, 16, "b0");
         test_blend(3, 576 * 1024, "out");
+        test_rgb8(576 * 1024, "frame");
         test_conv(3, 16, 576, 1024, 2, 1, "head_cnn0");
         test_conv(28, 16, 576, 1024, 2, 1, "b4_conv0");
         test_conv(32, 32, 144, 256, 1, 0, "b4_convblock");

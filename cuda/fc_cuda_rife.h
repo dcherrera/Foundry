@@ -53,4 +53,10 @@ int fc_sigmoid_blend_ctx(fc_cuda_ctx *ctx, fc_buffer *a, fc_buffer *b, fc_buffer
 /* y[0 .. n) = v. */
 int fc_fill_f32_ctx(fc_cuda_ctx *ctx, fc_buffer *y, float v, int n);
 
+/* RGB8 pixels rgb [hw][3] (3 * hw bytes) -> x [3][hw], each value / 255. */
+int fc_rgb8_to_chw_ctx(fc_cuda_ctx *ctx, fc_buffer *rgb, fc_buffer *x, int hw);
+
+/* x [3][hw] -> RGB8 pixels rgb [hw][3]: x * 255 + 0.5, clamped to 0 .. 255, truncated. */
+int fc_chw_to_rgb8_ctx(fc_cuda_ctx *ctx, fc_buffer *x, fc_buffer *rgb, int hw);
+
 #endif /* FC_CUDA_RIFE_H */

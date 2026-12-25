@@ -244,6 +244,36 @@ static void sigmoid_tests(void)
     free(a), free(b), free(m), free(o);
 }
 
+/* RGB8 <-> planes against their definitions: every byte k comes in as k / 255 and goes back out as k;
+ * values round to the nearest level; out-of-range values clamp. */
+static void rgb8_tests(void)
+{
+    unsigned char rgb[3 * 256], back[3 * 256];
+    float x[3 * 256];
+    for (int p = 0; p < 256; p++)
+        for (int c = 0; c < 3; c++)
+            rgb[3 * p + c] = (unsigned char)(p + 85 * c);   /* every byte in each channel, channels apart */
+    fc_ref_rgb8_to_chw(rgb, x, 256);
+    int bad = 0;
+    for (int p = 0; p < 256; p++)
+        for (int c = 0; c < 3; c++)
+            bad += x[c * 256 + p] != (float)(unsigned char)(p + 85 * c) / 255.0f;
+    CHECK(bad == 0, "rgb8 in: %d values not k / 255", bad);
+    fc_ref_chw_to_rgb8(x, back, 256);
+    CHECK(!memcmp(rgb, back, sizeof(rgb)), "rgb8 round trip not the identity");
+    const float v[6] = { -1.0f, 0.0f, 1.0f, 2.0f, 1.6f / 255.0f, 254.4f / 255.0f };
+    const unsigned char want[6] = { 0, 0, 255, 255, 2, 254 };
+    float y[3 * 6];
+    unsigned char o[3 * 6];
+    for (int i = 0; i < 6; i++)
+        y[i] = y[6 + i] = y[12 + i] = v[i];
+    fc_ref_chw_to_rgb8(y, o, 6);
+    bad = 0;
+    for (int i = 0; i < 6; i++)
+        bad += o[3 * i] != want[i];
+    CHECK(bad == 0, "rgb8 out: %d clamps / roundings wrong", bad);
+}
+
 int main(void)
 {
     resize_tests();
@@ -254,6 +284,7 @@ int main(void)
     shuffle_tests();
     pointwise_tests();
     sigmoid_tests();
+    rgb8_tests();
     if (g_fail)
         printf("FAIL test_rife_ref (%d failures)\n", g_fail);
     else

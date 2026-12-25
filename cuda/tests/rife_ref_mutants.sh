@@ -34,5 +34,9 @@ mut beta       's/float pr = conv\[at\] \* beta\[c\];/float pr = conv[at];/' fai
 mut slope      's/v \* 0.2f : v;/v * 0.1f : v;/' fail
 mut bias       's/float v = y\[at\] + (bias ? bias\[c\] : 0.0f);/float v = y[at];/' fail
 mut blend_r    's/float r = 1.0f - s;/float r = s;/' fail
+mut rgb8_scale 's/rgb\[3 \* (size_t)p + c\] \/ 255.0f;/rgb[3 * (size_t)p + c] \/ 256.0f;/' fail
+mut rgb8_order 's/= (float)rgb\[3 \* (size_t)p + c\]/= (float)rgb[3 * (size_t)p + (2 - c)]/' fail
+mut rgb8_round 's/float v = t + 0.5f;/float v = t;/' fail
+mut rgb8_clamp 's/ : v >= 255.0f ? 255 : / : /' fail
 rm -rf "$D"
 [ "$fail" = 0 ] && echo "all mutants behaved" || { echo "MUTANTS FAILED"; exit 1; }

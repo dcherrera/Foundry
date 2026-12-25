@@ -13,7 +13,7 @@
 # 2. host: test-encoder-math, test-rife-ref and its mutants (cuda/tests/rife_ref_mutants.sh); skipped in
 #    "die" mode, for a GPU host that only drives the die (step 2 then runs on a CPU box);
 # 3. on the die (CUDA_VISIBLE_DEVICES from the scheduler): test_rife_ops must PASS; every red
-#    must FAIL: rife_ops.ptx with -DFC_RIFE_RED=1..11 against test_rife_ops quick; the clean
+#    must FAIL: rife_ops.ptx with -DFC_RIFE_RED=1..13 against test_rife_ops quick; the clean
 #    header is rebuilt and must match the first build.
 # The tree must be writable (it rebuilds cuda_kernels/*.ptx, cuda/fc_cuda_ptx.h and the test).
 #
@@ -113,7 +113,7 @@ grep -E '^FAIL|of the bound' "$OUT/gate_test_rife_ops.txt" >> "$OUT/summary.txt"
 grep '^@assay metric' "$OUT/gate_test_rife_ops.txt" | tee -a "$OUT/metrics.txt"
 [ "$rc" = 0 ] || fail "gate test_rife_ops rc=$rc"
 
-for n in 1 2 3 4 5 6 7 8 9 10 11; do
+for n in 1 2 3 4 5 6 7 8 9 10 11 12 13; do
     build "-DFC_RIFE_RED=$n" rife_ops || fail "red build $n"
     ./$TEST quick > "$OUT/red_$n.txt" 2>&1
     rrc=$?

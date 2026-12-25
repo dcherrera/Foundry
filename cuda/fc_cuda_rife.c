@@ -13,11 +13,12 @@ static void fc_rife_load_kernels(fc_cuda_ctx *ctx)
 #ifdef FC_PTX_HAVE_RIFE_OPS
     const char *names[] = { "fc_resize_bilinear", "fc_warp_bilinear_border", "fc_bias_leaky_chw",
                             "fc_resconv_leaky", "fc_col2im_4x4s2", "fc_pixel_shuffle2",
-                            "fc_sigmoid_blend", "fc_fill_f32" };
+                            "fc_sigmoid_blend", "fc_fill_f32", "fc_rgb8_to_chw", "fc_chw_to_rgb8" };
     CUfunction *funcs[] = { &ctx->kern_rife_resize, &ctx->kern_rife_warp,
                             &ctx->kern_rife_bias_leaky, &ctx->kern_rife_resconv,
                             &ctx->kern_rife_col2im, &ctx->kern_rife_shuffle,
-                            &ctx->kern_rife_blend, &ctx->kern_rife_fill };
+                            &ctx->kern_rife_blend, &ctx->kern_rife_fill,
+                            &ctx->kern_rife_from_rgb8, &ctx->kern_rife_to_rgb8 };
     int n = (int)(sizeof(funcs) / sizeof(funcs[0]));
     if (fc_load_ptx_module(FC_PTX_RIFE_OPS, &ctx->mod_rife, names, funcs, n) != 0) {
         fprintf(stderr, "[fc_cuda] RIFE PTX load failed (kernels unavailable)\n");
@@ -33,7 +34,8 @@ int fc_rife_available_ctx(fc_cuda_ctx *ctx)
 {
     return fc_cuda_ctx_available(ctx) && ctx->kern_rife_resize && ctx->kern_rife_warp &&
            ctx->kern_rife_bias_leaky && ctx->kern_rife_resconv && ctx->kern_rife_col2im &&
-           ctx->kern_rife_shuffle && ctx->kern_rife_blend && ctx->kern_rife_fill;
+           ctx->kern_rife_shuffle && ctx->kern_rife_blend && ctx->kern_rife_fill &&
+           ctx->kern_rife_from_rgb8 && ctx->kern_rife_to_rgb8;
 }
 
 /* One launch of total threads on ctx's stream; 0 when it went in. */
@@ -157,4 +159,24 @@ int fc_fill_f32_ctx(fc_cuda_ctx *ctx, fc_buffer *y, float v, int n)
         return fc_rife_refuse("fill_f32");
     void *args[] = { &y->dptr, &v, &n };
     return fc_rife_launch(ctx, ctx->kern_rife_fill, "fill_f32", (size_t)n, args);
+}
+
+int fc_rgb8_to_chw_ctx(fc_cuda_ctx *ctx, fc_buffer *rgb, fc_buffer *x, int hw)
+{
+    size_t n = (size_t)3 * hw;
+    if (!fc_rife_available_ctx(ctx) || !fc_rife_dims_ok(3, hw, 1) || !rgb || rgb->size < n ||
+        !fc_rife_holds(x, n, 0))
+        return fc_rife_refuse("rgb8_to_chw");
+    void *args[] = { &rgb->dptr, &x->dptr, &hw };
+    return fc_rife_launch(ctx, ctx->kern_rife_from_rgb8, "rgb8_to_chw", n, args);
+}
+
+int fc_chw_to_rgb8_ctx(fc_cuda_ctx *ctx, fc_buffer *x, fc_buffer *rgb, int hw)
+{
+    size_t n = (size_t)3 * hw;
+    if (!fc_rife_available_ctx(ctx) || !fc_rife_dims_ok(3, hw, 1) || !fc_rife_holds(x, n, 0) || !rgb ||
+        rgb->size < n)
+        return fc_rife_refuse("chw_to_rgb8");
+    void *args[] = { &x->dptr, &rgb->dptr, &hw };
+    return fc_rife_launch(ctx, ctx->kern_rife_to_rgb8, "chw_to_rgb8", n, args);
 }
