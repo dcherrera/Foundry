@@ -51,8 +51,9 @@ ITS_HDR := ingotts/its_zstd.h ingotts/its_zstd_internal.h
 # its2-tsan and its2-fuzz as above.  The C suites also run in `make test` (no CLI needed).
 # Encoder (its_enc_*.c: entropy stage, levels 1-2, dictionary index): `make its-enc-test` runs the
 # C suites, the zstd-CLI sequence replay + oracle (tests/test_its_enc.sh), the level-1 and level-2
-# oracles, ratio floors and golden hashes (tests/test_its_enc_fast.sh, tests/test_its_enc_high.sh)
-# and the dictionary oracle (tests/test_its_enc_dict.sh); its-enc-fuzz builds the fuzz harness.
+# oracles, ratio floors and golden hashes (tests/test_its_enc_fast.sh, tests/test_its_enc_high.sh),
+# the dictionary oracle (tests/test_its_enc_dict.sh) and the E6 bench's own red checks
+# (tests/test_its_e6_bench.sh); its-enc-fuzz builds the fuzz harness.
 ITS_ENC_SRC := ingotts/its_enc_fse.c ingotts/its_enc_huf.c ingotts/its_enc_literals.c \
                ingotts/its_enc_seq.c ingotts/its_enc_block.c ingotts/its_enc_fast.c \
                ingotts/its_enc_dict.c ingotts/its_enc_sais.c ingotts/its_enc_price.c \
@@ -132,7 +133,7 @@ $(B)/fuzz_its_enc: tests/fuzz_its_enc.c $(ITS2_SRC) $(ITS_SRC) $(ITS2_HDR) | $(B
 	$(FUZZ_CC) $(subst -O2,,$(CFLAGS)) -g -O1 -fsanitize=fuzzer,address,undefined -o $@ \
 	    tests/fuzz_its_enc.c $(ITS2_SRC) $(ITS_SRC)
 
-its-enc-test: its its2 $(B)/its_enc_tool $(B)/its_enc_tool_O0
+its-enc-test: its its2 $(B)/its_enc_tool $(B)/its_enc_tool_O0 $(B)/its_bench_tool
 	./$(B)/test_its_enc tests/data
 	./$(B)/test_its_enc_fast tests/data
 	mkdir -p $(B)/its2_work
@@ -142,6 +143,11 @@ its-enc-test: its its2 $(B)/its_enc_tool $(B)/its_enc_tool_O0
 	./tests/test_its_enc_fast.sh
 	./tests/test_its_enc_dict.sh
 	./tests/test_its_enc_high.sh
+	./tests/test_its_e6_bench.sh
+
+# E6 measurement driver (tests/its_e6_bench.sh): one matrix row per call.
+$(B)/its_bench_tool: tests/its_bench_tool.c $(ITS2_SRC) $(ITS_SRC) $(ITS2_HDR) | $(B)
+	$(CC) $(CFLAGS) -o $@ $< $(ITS2_SRC) $(ITS_SRC) $(LDLIBS)
 
 its-enc-fuzz: $(B)/fuzz_its_enc
 
