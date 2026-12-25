@@ -43,9 +43,9 @@ build() {
 }
 # The block of module $2 (upper case) in header $1: its #define line through its closing "    ;".
 block() { awk -v m="#define FC_PTX_HAVE_$2 1" '$0 == m {on=1} on {print} on && /^    ;$/ {exit}' "$1"; }
-# nvcc 11.4 numbers virtual registers differently from run to run in some existing kernels:
-# equal up to register numbering is the same code.
-regs() { sed -E 's/%(f|fd|r|rd|p|h|rs)[0-9]+/%\1#/g; s/%(f|fd|r|rd|p|h|rs)<[0-9]+>/%\1<#>/g'; }
+# nvcc 11.4 numbers virtual registers and names its temp files (tmpxft_<id>_<id> in internal symbols)
+# differently from run to run: equal up to those is the same code.
+regs() { sed -E 's/%(f|fd|r|rd|p|h|rs)[0-9]+/%\1#/g; s/%(f|fd|r|rd|p|h|rs)<[0-9]+>/%\1<#>/g; s/tmpxft_[0-9a-f]+_[0-9a-f]+/tmpxft_#/g'; }
 # 0 when this branch changes no kernel source but rife_* against origin/main: in cuda_kernels/Makefile only
 # comments, rife_ops added to KERNELS and the rife_ops.ptx dependency line.
 only_rife_sources() {
@@ -65,7 +65,7 @@ mods=$(sed -n 's/^#define FC_PTX_HAVE_\([A-Z0-9_]*\) 1$/\1/p' "$OUT/base_header.
 for m in $mods; do
     if ! cmp -s <(block "$OUT/base_header.h" "$m") <(block cuda/fc_cuda_ptx.h "$m"); then
         if cmp -s <(block "$OUT/base_header.h" "$m" | regs) <(block cuda/fc_cuda_ptx.h "$m" | regs); then
-            note "module $m identical up to nvcc register numbering"
+            note "module $m identical up to nvcc register numbering and temp-file ids"
         elif only_rife_sources; then
             note "module $m: committed block predates main's sources (no source of it changed here); kept"
         else
