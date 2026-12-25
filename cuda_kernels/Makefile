@@ -30,8 +30,10 @@ ARCH = sm_37
 # C references in ../cuda/fc_vocoder_ref.c, ../cuda/fc_vocoder_ref_seq.c and ../cuda/fc_vocoder_ref_aux.c.
 # DiT / VAE kernels (modulate, gated add, SwiGLU, RoPE table, GroupNorm, upsample, Q8_0 -> f32)
 # live in dit_ops.cu; C references in ../cuda/fc_dit_ref.c.
+# Frame-interpolation kernels (resize, border warp, col2im 4x4 s2, pixel shuffle, conv epilogue,
+# ResConv, sigmoid blend) live in rife_ops.cu; C references in ../cuda/fc_rife_ref.c.
 # The decode megakernel (megak_interp.cu) includes the kernel files whose bodies it runs.
-KERNELS = elementwise normalization matvec_q8 matvec_q3k matvec_kquants rope moe_routing moe_expert_group ssm_gated_delta fused_layer topk_logits attention ple_engram qsa_decode qsa_prefill hyper_conn moe_q80h ingot_decode megak_interp audio_encoder dit_audio vocoder_ops dit_ops
+KERNELS = elementwise normalization matvec_q8 matvec_q3k matvec_kquants rope moe_routing moe_expert_group ssm_gated_delta fused_layer topk_logits attention ple_engram qsa_decode qsa_prefill hyper_conn moe_q80h ingot_decode megak_interp audio_encoder dit_audio vocoder_ops dit_ops rife_ops
 PTX_FILES = $(KERNELS:=.ptx)
 PTX_HEADER = ../cuda/fc_cuda_ptx.h
 
@@ -98,6 +100,7 @@ audio_encoder.ptx: encoder_math.h encoder_layer_norm.cuh encoder_gelu_bias.cuh e
 dit_audio.ptx: dit_audio_conv1d.cuh dit_audio_fsq.cuh dit_audio_f16.cuh
 vocoder_ops.ptx: encoder_math.h vocoder_math.h vocoder_shapes.h vocoder_conv1d.cuh vocoder_instance_norm.cuh vocoder_elementwise.cuh vocoder_lstm.cuh vocoder_sinegen.cuh vocoder_stft.cuh vocoder_attn_relpos.cuh vocoder_aux.cuh
 dit_ops.ptx: encoder_math.h dit_math.h dit_elementwise.cuh dit_rope3.cuh dit_group_norm.cuh
+rife_ops.ptx: encoder_math.h rife_math.h rife_resample.cuh rife_elementwise.cuh
 
 # The megakernel compiles these kernel files as device functions (megak_prelude.cuh).
 MEGAK_SRC = elementwise.cu normalization.cu rope.cu matvec_kquants.cu matvec_q3k.cu ssm_gated_delta.cu \
