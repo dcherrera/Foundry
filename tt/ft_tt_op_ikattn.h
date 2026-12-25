@@ -7,7 +7,8 @@
  *   bias per (head, distance) and a per-head sink logit. The device half is
  *   kernels/resident_ikattn_protocol.h; tests/test_ikattn_ops.c pins the pair off-hardware.
  * @status New 2026-12-18. Off-hardware: test_ikattn_ops; on the card: test_ikattn_card, test_ikattn_pre_card.
- *   2026-12-23 every input hi / lo (kernels/resident_ikattn_protocol.h §5).
+ *   2026-12-23 every input hi / lo; 2026-12-24 three pieces and spread sums (kernels/resident_ikattn_protocol.h
+ *   §5).
  * @issues None
  * @todo None
  *
@@ -19,18 +20,18 @@
  * FT_TT_OP_ATTENTION_CONST_TILES tiles (ft_tt_op_attention_build_constants()), the online
  * softmax, the masks and the block-prefetch invariant.
  *
- * HI / LO. The card takes every input as two bf16 values, hi = bf16(x) and lo = bf16(x - hi)
- * (ft_tt_op_ikattn_hilo()), whose sum carries x to 2^-17:
- * - K / V: ft_tt_op_ikattn_kv_layout_init() (ft_tt_op_memory.h's layout at twice the head dim: a
- *   position tile's dim tiles' hi, then their lo; ft_tt_op_ikattn_kv_tile_offset()).
- * - Q (the plain program): the host's Qs = q x 1/sqrt(head_dim) in fp32, 2 * dim_tiles tiles a head
- *   (its hi dim tiles, then its lo), Q's base the group's first head's. The PRE program folds the
- *   scale itself (the PRE header's word 4).
- * - THE AUX OPERAND's logical tile i is the pair of tiles 2i (hi) and 2i + 1 (lo).
+ * THREE PIECES. The card takes every input as three bf16 values p0 = bf16(x), p1 = bf16(x - p0), p2 = bf16(x - p0 - p1)
+ * (ft_tt_op_ikattn_split3()), whose sum is x (resident_ikattn_protocol.h §5):
+ * - K / V: ft_tt_op_ikattn_kv_layout_init() (ft_tt_op_memory.h's layout at three times the head dim: a position
+ *   tile's dim tiles' piece 0, then piece 1, then piece 2; ft_tt_op_ikattn_kv_tile_offset()).
+ * - Q (the plain program): the host's Qs = q x 1/sqrt(head_dim) in fp32, 3 * dim_tiles tiles a head (piece 0's dim
+ *   tiles, then piece 1's, then piece 2's; the plain decode pack, row query_row), Q's base the group's first head's.
+ *   The PRE program folds the scale itself (the PRE header's word 4).
+ * - THE AUX OPERAND's logical tile i is the triple of tiles 3i + p.
  *
- * THE BIAS TABLE. Row-major, FT_TT_OP_IKATTN_BIAS_ROW_BYTES a row: its hi half (16 relative
- * weights' hi, the mask weight in column 16: 0, or FT_TT_OP_ATTENTION_MASK_VALUE for a position
- * the query must not see, 15 zeros), then its lo half (the 16 weights' lo, zeros). It sits in the
+ * THE BIAS TABLE. Row-major, FT_TT_OP_IKATTN_BIAS_ROW_BYTES a row: three pieces of
+ * FT_TT_OP_IKATTN_BIAS_PIECE_VALUES (the 16 relative weights' piece; in piece 0 the mask weight in column 16: 0, or
+ * FT_TT_OP_ATTENTION_MASK_VALUE for a position the query must not see; zeros). It sits in the
  * constants operand right after the standard tiles. Cache
  * position j of a descriptor reads row `bias_row0 + j`, so the host lays a table out by
  * distance and points `bias_row0` at the row of position 0's distance:
@@ -38,8 +39,7 @@
  *
  * THE AUX OPERAND (Q's coordinate): logical tile 0 the sinks (row 0, column h = head h), logical
  * tiles 1.. the relative queries (row 0, head h's 16 values at flat columns 16h..16h+15), each a
- * hi / lo pair: Inkling's `attn_sink_proj` and `attn_rel` matvec outputs, 2 x (1 + n_head * 16 / 32)
- * tiles.
+ * triple of pieces: Inkling's `attn_sink_proj` and `attn_rel` matvec outputs, 3 x (1 + n_head * 16 / 32) tiles.
  *
  */
 #ifndef FT_TT_OP_IKATTN_H
@@ -73,13 +73,15 @@ typedef enum ft_tt_op_ikattn_field {
     FT_TT_OP_IKATTN_WORDS = 16
 } ft_tt_op_ikattn_field;
 
-#define FT_TT_OP_IKATTN_BIAS_ROW_BYTES 128u
-#define FT_TT_OP_IKATTN_BIAS_ROW_VALUES 64u
-/** The lo half's first value in a table row. */
-#define FT_TT_OP_IKATTN_BIAS_HALF_VALUES 32u
+#define FT_TT_OP_IKATTN_PIECES 3u
+#define FT_TT_OP_IKATTN_BIAS_ROW_BYTES 192u
+#define FT_TT_OP_IKATTN_BIAS_ROW_VALUES 96u
+/** Values a piece in a table row (piece p starts at p * this). */
+#define FT_TT_OP_IKATTN_BIAS_PIECE_VALUES 32u
 #define FT_TT_OP_IKATTN_REL_DIM 16u
 #define FT_TT_OP_IKATTN_MASK_COLUMN 16u
-#define FT_TT_OP_IKATTN_SEED_PAGES 4u
+/** The seed CB's pages for a group of `q_rows` heads (resident_ikattn_protocol.h fik_seed_pages). */
+#define FT_TT_OP_IKATTN_SEED_PAGES(q_rows) (4u * (((q_rows) + 1u) / 2u) + 4u)
 /** Byte 3 of the heads word: the output gate fused (resident_ikattn_protocol.h kIkFlagGate). */
 #define FT_TT_OP_IKATTN_FLAG_GATE 1u
 
@@ -98,12 +100,11 @@ size_t ft_tt_op_ikattn_l1_bytes(const ft_tt_op_ikattn_residency *residency);
 uint32_t ft_tt_op_ikattn_max_block_tiles(uint32_t q_rows, uint32_t dim_tiles);
 
 /**
- * Place the triad's twenty circular buffers. The plain op's sixteen with its page counts, at hi / lo:
- * K / V 2 blocks of 2 * block_tiles * dim_tiles, Q 3 * dim_tiles (Q hi, Q lo, then a fused gate's
- * tiles), QSTAGE at least 2 * q_rows * dim_tiles and the aux pairs a group spans, the carried
- * state's O / PV at dim_tiles + 1 (the output tiles and the sum, hi and lo), LSUM block_tiles (the
- * scores' and P's lo), QS and SCRATCH 1 (unused), then R 2 pages, B 4 * block_tiles, SEED 4,
- * BSTAGE 2 * block_tiles.
+ * Place the triad's twenty circular buffers (resident_ikattn_protocol.h §5; T = spread tiles, D = dim tiles, B =
+ * block tiles): K / V 2 blocks of 3BD, Q 3TD + D (the pieces, then a fused gate), S 3TB (S, then P), M_A / M_B T,
+ * C 3T (c), O 3T(D + 1) (the carried output tiles and the sum), PV 3T (one output tile's normalised pieces), QSTAGE
+ * the larger of the plain Q / aux staging and the PRE inputs, OUT 2D, R 3T, B 2 x 3B, SEED 4T + 3, BSTAGE 3B; QS,
+ * SCRATCH, L and LSUM 1 (unused).
  *
  * @return FT_TT_OK; FT_TT_EINVAL; FT_TT_ENOMEM if it does not fit the arena
  */
@@ -139,22 +140,23 @@ typedef struct ft_tt_op_ikattn_request {
 int ft_tt_op_ikattn_parameters(const ft_tt_op_ikattn_request *request,
                                uint32_t out_words[FT_TT_OP_IKATTN_WORDS]);
 
-/** x as hi = bf16_rne(x) and lo = bf16_rne(x - hi) (finite x). */
-void ft_tt_op_ikattn_hilo(float x, uint16_t *hi, uint16_t *lo);
+/** x as three bf16 pieces: p[0] = bf16_rne(x), p[1] = bf16_rne(x - p0), p[2] = bf16_rne(x - p0 - p1) (finite x; their
+ *  sum is x for a normal x). */
+void ft_tt_op_ikattn_split3(float x, uint16_t p[3]);
 
-/** The K / V cache layout of `kv_heads` heads of `head_dim` (hi and lo): ft_tt_kv_cache_layout_init() at
- *  2 * head_dim, bf16. */
+/** The K / V cache layout of `kv_heads` heads of `head_dim` (three pieces): ft_tt_kv_cache_layout_init() at
+ *  3 * head_dim, bf16. */
 int ft_tt_op_ikattn_kv_layout_init(uint32_t kv_heads, uint32_t head_dim, uint32_t capacity_positions,
                                    ft_tt_kv_cache_layout *out_layout);
 
-/** The byte offset of head `head`'s dim tile `dim_tile` (< head_dim / 32) at `position`, its hi (lo 0) or its lo
- *  tile, in a ft_tt_op_ikattn_kv_layout_init() layout. */
+/** The byte offset of head `head`'s dim tile `dim_tile` (< head_dim / 32) at `position`, piece `piece` (< 3), in a
+ *  ft_tt_op_ikattn_kv_layout_init() layout. */
 uint64_t ft_tt_op_ikattn_kv_tile_offset(const ft_tt_kv_cache_layout *layout, uint32_t head, uint32_t position,
-                                        uint32_t dim_tile, uint32_t lo);
+                                        uint32_t dim_tile, uint32_t piece);
 
 /**
  * Build one layer's bias table: `rows` rows, row w for distance `d_at_row0 - w`. A distance in
- * [0, rel_rows) takes rel_bias[d * 16 .. d * 16 + 15] (fp32, as hi / lo: ft_tt_op_ikattn_hilo()) and
+ * [0, rel_rows) takes rel_bias[d * 16 .. d * 16 + 15] (fp32, as three pieces: ft_tt_op_ikattn_split3()) and
  * mask 0; a distance >= `window` (0: no window) takes zero weights and the mask; any other
  * (negative, or past rel_rows inside the window) zero weights and mask 0.
  *

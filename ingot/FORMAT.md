@@ -167,6 +167,11 @@ then every coded block's codes.
   16-bit patterns (median = the (n/2)-th smallest of the row's n scales, identical blocks
   included).
 
+The 32,640 nonnegative finite BF16 patterns reach 4,352 of the 65,536 fp16 patterns.
+Keeping the smallest amax per scale leaves 28,288 additional inputs with the same scale
+as an earlier input. Of the positive inputs, 13,950 round to zero, 1,407 to a subnormal
+and 13,442 to infinity. These counts include the first input for each such nonzero scale.
+
 **Mode 3, K-quants** (Q3_K, Q4_K, Q5_K, Q6_K: 256 weights per block, ggml `block_q3_K` ..
 `block_q6_K`). A block splits bijectively into fields (`codec/ingot_kquant_fields.h`): fp16 d;
 fp16 dmin (Q4_K, Q5_K); S sub-block scales (Q3_K 16 x 6 bit, Q4_K / Q5_K 8 x 6 bit, Q6_K 16 int8
@@ -209,6 +214,12 @@ hmask bit, 0..7; Q4_K 0..15; Q5_K 0..31; Q6_K 0..63). Sub-block k holds weights
   length of the previous residual's magnitude in the block (0 for k = 0). A code outside
   [−128, 127] is corrupt.
 
+Equality compares the scale bits before division or clamping. In particular, a base code
+of −128 stays −128 for equal scales, even for two identical zero patterns. Opposite
+signed zeros differ, so the zero denominator gives 0. The verifier compares the direct
+rational prediction with the integer shifts for all 256 codes across every ordered pair
+of 27 edge patterns, including all 27 equal-scale −128 cases.
+
 **Mode 9, quant grid** (Q8_0, version 7). llama.cpp converts a model released in NVFP4 or
 MXFP8 by dequantizing the release to BF16 and quantizing that with ggml's reference Q8_0, so
 most blocks are a function of the release's low-bit values. Those blocks are coded as the values;
@@ -244,6 +255,18 @@ context = M). Per row of a coded block:
 The encoder's search for T (from the block amaxes; it may find a power-of-two twin of the
 release's own scale) and its choice of form are not part of the format. It codes a tensor in
 mode 9 only when that is smaller than mode 3.
+
+Two form 1 boundaries use just one nonzero weight. Set S1 = 0, v[0] = 7 and all other
+values to zero. T and amax below are binary32 and BF16 bit patterns respectively.
+
+- At T = `0x4b000001`, S0 = 34 fits. S0 = 35 rebuilds with amax `0x4b04`, fp16 scale
+  `0x7c00` and first code 127. The smallest amax for that scale is `0x4afe`. With its
+  reciprocal scale no table entry gives 127, so the reference encoder escapes the block.
+- At T = `0x00800000`, S0 = 74 gives amax `0x02f0` and the reciprocal overflows.
+  S0 = 75 gives `0x0304` and a finite reciprocal. The first code is 127 even though
+  the stored fp16 scale rounds to zero.
+
+Run `make -C ingot test` to check the exact arithmetic against the codec.
 
 **Mode 5, block delta** (any ggml type with known geometry; same type and shape as the base).
 Unit = the ggml block, or 32 / block_weights blocks when a block holds fewer than 32 weights and

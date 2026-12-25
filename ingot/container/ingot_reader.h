@@ -73,6 +73,15 @@ size_t ingot_reader_count(const ingot_reader *r);
 const ingot_entry *ingot_reader_entry(const ingot_reader *r, size_t i);
 
 /**
+ * External refs of a version 4+ file (directory tail): tensors of earlier files that match
+ * entries name as source entry_count + k (name, dtype, ndim, shape, source_size and hash set).
+ *
+ * Thread-safe: yes   Reentrant: yes   Signal-safe: yes
+ */
+size_t ingot_reader_ref_count(const ingot_reader *r);
+const ingot_entry *ingot_reader_ref(const ingot_reader *r, size_t k);
+
+/**
  * Find a named entry. @return 0 or -INGOT_ENOTFOUND
  *
  * Thread-safe: yes   Reentrant: yes   Signal-safe: yes

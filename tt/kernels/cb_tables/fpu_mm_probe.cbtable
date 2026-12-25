@@ -1,0 +1,17 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 David (Corey) Herrera
+# fpu_mm_probe.cbtable
+#   The MVMUL inner-sum probe (fpu_mm_probe_compute.c): bf16 operands as ikattn's (ikattn_float16b.cbtable), fp32 Dst at
+#   HiFi4, Float32 out so the host reads Dst's fp32 word.
+#
+#     cb  0  Float16_b  2048 B   in0 (SrcB)
+#     cb  1  Float16_b  2048 B   in1 (SrcA)
+#     cb 16  Float32    4096 B   2 outputs a pair (see fpu_mm_probe_compute.c)
+
+math_fidelity  4
+approx         0
+dst_accum_mode 1
+
+cb  0  Float16_b 32 32 16 4
+cb  1  Float16_b 32 32 16 4
+cb 16  Float32 32 32 16 4

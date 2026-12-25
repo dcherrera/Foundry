@@ -472,3 +472,465 @@ void ingot_fc_experts_free(ingot_fc_experts *x) {
     fc_buffer_free(x->count);
     free(x);
 }
+
+/* ---- Match tensors at load (ingot_fc_match_*) ----------------------------------------------- */
+
+#include "ingot/codec/ingot_match.h"
+#include "ingot/codec/ingot_tensor_codec.h"
+#include "ingot/cuda/ingot_cuda_walk_host.h"
+
+enum { MATCH_GRID_MAX = 13 * 16 };
+#define MATCH_WAIT_LIMIT (600ull * 875000000ull) /* SM cycles: a hang guard, never a real wait */
+#define NO_SLOT 0xFFFFFFFFu
+
+/** A match entry of the plan (payload order). */
+typedef struct {
+    size_t entry;
+    uint32_t batch, nsrc;
+    uint32_t src[INGOT_MATCH_MAX_SOURCES]; /* entry index of each source (self: its own) */
+} lane_entry;
+
+/** What the lane holds of one directory entry (a match entry or a source). */
+typedef struct {
+    fc_buffer *full;       /* the decoded tensor */
+    fc_buffer *compact;    /* rows later batches read (row units), slot order */
+    uint32_t *slot;        /* [rows]: slot in compact, or NO_SLOT */
+    uint8_t *need;         /* [rows]: read by a later batch */
+    uint32_t nrows;        /* compact rows */
+    int whole;             /* a later batch reads it by columns: keep it full */
+    long batch, last;      /* its batch (non-match: -1) and the last batch reading it */
+    int decoded, requested;
+    uint64_t rows, cols;
+} lane_tensor;
+
+struct ingot_fc_match {
+    ingot_fc *k;
+    const ingot_reader *r;
+    size_t count, n;
+    lane_entry *me;
+    long *pos;             /* [count]: index in me, or -1 */
+    lane_tensor *t;        /* [count] */
+    uint32_t batches, done;
+    int broken;            /* a batch failed: everything else goes to the CPU */
+    uint64_t held, pool;
+    ingot_fc_match_stats st;
+};
+
+/* The layer number in a tensor name (".layers.N." / ".blocks.N." / ".h.N."), or -1. */
+static long match_layer(const char *name) {
+    const char *keys[] = {".layers.", ".blocks.", ".h."};
+    for (int i = 0; i < 3; i++) {
+        const char *at = strstr(name, keys[i]);
+        if (at)
+            return strtol(at + strlen(keys[i]), NULL, 10);
+    }
+    return -1;
+}
+
+static fc_buffer *lane_alloc(ingot_fc_match *m, size_t bytes, int pool) {
+    fc_buffer *b = fc_buffer_alloc_ctx(m->k->ctx, bytes ? bytes : 1);
+    if (!b)
+        return NULL;
+    m->held += fc_buffer_size(b);
+    m->pool += pool ? fc_buffer_size(b) : 0;
+    m->st.held_peak = m->held > m->st.held_peak ? m->held : m->st.held_peak;
+    m->st.pool_peak = m->pool > m->st.pool_peak ? m->pool : m->st.pool_peak;
+    return b;
+}
+
+static void lane_free(ingot_fc_match *m, fc_buffer **b, int pool) {
+    if (!*b)
+        return;
+    m->held -= fc_buffer_size(*b);
+    m->pool -= pool ? fc_buffer_size(*b) : 0;
+    fc_buffer_free(*b);
+    *b = NULL;
+}
+
+/* Record entry k's reads of earlier batches (rows of row-read sources; whole column-read ones). */
+static int plan_reads(ingot_fc_match *m, const lane_entry *le, const ingot_match_params *p) {
+    for (uint32_t s = 0; s < p->source_count; s++) {
+        lane_tensor *src = &m->t[le->src[s]];
+        if (p->source[s].self)
+            continue;
+        src->last = (long)le->batch > src->last ? (long)le->batch : src->last;
+        if (src->batch == (long)le->batch)
+            continue; /* in the same walk: read from its full output */
+        if (p->source[s].axis != INGOT_PREDICT_ROWS || src->batch < 0)
+            src->whole = 1;
+    }
+    for (uint64_t u = 0; u < p->units; u++)
+        for (uint32_t j = 0; j < p->k[u]; j++) {
+            uint32_t s = p->link[u * INGOT_MATCH_MAX_K + j];
+            lane_tensor *src = &m->t[le->src[s]];
+            if (p->source[s].self || src->batch == (long)le->batch || src->whole)
+                continue;
+            if (!src->need && !(src->need = calloc(src->rows ? src->rows : 1, 1)))
+                return -INGOT_ENOMEM;
+            src->need[p->index[u * INGOT_MATCH_MAX_K + j]] = 1;
+        }
+    return 0;
+}
+
+int ingot_fc_match_open(ingot_fc *k, const ingot_reader *r, ingot_fc_match **out) {
+    if (!k || !r || !out)
+        return -INGOT_EINVAL;
+    if (!fc_module_has(k->mod, "ingot_cuda_match_walk") ||
+        !fc_module_has(k->mod, "ingot_cuda_gather_rows"))
+        return -INGOT_EUNSUPPORTED; /* kernels built before the walk */
+    ingot_fc_match *m = calloc(1, sizeof(*m));
+    if (!m)
+        return -INGOT_ENOMEM;
+    m->k = k, m->r = r, m->count = ingot_reader_count(r);
+    m->me = calloc(m->count + 1, sizeof(*m->me));
+    m->pos = malloc((m->count + 1) * sizeof(long));
+    m->t = calloc(m->count + 1, sizeof(*m->t));
+    int rc = m->me && m->pos && m->t ? 0 : -INGOT_ENOMEM;
+    long last_layer = -2;
+    for (size_t i = 0; !rc && i < m->count; i++) {
+        const ingot_entry *e = ingot_reader_entry(r, i);
+        m->pos[i] = -1;
+        m->t[i].batch = m->t[i].last = -1;
+        ingot_entry_rows_cols(e, &m->t[i].rows, &m->t[i].cols);
+        if (e->mode != INGOT_MODE_MATCH)
+            continue;
+        long layer = match_layer(e->name);
+        if (m->n && layer != last_layer)
+            m->batches++;
+        last_layer = layer;
+        m->pos[i] = (long)m->n;
+        m->t[i].batch = m->batches;
+        lane_entry *le = &m->me[m->n++];
+        le->entry = i, le->batch = m->batches;
+    }
+    m->batches += m->n ? 1 : 0;
+    for (size_t q = 0; !rc && q < m->n; q++) {
+        lane_entry *le = &m->me[q];
+        const ingot_entry *e = ingot_reader_entry(r, le->entry);
+        uint64_t size = 0, used = 0;
+        const uint8_t *pay = ingot_reader_payload(r, le->entry, &size);
+        ingot_match_decoder *dec = NULL;
+        rc = e->dtype == INGOT_DTYPE_BF16 && size > INGOT_PAYLOAD_FRAME_BYTES
+                 ? ingot_match_decoder_open(m->t[le->entry].rows, m->t[le->entry].cols,
+                                            pay + INGOT_PAYLOAD_FRAME_BYTES,
+                                            size - INGOT_PAYLOAD_FRAME_BYTES, &dec, &used)
+                 : -INGOT_EUNSUPPORTED;
+        const ingot_match_params *p = rc ? NULL : ingot_match_decoder_params(dec);
+        for (uint32_t s = 0; !rc && s < p->source_count; s++) {
+            uint32_t ref = p->source[s].ref;
+            if (p->source[s].self) {
+                le->src[s] = (uint32_t)le->entry;
+                continue;
+            }
+            const ingot_entry *se = ref < m->count ? ingot_reader_entry(r, ref) : NULL;
+            if (!se || se->dtype != INGOT_DTYPE_BF16 ||
+                (se->mode != INGOT_MODE_MATCH && se->mode != INGOT_MODE_PLAIN &&
+                 se->mode != INGOT_MODE_RAW))
+                rc = -INGOT_EUNSUPPORTED; /* external refs, predict or delta sources */
+            le->src[s] = ref;
+        }
+        le->nsrc = rc ? 0 : p->source_count;
+        if (!rc)
+            rc = plan_reads(m, le, p);
+        ingot_match_decoder_close(dec);
+    }
+    for (size_t i = 0; !rc && i < m->count; i++) {
+        lane_tensor *t = &m->t[i];
+        if (!t->need || t->whole)
+            continue;
+        if (!(t->slot = malloc(t->rows * sizeof(uint32_t))))
+            rc = -INGOT_ENOMEM;
+        for (uint64_t row = 0; !rc && row < t->rows; row++)
+            t->slot[row] = t->need[row] ? t->nrows++ : NO_SLOT;
+    }
+    if (rc) {
+        ingot_fc_match_close(m);
+        return rc;
+    }
+    *out = m;
+    return 0;
+}
+
+/* A non-match source on the die: plain decoded by its kernel, raw uploaded. */
+static int source_ready(ingot_fc_match *m, size_t i) {
+    lane_tensor *t = &m->t[i];
+    if (t->full)
+        return 0;
+    const ingot_entry *e = ingot_reader_entry(m->r, i);
+    uint64_t size = 0;
+    const uint8_t *pay = ingot_reader_payload(m->r, i, &size);
+    if (!(t->full = lane_alloc(m, (size_t)e->source_size, 0)))
+        return -INGOT_ENOMEM;
+    if (e->mode == INGOT_MODE_RAW)
+        return put(m->k, t->full, 0, pay, (size_t)e->source_size);
+    return decode_into(m->k, e, pay, size, t->full);
+}
+
+/* Partner records of an image (host copy) that name compacted sources: index -> slot. */
+static int remap_partners(ingot_fc_match *m, const lane_entry *le, ingot_cuda_image *img) {
+    const ingot_cuda_params *p = &img->params;
+    const uint32_t *off = (const uint32_t *)(img->image + p->partner_offsets);
+    unsigned long long *part = (unsigned long long *)(img->image + p->partners);
+    for (uint64_t q = 0; q < off[p->units]; q++) {
+        uint32_t s = (uint32_t)(part[q] >> 48);
+        const lane_tensor *src = &m->t[le->src[s]];
+        if (img->shape[s].self || src->batch == (long)le->batch || src->whole || src->batch < 0)
+            continue;
+        uint32_t slot = src->slot ? src->slot[(uint32_t)part[q]] : NO_SLOT;
+        if (slot == NO_SLOT)
+            return -INGOT_EFORMAT; /* the plan missed a read */
+        part[q] = (part[q] & ~0xFFFFFFFFull) | slot;
+    }
+    return 0;
+}
+
+/* Keep the rows later batches read: one gather launch into the compact buffer. */
+static int compact_rows(ingot_fc_match *m, lane_tensor *t) {
+    if (!t->nrows || t->whole || t->compact)
+        return 0;
+    uint32_t *list = malloc(t->nrows * sizeof(uint32_t));
+    if (!list)
+        return -INGOT_ENOMEM;
+    for (uint64_t row = 0; row < t->rows; row++)
+        if (t->slot[row] != NO_SLOT)
+            list[t->slot[row]] = (uint32_t)row;
+    fc_buffer *rows = fc_buffer_alloc_ctx(m->k->ctx, t->nrows * sizeof(uint32_t));
+    t->compact = lane_alloc(m, (size_t)t->nrows * t->cols * 2, 1);
+    int rc = rows && t->compact ? 0 : -INGOT_ENOMEM;
+    if (!rc) {
+        fc_buffer_from_cpu_n(rows, list, t->nrows * sizeof(uint32_t));
+        uint64_t a = fc_buffer_device_address(t->full), b = fc_buffer_device_address(t->compact);
+        uint64_t l = fc_buffer_device_address(rows);
+        uint32_t n = t->nrows, h = (uint32_t)t->cols;
+        void *args[] = {&a, &b, &l, &n, &h};
+        uint64_t total = (uint64_t)n * h;
+        unsigned gx = (unsigned)((total + 255) / 256 < 4096 ? (total + 255) / 256 : 4096);
+        rc = fc_module_launch(m->k->mod, "ingot_cuda_gather_rows", gx ? gx : 1, 1, 256, 0, args)
+                 ? -INGOT_EIO
+                 : 0;
+        if (!rc)
+            fc_sync_ctx(m->k->ctx);
+        m->st.gathers++;
+    }
+    fc_buffer_free(rows);
+    free(list);
+    return rc;
+}
+
+/* Free what no later request or batch needs. */
+static void lane_release(ingot_fc_match *m) {
+    for (size_t i = 0; i < m->count; i++) {
+        lane_tensor *t = &m->t[i];
+        const int later = t->last >= (long)m->done;
+        if (t->compact && !later)
+            lane_free(m, &t->compact, 1);
+        if (t->full && (t->batch < 0 ? !later
+                                     : t->requested && (!t->whole || !later) &&
+                                           (t->compact || !t->nrows || !later)))
+            lane_free(m, &t->full, 0);
+    }
+}
+
+/** The device side of one batch's walk (freed after the launch). */
+typedef struct {
+    ingot_cuda_image *img;
+    ingot_cuda_params *p;
+    const ingot_cuda_params **pp;
+    ingot_cuda_walk_tensor *wt;
+    fc_buffer **image, **status, *params, *tensors, *parts, *items, *walk;
+} batch_dev;
+
+static void batch_free(batch_dev *d, uint32_t n) {
+    for (uint32_t q = 0; q < n; q++) {
+        if (d->img)
+            ingot_cuda_image_free(&d->img[q]);
+        if (d->image)
+            fc_buffer_free(d->image[q]);
+        if (d->status)
+            fc_buffer_free(d->status[q]);
+    }
+    fc_buffer_free(d->params), fc_buffer_free(d->tensors), fc_buffer_free(d->parts);
+    fc_buffer_free(d->items), fc_buffer_free(d->walk);
+    free(d->img), free(d->p), free(d->pp), free(d->wt), free(d->image), free(d->status);
+}
+
+/* Decode batch b (me[first, first + n)) in one walk. */
+static int decode_batch(ingot_fc_match *m, size_t first, uint32_t n) {
+    const double t0 = now_s();
+    batch_dev d = {calloc(n, sizeof(*d.img)), calloc(n, sizeof(*d.p)), calloc(n, sizeof(*d.pp)),
+                   calloc(n, sizeof(*d.wt)), calloc(n, sizeof(fc_buffer *)),
+                   calloc(n, sizeof(fc_buffer *)), NULL, NULL, NULL, NULL, NULL};
+    int rc = d.img && d.p && d.pp && d.wt && d.image && d.status ? 0 : -INGOT_ENOMEM;
+    uint64_t rows = 0;
+    for (uint32_t q = 0; !rc && q < n; q++) {
+        const lane_entry *le = &m->me[first + q];
+        const ingot_entry *e = ingot_reader_entry(m->r, le->entry);
+        uint64_t size = 0;
+        const uint8_t *pay = ingot_reader_payload(m->r, le->entry, &size);
+        for (uint32_t s = 0; !rc && s < le->nsrc; s++)
+            if (m->t[le->src[s]].batch < 0)
+                rc = source_ready(m, le->src[s]);
+        if (!rc)
+            rc = ingot_cuda_image_build_ref(e, pay, size, &d.img[q]);
+        if (!rc)
+            rc = remap_partners(m, le, &d.img[q]);
+        if (!rc && !(m->t[le->entry].full = lane_alloc(m, (size_t)e->source_size, 0)))
+            rc = -INGOT_ENOMEM;
+        if (!rc && !(d.image[q] = fc_buffer_alloc_ctx(m->k->ctx, d.img[q].image_bytes)))
+            rc = -INGOT_ENOMEM;
+        if (!rc && !(d.status[q] = device_copy(m->k->ctx, NULL, (size_t)d.img[q].params.block_count * 4,
+                                              &(uint64_t){0})))
+            rc = -INGOT_ENOMEM;
+        if (!rc)
+            rc = put(m->k, d.image[q], 0, d.img[q].area_src, (size_t)d.img[q].area_bytes);
+        if (!rc)
+            rc = put(m->k, d.image[q], (size_t)d.img[q].area_bytes,
+                     d.img[q].image + d.img[q].area_bytes,
+                     d.img[q].image_bytes - (size_t)d.img[q].area_bytes);
+        rows += m->t[le->entry].rows;
+        m->st.weights += e->source_size / 2;
+    }
+    const double t1 = now_s();
+    uint64_t parts_at = 0, z = 0;
+    if (!rc && !(d.parts = device_copy(m->k->ctx, NULL, (size_t)(rows + n) * 4, &z)))
+        rc = -INGOT_ENOMEM;
+    if (!rc && !(d.params = fc_buffer_alloc_ctx(m->k->ctx, n * sizeof(ingot_cuda_params))))
+        rc = -INGOT_ENOMEM;
+    for (uint32_t q = 0; !rc && q < n; q++) {
+        const lane_entry *le = &m->me[first + q];
+        lane_tensor *self = &m->t[le->entry];
+        ingot_cuda_params *p = &d.p[q];
+        ingot_cuda_image_params(&d.img[q], fc_buffer_device_address(d.image[q]), p);
+        uint32_t src_walk[INGOT_CUDA_MAX_SOURCES];
+        for (uint32_t s = 0; !rc && s < le->nsrc; s++) {
+            const lane_tensor *src = &m->t[le->src[s]];
+            src_walk[s] = INGOT_CUDA_WALK_READY;
+            if (d.img[q].shape[s].self)
+                continue;
+            const fc_buffer *at = src->batch == (long)le->batch || src->whole || src->batch < 0
+                                      ? src->full
+                                      : src->compact;
+            if (src->batch == (long)le->batch)
+                src_walk[s] = (uint32_t)(m->pos[le->src[s]] - (long)first);
+            rc = at ? ingot_cuda_bind_source(&d.img[q], p, s, fc_buffer_device_address(at),
+                                             src->rows, src->cols)
+                    : -INGOT_EFORMAT;
+        }
+        ingot_cuda_bind_self(p, fc_buffer_device_address(self->full));
+        p->flags = INGOT_CUDA_STORE;
+        p->out = fc_buffer_device_address(self->full);
+        p->status = fc_buffer_device_address(d.status[q]);
+        d.pp[q] = p;
+        uint64_t pa = fc_buffer_device_address(d.parts);
+        if (!rc)
+            rc = ingot_cuda_walk_tensor_fill(&d.img[q], p,
+                                             fc_buffer_device_address(d.params) + q * sizeof(*p),
+                                             pa + 4 * (n + parts_at), pa + 4 * q, src_walk, q,
+                                             &d.wt[q]);
+        parts_at += self->rows;
+    }
+    size_t items = rc ? 0 : ingot_cuda_walk_items(d.wt, n, d.pp, 0, NULL);
+    uint32_t *hitems = rc ? NULL : calloc(2 * items + 2, sizeof(uint32_t));
+    if (!rc && !hitems)
+        rc = -INGOT_ENOMEM;
+    if (!rc) {
+        ingot_cuda_walk_items(d.wt, n, d.pp, 0, hitems);
+        fc_buffer_from_cpu_n(d.params, d.p, n * sizeof(ingot_cuda_params));
+        d.tensors = device_copy(m->k->ctx, d.wt, n * sizeof(*d.wt), &z);
+        d.items = device_copy(m->k->ctx, hitems, (2 * items + 2) * sizeof(uint32_t), &z);
+        rc = d.tensors && d.items ? 0 : -INGOT_ENOMEM;
+    }
+    if (!rc) {
+        ingot_cuda_walk w = {fc_buffer_device_address(d.tensors),
+                             fc_buffer_device_address(d.items), items,
+                             fc_buffer_device_address(d.items) + 2 * items * sizeof(uint32_t),
+                             MATCH_WAIT_LIMIT, n, 0, 0};
+        d.walk = device_copy(m->k->ctx, &w, sizeof(w), &z);
+        rc = d.walk ? 0 : -INGOT_ENOMEM;
+    }
+    const double t2 = now_s();
+    if (!rc) {
+        uint64_t a = fc_buffer_device_address(d.walk);
+        void *args[] = {&a};
+        uint64_t want = (items + 7) / 8;
+        unsigned gx = (unsigned)(want < MATCH_GRID_MAX ? want : MATCH_GRID_MAX);
+        rc = fc_module_launch(m->k->mod, "ingot_cuda_match_walk", gx ? gx : 1, 1,
+                              INGOT_CUDA_THREADS, 0, args)
+                 ? -INGOT_EIO
+                 : 0;
+        if (!rc)
+            fc_sync_ctx(m->k->ctx);
+        m->st.walks++;
+    }
+    const double t3 = now_s();
+    for (uint32_t q = 0; !rc && q < n; q++) {
+        size_t bytes = (size_t)d.p[q].block_count * 4;
+        uint32_t *st = malloc(bytes ? bytes : 4);
+        rc = st ? 0 : -INGOT_ENOMEM;
+        if (!rc)
+            fc_buffer_to_cpu_n(d.status[q], st, bytes);
+        for (uint64_t b = 0; !rc && b < d.p[q].block_count; b++)
+            rc = st[b] ? -INGOT_ECORRUPT : 0;
+        free(st);
+        m->t[m->me[first + q].entry].decoded = !rc;
+    }
+    for (uint32_t q = 0; !rc && q < n; q++)
+        rc = compact_rows(m, &m->t[m->me[first + q].entry]);
+    m->st.tensors += rc ? 0 : n;
+    m->st.build_s += t1 - t0;
+    m->st.put_s += t2 - t1;
+    m->st.kernel_s += t3 - t2;
+    m->st.gather_s += now_s() - t3;
+    free(hitems);
+    batch_free(&d, n);
+    return rc;
+}
+
+int ingot_fc_match_to_host(ingot_fc_match *m, size_t i, uint8_t *dst) {
+    if (!m || !dst || i >= m->count)
+        return -INGOT_EINVAL;
+    if (m->pos[i] < 0)
+        return -INGOT_EUNSUPPORTED;
+    lane_tensor *t = &m->t[i];
+    int rc = m->broken ? -INGOT_ENOMEM : 0;
+    while (!rc && !t->decoded && m->done <= (uint32_t)t->batch) {
+        size_t first = 0;
+        while (first < m->n && m->me[first].batch < m->done)
+            first++;
+        uint32_t n = 0;
+        while (first + n < m->n && m->me[first + n].batch == m->done)
+            n++;
+        rc = decode_batch(m, first, n);
+        m->done++;
+        if (rc)
+            m->broken = 1;
+        lane_release(m);
+    }
+    if (!rc && (!t->decoded || !t->full))
+        rc = -INGOT_ENOMEM; /* an earlier failure left it to the CPU */
+    const double t0 = now_s();
+    if (!rc)
+        rc = get(m->k, dst, t->full, (size_t)ingot_reader_entry(m->r, i)->source_size);
+    m->st.get_s += now_s() - t0;
+    t->requested = 1;
+    lane_release(m);
+    return rc;
+}
+
+void ingot_fc_match_get_stats(const ingot_fc_match *m, ingot_fc_match_stats *out) {
+    if (m && out)
+        *out = m->st;
+}
+
+void ingot_fc_match_close(ingot_fc_match *m) {
+    if (!m)
+        return;
+    for (size_t i = 0; m->t && i < m->count; i++) {
+        lane_free(m, &m->t[i].full, 0);
+        lane_free(m, &m->t[i].compact, 1);
+        free(m->t[i].slot);
+        free(m->t[i].need);
+    }
+    free(m->me), free(m->pos), free(m->t);
+    free(m);
+}

@@ -806,3 +806,21 @@ extern "C" __global__ void ingot_cuda_combine(const ingot_cuda_params *__restric
     if (blockIdx.x == 0 && threadIdx.x == 0)
         ingot_cuda_combine_rows(p);
 }
+
+/* Rows rows[0..n) of a [*, h] BF16 tensor into dst [n, h] (a load's partner pool). */
+extern "C" __global__ void ingot_cuda_gather_rows(const uint16_t *__restrict__ src,
+                                                  uint16_t *__restrict__ dst,
+                                                  const uint32_t *__restrict__ rows, uint32_t n,
+                                                  uint32_t h) {
+    const uint64_t total = (uint64_t)n * h;
+    for (uint64_t t = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x; t < total;
+         t += (uint64_t)gridDim.x * blockDim.x) {
+        const uint32_t r = (uint32_t)(t / h), c = (uint32_t)(t - (uint64_t)r * h);
+        dst[t] = src[(uint64_t)__ldg(rows + r) * h + c];
+    }
+}
+
+/* ---- Walk: many match payloads in one launch ------------------------------------------------ */
+
+#include "ingot_cuda_walk.h"
+#include "ingot_cuda_walk_kernel.cuh"

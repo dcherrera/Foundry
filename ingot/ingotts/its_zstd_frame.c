@@ -128,6 +128,8 @@ static int decode_block(its_zstd_ctx *ctx, unsigned type, const uint8_t *body, s
     if (type == 0 || type == 1) {
         if (size > room)
             return ITS_ZSTD_EDST;
+        if (size == 0)   /* out->op may be NULL (dst NULL, capacity 0) */
+            return 0;
         if (type == 0)
             memcpy(out->op, body, size);
         else

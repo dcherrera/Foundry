@@ -247,7 +247,9 @@ int itz_sequences(its_zstd_ctx *ctx, const uint8_t *src, size_t len, itz_out *ou
     }
     if (ctx->lit_len > (size_t)(out->block_end - out->op))
         return over_limit(out);
-    memcpy(out->op, ctx->lit_ptr, ctx->lit_len);
-    out->op += ctx->lit_len;
+    if (ctx->lit_len) {   /* out->op may be NULL (dst NULL, capacity 0) */
+        memcpy(out->op, ctx->lit_ptr, ctx->lit_len);
+        out->op += ctx->lit_len;
+    }
     return 0;
 }
