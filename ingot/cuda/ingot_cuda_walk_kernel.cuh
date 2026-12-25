@@ -294,10 +294,29 @@ ingot_cuda_match_walk(const ingot_cuda_walk *__restrict__ w) {
         }
 #endif
         /* the counters awaited, read next iteration */
+        const bool whole_wait = has && !whole && !whole_ok && wpoll;
         if (lane_wait && poll)
             poll_val = *poll;
-        if (has && !whole && !whole_ok && wpoll)
+        if (whole_wait)
             wpoll_val = *wpoll;
+        /* Neither half can step: wait in a tight loop that blocks on the counters' loads, so a
+         * waiting warp issues a few instructions per memory latency instead of a whole iteration
+         * (spinning warps take issue slots from the warp that can step). Bounded, so the
+         * watchdog and the next item still run. */
+        if (__all_sync(FULL, !ready && has)) { /* both halves hold an item and wait */
+            for (int spin = 0; spin < 64; spin++) {
+                bool go = false;
+                if (lane_wait && poll) {
+                    poll_val = *poll;
+                    go = poll_val >= poll_need;
+                } else if (whole_wait) {
+                    wpoll_val = *wpoll;
+                    go = wpoll_val >= wpoll_need;
+                }
+                if (__any_sync(FULL, go))
+                    break;
+            }
+        }
         /* block end: the end checks, the status, then the next item */
         const bool ending = ready && step >= n;
         if (__any_sync(FULL, ending)) {
