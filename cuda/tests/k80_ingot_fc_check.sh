@@ -5,9 +5,10 @@
 # Ingot through fc_cuda on one K80 die (scheduler job, --k80 1): the submodule's PTX and red PTX,
 # the fc_cuda adapter tests (each must pass on the shipped PTX and fail on its red), the engram
 # row access gather, then cuda/fc_cuda_ptx.h regenerated from source: the FC_PTX_INGOT_DECODE and
-# FC_PTX_PLE_ENGRAM blocks must equal the checked-in header's, and a change planted in the
-# submodule's kernels and q80r decoder must change both blocks.
-#   bash cuda/tests/k80_ingot_fc_check.sh OUT_DIR [FILE.ingot MODEL]
+# FC_PTX_PLE_ENGRAM blocks must equal those built from CUT_SRC (an older tree's cuda_kernels/ and
+# ingot/cuda/, e.g. before the submodule; without it, the checked-in header's), and a change
+# planted in the submodule's kernels and q80r decoder must change both blocks.
+#   [CUT_SRC=DIR] bash cuda/tests/k80_ingot_fc_check.sh OUT_DIR [FILE.ingot MODEL]
 # Run from the foundry root (with the third_party/ingot submodule). MODEL: the source directory
 # or file of FILE.ingot (test_ingot_cuda_fc_file, embedded PTX; skipped without it).
 # OUT_DIR/result.txt has one line per check; OUT_DIR/DONE (all passed) or OUT_DIR/FAILED at the end.
@@ -67,17 +68,37 @@ regen() {
     cp -Rp cuda_kernels "$dir/" && cp -Rp third_party/ingot/ingot/cuda "$dir/third_party/ingot/ingot/" &&
     rm -f "$dir"/cuda_kernels/*.ptx
 }
+# The reference blocks: built from CUT_SRC, or the checked-in header's
+C=build/ptx_check/cut ref=cuda/fc_cuda_ptx.h
+if [ -n "${CUT_SRC:-}" ]; then
+    rm -rf $C && mkdir -p $C/cuda $C/ingot && cp -Rp "$CUT_SRC/cuda_kernels" $C/ &&
+    cp -Rp "$CUT_SRC/ingot/cuda" $C/ingot/ && rm -f $C/cuda_kernels/*.ptx &&
+    if make -j1 -C $C/cuda_kernels > "$out/ptx_cut.log" 2>&1; then
+        ref=$C/cuda/fc_cuda_ptx.h
+        cp $ref "$out/fc_cuda_ptx_cut.h"
+        note "ok    ptx_cut build (reference: CUT_SRC)"
+    else
+        note "BAD   ptx_cut build (see ptx_cut.log)"
+        fails=$((fails + 1))
+    fi
+fi
 G=build/ptx_check/green R=build/ptx_check/red
 if regen $G && make -j1 -C $G/cuda_kernels > "$out/ptx_green.log" 2>&1; then
     cp $G/cuda/fc_cuda_ptx.h "$out/fc_cuda_ptx.h"
     for m in INGOT_DECODE PLE_ENGRAM; do
-        block cuda/fc_cuda_ptx.h $m > "$out/tree_$m.txt"
+        block $ref $m > "$out/ref_$m.txt"
         block $G/cuda/fc_cuda_ptx.h $m > "$out/green_$m.txt"
-        if [ -s "$out/tree_$m.txt" ] && cmp -s "$out/tree_$m.txt" "$out/green_$m.txt"; then
-            note "ok    ptx_$m byte-identical to the checked-in header ($(wc -c < "$out/green_$m.txt") bytes)"
+        if [ -s "$out/ref_$m.txt" ] && cmp -s "$out/ref_$m.txt" "$out/green_$m.txt"; then
+            note "ok    ptx_$m byte-identical to the reference ($(wc -c < "$out/green_$m.txt") bytes)"
         else
-            note "BAD   ptx_$m differs from the checked-in header"
+            note "BAD   ptx_$m differs from the reference"
             fails=$((fails + 1))
+        fi
+        block cuda/fc_cuda_ptx.h $m > "$out/tree_$m.txt"
+        if cmp -s "$out/tree_$m.txt" "$out/green_$m.txt"; then
+            note "info  ptx_$m equals the checked-in header's"
+        else
+            note "info  ptx_$m differs from the checked-in header's (the header is stale)"
         fi
     done
     if cmp -s cuda/fc_cuda_ptx.h $G/cuda/fc_cuda_ptx.h; then
