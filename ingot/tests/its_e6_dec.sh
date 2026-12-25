@@ -7,10 +7,12 @@
 # byte-identical on every machine (R8), so they are made once elsewhere and only decoded here.
 #
 #   make OUT PATH.eval...   per part: the first 16 MiB of PATH.eval (PART.raw), the first 4 MiB of
-#                           PATH.dtrain (PART.d4) and PART.l{1,2}.d{0,4}.frames
+#                           PATH.dtrain (PART.d4), PART.l{1,2}.d{0,4}.frames and, as a
+#                           control, PART.lz19.d{0,4}.frames (the CLI, -19, one frame per block)
 #   run RESULT MACHINE DIR  each frames file decoded by its_bench_tool dec (checked against
 #                           PART.raw once, then best of 10); RESULT: machine part level dict_mib
-#                           frame_bytes dec_mbps.  Exit 1 if any decode fails.
+#                           frame_bytes dec_mbps (level z19: the control); the load average before and
+#                           after on stdout.  Exit 1 if any decode fails.
 #
 # Usage: sh ingot/tests/its_e6_dec.sh make OUT PATH.eval... | run RESULT MACHINE DIR
 #        (build first: make -C ingot build/its_bench_tool)
@@ -38,6 +40,18 @@ make)
                 rm -f "$OUT/$p.shard"
             done
         done
+        # control: the CLI's -19 frames of the same blocks (E0 decoded these on every box)
+        rm -rf "$OUT/blk"
+        mkdir "$OUT/blk"
+        split -b $M "$OUT/$p.raw" "$OUT/blk/b."
+        for d in 0 4; do
+            dflag=
+            [ $d = 0 ] || dflag="-D $OUT/$p.d4"
+            for b in "$OUT"/blk/b.*; do
+                zstd -q -19 -T1 --check $dflag -c "$b" || exit 1
+            done > "$OUT/$p.lz19.d$d.frames" || { echo "its_e6_dec: zstd -19 $p d$d failed"; exit 1; }
+        done
+        rm -rf "$OUT/blk"
     done
     ;;
 run)
@@ -47,9 +61,10 @@ run)
     DIR=$4
     rc=0
     printf 'machine\tpart\tlevel\tdict_mib\tframe_bytes\tdec_mbps\n' > "$RES"
+    echo "its_e6_dec: load before: $(cat /proc/loadavg 2>/dev/null || uptime)"
     for raw in "$DIR"/*.raw; do
         p=$(basename "$raw" .raw)
-        for l in 1 2; do
+        for l in 1 2 z19; do
             for d in 0 4; do
                 dict=-
                 [ $d = 0 ] || dict=$DIR/$p.d4
@@ -63,6 +78,7 @@ run)
             done
         done
     done
+    echo "its_e6_dec: load after: $(cat /proc/loadavg 2>/dev/null || uptime)"
     exit $rc
     ;;
 *)

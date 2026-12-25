@@ -58,13 +58,13 @@ sh tests/its_e6_tables.sh "$C/p.tsv" | grep 'high ratio' | grep -q '\*\*no\*\*' 
 sh tests/its_e6_tables.sh "$C/r.tsv" "$C/r.tsv" | grep -q 'other bytes: 0\.' && ok || bad "repeat of one run"
 sh tests/its_e6_tables.sh "$C/r.tsv" "$C/p.tsv" | grep -q 'other bytes: 1\.' && ok || bad "changed bytes not counted"
 
-# 5. decode-only boxes: frames made here decode on a run (4 rows); a frames file with one byte
-#    changed fails it
+# 5. decode-only boxes: frames made here decode on a run (6 rows, 2 of them the CLI control); a
+#    frames file with one byte changed fails it
 cp "$C/in/docs.dtrain" "$C/in/one.dtrain"
 head -c 1048576 "$C/in/docs.eval" > "$C/in/one.eval"
 sh tests/its_e6_dec.sh make "$C/dec" "$C/in/one.eval" > /dev/null 2>&1 || bad "dec make"
 if sh tests/its_e6_dec.sh run "$C/dec.tsv" t "$C/dec" > /dev/null 2>&1; then ok; else bad "dec run"; fi
-[ "$(grep -c '^t	one	' "$C/dec.tsv")" = 4 ] && ok || bad "dec rows"
+[ "$(grep -c '^t	one	' "$C/dec.tsv")" = 6 ] && ok || bad "dec rows"
 printf 'Z' | dd of="$C/dec/one.l2.d4.frames" bs=1 seek=300 conv=notrunc 2> /dev/null
 if sh tests/its_e6_dec.sh run "$C/dec.tsv" t "$C/dec" > /dev/null 2>&1; then bad "changed frames passed"; else ok; fi
 
