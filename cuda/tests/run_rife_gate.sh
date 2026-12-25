@@ -5,10 +5,9 @@
 # run_rife_gate.sh — frame-interpolation kernel gate on ONE die (CUDA 11.4, sm_37).
 #
 # 1. regenerates cuda/fc_cuda_ptx.h (make -C cuda_kernels); every module the tree's header
-#    holds, but the ones in NEW, must come out equal (up to nvcc register numbering); NEW is
-#    rife_ops plus the modules whose sources changed upstream since the header was generated
-#    (audio_encoder, dit_ops: the Z-Image branch this one sits on). The header to commit (the
-#    other modules as they are + the NEW blocks) goes to <out>/fc_cuda_ptx.commit.h and, on DONE,
+#    holds, but the ones in NEW (rife_ops), must come out equal (up to nvcc register numbering).
+#    The header to commit (the other modules as they are + the NEW blocks) goes to
+#    <out>/fc_cuda_ptx.commit.h and, on DONE,
 #    the NEW blocks gzip + base64 into the log; ptxas -v for rife_ops (registers, stack frame,
 #    spills);
 # 2. host: test-encoder-math, test-rife-ref and its mutants (cuda/tests/rife_ref_mutants.sh); skipped in
@@ -33,7 +32,7 @@ cd "$FOUNDRY" || fail cd
 [ -f "$OUT/base_header.h" ] || cp cuda/fc_cuda_ptx.h "$OUT/base_header.h"
 
 TEST=cuda/tests/test_rife_ops
-NEW="AUDIO_ENCODER DIT_OPS RIFE_OPS"
+NEW="RIFE_OPS"
 # Rebuild the named .ptx files (extra nvcc flags in $1), the embedded header and the GPU test.
 build() {
     local flags=$1; shift
