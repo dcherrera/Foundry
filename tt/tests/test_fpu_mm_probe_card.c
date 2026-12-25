@@ -2,7 +2,7 @@
 /* Copyright (C) 2026 David (Corey) Herrera */
 /**
  * test_fpu_mm_probe_card.c — the MVMUL inner-sum probe on the card: how MVMUL forms its 16-term sums and adds them to
- * fp32 Dst at ikattn's settings (bf16 operands, HiFi4, fp32 Dst). One core, one launch: four crafted bf16 pairs in
+ * fp32 Dst at ikattn's settings (bf16 operands, HiFi4, fp32 Dst). One core, one launch: six crafted bf16 pairs in
  * (ft_tt_fpu_mm_probe.h), two Float32 output tiles a pair out (kernels/fpu_mm_probe_compute.c), each scored against
  * every candidate rule (ft_tt_fpu_mm_rules.h).
  *

@@ -17,8 +17,9 @@
 #include <stdint.h>
 
 #define FT_TT_FPU_MM_PROBE_ELEMENTS 1024u
-/** 0 one block, 7-bit in0 (one SrcB phase); 1 one block, 8-bit in0 (two); 2 two blocks; 3 no dominant term. */
-#define FT_TT_FPU_MM_PROBE_PAIRS 4u
+/** 0 one block, 7-bit in0 (one SrcB phase); 1 one block, 8-bit in0 (two); 2 two blocks; 3 no dominant term; 4 / 5
+ *  one nonzero full bf16 x bf16 product a 16-term sum (in both blocks / in block 0). */
+#define FT_TT_FPU_MM_PROBE_PAIRS 6u
 /** 0 in0 . in1 onto a clear Dst; 1 in1 + in0 . in1 (in1 copied into Dst first). */
 #define FT_TT_FPU_MM_PROBE_OUTPUTS 2u
 

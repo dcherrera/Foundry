@@ -32,6 +32,17 @@ static uint16_t bf16_word(double value)
     return (uint16_t)(bits >> 16); /* every crafted value is bf16-exact */
 }
 
+/* a full bf16 value from a hash of (s, a, b): 8 significant bits, a sign, an exponent in [-6, 1] */
+static double full_bf16(unsigned s, unsigned a, unsigned b)
+{
+    unsigned h = s * 2654435761u ^ a * 2246822519u ^ b * 3266489917u;
+
+    h ^= h >> 15;
+    h *= 2246822519u;
+    h ^= h >> 13;
+    return ((h & 1u) ? -1.0 : 1.0) * (128.0 + (double)((h >> 1) % 128u)) / 128.0 * ldexp(1.0, (int)((h >> 8) % 8u) - 6);
+}
+
 /* in0[i][k] and in1[k][j] as doubles (the definition the words are made from) */
 static double in0_value(unsigned pair, unsigned i, unsigned k)
 {
@@ -43,6 +54,8 @@ static double in0_value(unsigned pair, unsigned i, unsigned k)
         return 0.0; /* one term a sum: every rule agrees */
 #endif
 
+    if (pair >= 4u) /* one nonzero term a 16-term sum (pair 4: one in each block; 5: block 0 only), full bf16 x bf16 */
+        return (k == i % 16u || (pair == 4u && k == 16u + (i * 7u) % 16u)) ? full_bf16(1u, i, k) : 0.0;
     if (pair == 3u) /* no dominant term: magnitudes 2^-(k + i % 8), signs mixed */
         return sign * (64.0 + (double)((i * 37u + k * 11u) % 64u)) / 64.0 * ldexp(1.0, -(int)(k + i % 8u));
     if (k >= 16u && pair != 2u)
@@ -56,6 +69,8 @@ static double in0_value(unsigned pair, unsigned i, unsigned k)
 
 static double in1_value(unsigned pair, unsigned k, unsigned j)
 {
+    if (pair >= 4u)
+        return full_bf16(2u, k, j);
     if (pair == 3u)
         return 1.0;
     return (k % 16u) == 0u ? 1.0 : ldexp(1.0, -(int)j);
