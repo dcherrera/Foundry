@@ -8,6 +8,9 @@
  *     1  in1 + in0 . in1     in1 copied into Dst through SrcA first, then the same matmul onto it
  *   with fp32 Dst at HiFi4 (fpu_mm_probe.cbtable), so the host can read off how MVMUL forms its 16-term sums and adds
  *   them to Dst (tests/ft_tt_fpu_mm_probe.h).
+ * @status Added 2026-12-24 (Inkling p150 build 17: does ikattn's FPU keep fp32 sums).
+ * @issues None
+ * @todo None
  *
  * Compile-time args: 0 cb_in0, 1 cb_in1, 2 cb_out. Runtime arg 0: tile pairs.
  * Build (the reader and writer are vector_add's; the writer drains 2 tiles a pair):
@@ -15,10 +18,6 @@
  *     CB_TABLE=kernels/cb_tables/fpu_mm_probe.cbtable \
  *     bash build_tensix_program.sh kernels/vector_add_reader.c kernels/fpu_mm_probe_compute.c \
  *       kernels/vector_add_writer.c programs/fpu_mm_probe
- *
- * @status Added 2026-12-24 (Inkling p150 build 17: does ikattn's FPU keep fp32 sums).
- * @issues None
- * @todo None
  */
 
 #include <stdbool.h>
