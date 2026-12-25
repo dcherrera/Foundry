@@ -5,7 +5,7 @@
 # The E6 bench can fail: on 2 MiB of generated documents (one row set, 1 MiB blocks, no and a 1 MiB
 # dictionary) it must pass with every R1 check ok; with a `zstd` on PATH whose decode drops a byte
 # the CLI oracle must fail the run; our decoder against the wrong RAW must fail; and the tables
-# must mark a planted row under the R2 floor as failing.
+# must mark a planted row under the R2 floor as failing and count a repeated run with other bytes.
 #
 # Usage: sh ingot/tests/test_its_e6_bench.sh   (build first: make -C ingot its its2
 #        build/its_enc_tool build/its_bench_tool; needs the zstd CLI)
@@ -53,6 +53,9 @@ sh tests/its_e6_tables.sh "$C/r.tsv" > "$C/t.md"
 grep 'high ratio' "$C/t.md" | grep -q '| yes |' && ok || bad "green high ratio"
 awk -F'\t' -v OFS='\t' '$6 == "ours" && $7 == 2 && $5 == 0 { $9 = int($9 * 1.05) } { print }' "$C/r.tsv" > "$C/p.tsv"
 sh tests/its_e6_tables.sh "$C/p.tsv" | grep 'high ratio' | grep -q '\*\*no\*\*' && ok || bad "planted row not flagged"
+# a repeated run whose bytes differ is counted; the same run twice is not
+sh tests/its_e6_tables.sh "$C/r.tsv" "$C/r.tsv" | grep -q 'other bytes: 0\.' && ok || bad "repeat of one run"
+sh tests/its_e6_tables.sh "$C/r.tsv" "$C/p.tsv" | grep -q 'other bytes: 1\.' && ok || bad "changed bytes not counted"
 
 echo "test_its_e6_bench: $pass passed, $fail failed"
 [ $fail -eq 0 ] && rm -rf "$C"
