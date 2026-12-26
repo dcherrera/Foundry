@@ -260,7 +260,7 @@ uint64_t fc_buffer_device_address(const fc_buffer *b);
 
 typedef struct fc_module fc_module;
 
-/* Ingot's decode kernels (ingot/cuda/ingot_cuda_kernels.cu) as embedded
+/* Ingot's decode kernels (third_party/ingot/ingot/cuda/ingot_cuda_kernels.cu) as embedded
  * PTX text for fc_module_load_ctx, or NULL when fc_cuda_ptx.h predates them. */
 const char *fc_ptx_ingot_decode(void);
 
@@ -2006,7 +2006,7 @@ int fc_ple_gather_q80_ctx(fc_cuda_ctx *ctx, fc_buffer *table, fc_buffer *rows,
                           int head_dim, unsigned long long row_begin,
                           unsigned long long row_end);
 
-/* One engram shard as an Ingot mode 3 Q8_0 row access table (ingot/FORMAT.md): area = its
+/* One engram shard as an Ingot mode 3 Q8_0 row access table (Ingot FORMAT.md): area = its
  * block area (u64 offsets[blocks + 1] relative to its first block, then the blocks; the shard
  * starts at a coded block), image = ingot_q8_row_image (INGOT_Q8_ROW_IMAGE_BYTES). */
 typedef struct {

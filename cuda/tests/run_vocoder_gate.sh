@@ -70,7 +70,7 @@ regs() { sed -E 's/%(f|fd|r|rd|p|h|rs)[0-9]+/%\1#/g; s/%(f|fd|r|rd|p|h|rs)<[0-9]
 # may: it lists the module).
 BASE_REF=${BASE_REF:-$(git merge-base HEAD origin/main 2>/dev/null)}
 [ -n "$BASE_REF" ] || fail "no BASE_REF (and no origin/main to take the merge base with)"
-changed=$(git diff --name-only "$BASE_REF" HEAD -- cuda_kernels ingot/cuda |
+changed=$(git diff --name-only "$BASE_REF" HEAD -- cuda_kernels third_party/ingot |
           grep -v -E '^cuda_kernels/(vocoder_[^/]*|Makefile)$' | tr '\n' ' ')
 [ -z "$changed" ] || fail "kernel sources outside vocoder_* changed since $BASE_REF: $changed"
 note "kernel sources changed since $(git rev-parse --short "$BASE_REF"): vocoder_* only"
