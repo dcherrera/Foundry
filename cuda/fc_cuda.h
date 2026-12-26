@@ -493,6 +493,15 @@ void fc_add(fc_buffer *a, fc_buffer *b, fc_buffer *out, int n);
 void fc_mul_ctx(fc_cuda_ctx *ctx, fc_buffer *a, fc_buffer *b, fc_buffer *out, int n);
 void fc_mul(fc_buffer *a, fc_buffer *b, fc_buffer *out, int n);
 
+/* BF16 rows (GGUF type 30, row_stride in bytes, >= cols * 2) -> dense f32 [rows][cols], bit
+ * exact (the 16 bits become the f32's high half; NaN payloads kept): the f32 operand of a
+ * cuBLAS GEMM over a BF16 weight (sm_37 cuBLAS takes no BF16 input). Queued on ctx's stream.
+ * OPTIONAL PTX symbol (fc_widen_bf16 in elementwise): probe fc_widen_bf16_available_ctx. 0, or
+ * -1 (kernel absent, bad sizes, launch failed). */
+int fc_widen_bf16_available_ctx(fc_cuda_ctx *ctx);
+int fc_widen_bf16_ctx(fc_cuda_ctx *ctx, fc_buffer *w, fc_buffer *out, int rows, int cols,
+                      int row_stride);
+
 /* INT8 quantized matrix-vector product.
  * x_q: [cols] int8, w: [rows, cols] int8, w_scales: [rows] float32,
  * out: [rows] float32.

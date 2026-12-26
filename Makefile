@@ -770,6 +770,13 @@ test-copy-2d-graph: cuda/tests/test_copy_2d_graph
 cuda/tests/test_copy_2d_graph: cuda/tests/test_copy_2d_graph.c cuda/fc_cuda.c cuda/fc_cuda.h cuda/fc_cuda_ptx.h
 	$(CC) $(CFLAGS) -o $@ cuda/tests/test_copy_2d_graph.c cuda/fc_cuda.c -lm -ldl
 
+# BF16 rows -> f32 (the operand of a GEMM over a BF16 weight), bit-exact for every pattern.
+test-widen-bf16: cuda/tests/test_widen_bf16
+	./cuda/tests/test_widen_bf16
+
+cuda/tests/test_widen_bf16: cuda/tests/test_widen_bf16.c cuda/fc_cuda.c cuda/fc_cuda.h cuda/fc_cuda_ptx.h
+	$(CC) $(CFLAGS) -o $@ cuda/tests/test_widen_bf16.c cuda/fc_cuda.c -lm -ldl
+
 # Two-die exchange ordered by device counters, direct and in a two-die graph (TP gathers).
 test-call-census: cuda/tests/test_call_census
 	./cuda/tests/test_call_census
