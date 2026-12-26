@@ -8,7 +8,7 @@
 # FC_PTX_PLE_ENGRAM blocks must equal those built from CUT_SRC (an older tree's cuda_kernels/ and
 # ingot/cuda/, e.g. before the submodule; without it, the checked-in header's), and a change
 # planted in the submodule's kernels and q80r decoder must change both blocks.
-#   [CUT_SRC=DIR] bash cuda/tests/k80_ingot_fc_check.sh OUT_DIR [FILE.ingot MODEL]
+#   [CUT_SRC=DIR] [SKIP_PTX=1] bash cuda/tests/k80_ingot_fc_check.sh OUT_DIR [FILE.ingot MODEL]
 # Run from the foundry root (with the third_party/ingot submodule). MODEL: the source directory
 # or file of FILE.ingot (test_ingot_cuda_fc_file, embedded PTX; skipped without it).
 # OUT_DIR/result.txt has one line per check; OUT_DIR/DONE (all passed) or OUT_DIR/FAILED at the end.
@@ -19,13 +19,14 @@ rm -f "$out/DONE" "$out/FAILED" "$out/result.txt"
 export PATH=/usr/local/cuda-11.4/bin:$PATH
 fails=0
 note() { echo "$*" | tee -a "$out/result.txt"; }
-# check NAME WANT CMD...: WANT is pass or fail (a red run); the log goes to OUT_DIR/NAME.log
+# check NAME WANT CMD...: WANT is pass (rc 0) or fail (a red run: rc 1, the tests' own failure;
+# rc 2 is a setup error and counts as BAD either way); the log goes to OUT_DIR/NAME.log
 check() {
     local name=$1 want=$2
     shift 2
     "$@" > "$out/$name.log" 2>&1
     local rc=$?
-    if { [ "$want" = pass ] && [ $rc -eq 0 ]; } || { [ "$want" = fail ] && [ $rc -ne 0 ]; }; then
+    if { [ "$want" = pass ] && [ $rc -eq 0 ]; } || { [ "$want" = fail ] && [ $rc -eq 1 ]; }; then
         note "ok    $name (rc $rc, want $want)"
     else
         note "BAD   $name (rc $rc, want $want)"
@@ -46,6 +47,7 @@ if ! { make -j1 -C third_party/ingot/ingot CC=gcc cuda cuda-red && make -j1 CC=g
     exit 1
 fi
 note "ok    build"
+mkdir -p build/test_data # the synthetic match file (test_ingot_cuda_fc_match)
 check fc pass $B/test_ingot_cuda_fc $I/ingot_cuda.ptx
 check fc_red fail $B/test_ingot_cuda_fc $I/red/ingot_cuda.ptx
 check fc_match_batch pass $B/test_ingot_cuda_fc_match $I/ingot_cuda.ptx synthetic 6 batch
@@ -60,6 +62,12 @@ else
     note "skip  fc_file (no FILE.ingot + MODEL given or found)"
 fi
 
+if [ -n "${SKIP_PTX:-}" ]; then
+    note "skip  ptx (SKIP_PTX)"
+    note "fails $fails"
+    if [ $fails -eq 0 ]; then touch "$out/DONE"; else touch "$out/FAILED"; fi
+    exit 0
+fi
 # The embedded PTX from source, then again with a planted change in the submodule's kernels.
 # Both builds run in copies, so the tree's header is untouched.
 regen() {
