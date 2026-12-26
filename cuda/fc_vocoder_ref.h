@@ -17,6 +17,7 @@
  *                         mish, cfg_combine, instance_norm_gb
  *   fc_vocoder_ref_seq.c  lstm_seq, sinegen, stft_small, istft_small, attn_relpos
  *   fc_vocoder_ref_aux.c  act, axpbz, layer_norm_cf, transpose, pad_reflect, upsample_nearest
+ *   fc_vocoder_ref_codec.c rms_norm, rope_neox, gather_rows, channel_affine, attn_bias
  */
 #ifndef FC_VOCODER_REF_H
 #define FC_VOCODER_REF_H
@@ -61,6 +62,16 @@ void fc_ref_layer_norm_cf(const float *x, float *y, const float *gamma, const fl
 void fc_ref_transpose(const float *x, float *y, int batch, int rows, int cols);
 void fc_ref_pad_reflect(const float *x, float *y, int rows, int T, int left, int right);
 void fc_ref_upsample_nearest(const float *x, float *y, int rows, int T, int factor);
+
+/* fc_vocoder_ref_codec.c (cuda_kernels/vocoder_codec.cuh) */
+void fc_ref_rms_norm(const float *x, float *y, const float *w, int rows, int dim, float eps);
+void fc_ref_rope_neox(float *x, const float *inv_freq, int rows, int heads, int dim, int pos0);
+void fc_ref_gather_rows(const float *table, const int *ids, float *y, int rows, int dim, int accumulate);
+void fc_ref_channel_affine(const float *x, float *y, const float *scale, const float *shift, int B, int C,
+                           int T);
+/* scratch: t_k floats. */
+void fc_ref_attn_bias(const float *q, const float *k, const float *v, const float *bias, float *out, int heads,
+                      int t_q, int t_k, int dim, float scale, float *scratch);
 
 /* Snake on a strided view (fc_snake_shape); y uses the same strides; y may be x. */
 void fc_ref_snake(const float *x, float *y, const float *alpha, const float *beta,

@@ -18,7 +18,7 @@ static int fc_voc_ew_ok(fc_cuda_ctx *ctx, int n, fc_buffer *a, fc_buffer *b, fc_
 
 int fc_voc_act_ctx(fc_cuda_ctx *ctx, fc_buffer *x, fc_buffer *y, int n, int act, float param)
 {
-    if (!x || !y || act < FC_VA_NONE || act > FC_VA_SIN || !fc_voc_ew_ok(ctx, n, x, y, NULL))
+    if (!x || !y || act < FC_VA_NONE || act > FC_VA_CLAMP || !fc_voc_ew_ok(ctx, n, x, y, NULL))
         return fc_voc_refuse("voc_act");
     void *args[] = { &x->dptr, &y->dptr, &n, &act, &param };
     return fc_voc_launch(ctx, FC_VK_ACT, "voc_act", fc_voc_blocks((size_t)n, FC_VOC_EW_THREADS),

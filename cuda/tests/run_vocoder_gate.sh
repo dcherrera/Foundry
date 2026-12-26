@@ -9,10 +9,11 @@
 #    compared for information only: nvcc 11.4 varies attention.cu run to run); ptxas -v for
 #    vocoder_ops (registers, stack frame, spills);
 # 1b. vocoder_ops.cu preprocesses from a copy of cuda_kernels/ alone (as consumers build it);
-# 2. host tests: test-vocoder-math, test-vocoder-ref, test-vocoder-aux-ref;
+# 2. host tests: test-vocoder-math, test-vocoder-ref, test-vocoder-aux-ref, test-vocoder-codec-ref;
 # 3. on the die (CUDA_VISIBLE_DEVICES from the scheduler): test_vocoder_ops, test_vocoder_seq
-#    and test_vocoder_aux must PASS; vocoder_ops.ptx rebuilt with -DFC_VOC_RED=1..6 must fail
-#    test_vocoder_ops, 7..11 and 18 test_vocoder_seq, 12..17 test_vocoder_aux; the clean
+#    test_vocoder_aux and test_vocoder_codec must PASS; vocoder_ops.ptx rebuilt with -DFC_VOC_RED=1..6
+#    must fail test_vocoder_ops, 7..11 and 18 test_vocoder_seq, 12..17 test_vocoder_aux, 19..25
+#    test_vocoder_codec; the clean
 #    header is rebuilt and must match the first build. The green header is copied to <out>,
 #    and <out>/fc_cuda_ptx.commit.h is the one to commit (the base header's modules as they
 #    are, plus the new blocks).
@@ -32,14 +33,16 @@ note() { echo "$*" | tee -a "$OUT/summary.txt"; }
 cd "$FOUNDRY" || fail cd
 [ -f "$OUT/base_header.h" ] || cp cuda/fc_cuda_ptx.h "$OUT/base_header.h"
 
-TESTS="cuda/tests/test_vocoder_ops cuda/tests/test_vocoder_seq cuda/tests/test_vocoder_aux"
-# Rebuild the named .ptx files (extra nvcc flags in $1), the embedded header and the GPU tests.
+TESTS="cuda/tests/test_vocoder_ops cuda/tests/test_vocoder_seq cuda/tests/test_vocoder_aux cuda/tests/test_vocoder_codec"
+# Rebuild the named .ptx files (extra nvcc flags in $1), the embedded header and the GPU tests
+# ($BUILD_TESTS: all of them unless a red names its one test).
 build() {
     local flags=$1; shift
+    local tests=${BUILD_TESTS:-$TESTS}
     for p in "$@"; do rm -f "cuda_kernels/$p.ptx"; done
     rm -f $TESTS
     make -C cuda_kernels NVCC="$CUDA/bin/nvcc" NVCCFLAGS_EXTRA="$flags" > "$OUT/make_ptx.txt" 2>&1 &&
-        make USE_CUDA=1 CC=gcc $TESTS > "$OUT/make_test.txt" 2>&1
+        make USE_CUDA=1 CC=gcc $tests > "$OUT/make_test.txt" 2>&1
 }
 
 # The kernels build from cuda_kernels/ alone (a consumer copies just that directory):
@@ -81,16 +84,27 @@ elif cmp -s <(regs "$OUT/header_without_new.h") <(regs "$OUT/base_without_new.h"
 else
     note "other modules' PTX differs from the base header (nvcc run-to-run; sources unchanged)"
 fi
-# The header to commit: the base header's modules as they are, plus the new blocks.
-{ sed '/^#endif \/\* FC_CUDA_PTX_H \*\//d' "$OUT/base_without_new.h"
-  awk '/^#define FC_PTX_HAVE_(VOCODER_OPS)/{on=1} on' cuda/fc_cuda_ptx.h; } > "$OUT/fc_cuda_ptx.commit.h"
+# The header to commit: the base header's modules as they are, the vocoder_ops block from this build.
+bash cuda/tests/ptx_header_assemble.sh "$OUT/base_header.h" cuda/fc_cuda_ptx.h VOCODER_OPS \
+    > "$OUT/fc_cuda_ptx.commit.h" || fail "assemble the commit header"
+have() { grep -E '^#define FC_PTX_HAVE_' "$1" | sort; }
+[ -z "$(have "$OUT/fc_cuda_ptx.commit.h" | uniq -d)" ] || fail "commit header defines a module twice"
+cmp -s <(have "$OUT/fc_cuda_ptx.commit.h") <(have cuda/fc_cuda_ptx.h) ||
+    fail "commit header's modules differ from the regenerated header's"
 note "commit header md5 $(md5sum "$OUT/fc_cuda_ptx.commit.h" | cut -d' ' -f1)"
+# The tree's header (as checked out) against this build, vocoder_ops block only.
+vblock() { awk '/^#define FC_PTX_HAVE_VOCODER_OPS/{on=1} on{print; if (/^    ;$/) exit}' "$1"; }
+if cmp -s <(vblock "$OUT/base_header.h" | regs /dev/stdin) <(vblock cuda/fc_cuda_ptx.h | regs /dev/stdin); then
+    note "the tree's vocoder_ops block matches this build (up to nvcc register numbering)"
+else
+    note "the tree's vocoder_ops block differs from this build: commit fc_cuda_ptx.commit.h"
+fi
 "$CUDA/bin/ptxas" -arch=sm_37 -v -o "$OUT/vocoder_ops.cubin" cuda_kernels/vocoder_ops.ptx \
     > "$OUT/ptxas_vocoder_ops.txt" 2>&1 || fail "ptxas vocoder_ops"
 grep -E 'Compiling|Used|stack frame|spill' "$OUT/ptxas_vocoder_ops.txt" >> "$OUT/summary.txt"
 if grep -q warning "$OUT/make_test.txt"; then note "gcc warnings: see make_test.txt"; fi
 
-for t in test-vocoder-math test-vocoder-ref test-vocoder-aux-ref; do
+for t in test-vocoder-math test-vocoder-ref test-vocoder-aux-ref test-vocoder-codec-ref; do
     make CC=gcc "$t" > "$OUT/$t.txt" 2>&1 || fail "$t"
 done
 note "host: $(grep -h 'total' "$OUT"/test-*.txt | tr -s ' ' | tr '\n' ';')"
@@ -112,7 +126,7 @@ done
 
 # One red: rebuild vocoder_ops with -DFC_VOC_RED=$1, run test $2, it must exit 1.
 red() {
-    build "-DFC_VOC_RED=$1" vocoder_ops || fail "red build $1"
+    BUILD_TESTS="cuda/tests/$2" build "-DFC_VOC_RED=$1" vocoder_ops || fail "red build $1"
     "./cuda/tests/$2" > "$OUT/red_$1.txt" 2>&1
     local rrc=$?
     note "red $1 ($2) rc=$rrc: $(grep -E 'FAIL\]' "$OUT/red_$1.txt" | head -3 | tr -s ' ' | tr '\n' ';')"
@@ -121,9 +135,9 @@ red() {
 for n in 1 2 3 4 5 6; do red "$n" test_vocoder_ops; done
 for n in 7 8 9 10 11 18; do red "$n" test_vocoder_seq; done
 for n in 12 13 14 15 16 17; do red "$n" test_vocoder_aux; done
+for n in 19 20 21 22 23 24 25; do red "$n" test_vocoder_codec; done
 
 build "" vocoder_ops || fail "restore build"
-vblock() { awk '/^#define FC_PTX_HAVE_VOCODER_OPS/{on=1} on' "$1"; }
 cmp -s <(vblock cuda/fc_cuda_ptx.h | regs /dev/stdin) <(vblock "$OUT/fc_cuda_ptx.h" | regs /dev/stdin) ||
     fail "restored vocoder_ops block differs"
 note "restored vocoder_ops block matches (up to nvcc register numbering)"

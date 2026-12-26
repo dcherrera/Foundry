@@ -28,7 +28,8 @@ enum {
     FC_VK_CONV_TILED, FC_VK_CONV_DIRECT, FC_VK_CONV_T, FC_VK_IN_ADAIN, FC_VK_SNAKE,
     FC_VK_LEAKY, FC_VK_MISH, FC_VK_CFG, FC_VK_LSTM, FC_VK_SG_SCAN, FC_VK_SG_APPLY,
     FC_VK_STFT, FC_VK_ISTFT_FRAMES, FC_VK_ISTFT_OLA, FC_VK_ATTN_RELPOS, FC_VK_ACT, FC_VK_AXPBZ,
-    FC_VK_LN_CF, FC_VK_IN_GB, FC_VK_TRANSPOSE, FC_VK_PAD_REFLECT, FC_VK_UPSAMPLE, FC_VK_COUNT
+    FC_VK_LN_CF, FC_VK_IN_GB, FC_VK_TRANSPOSE, FC_VK_PAD_REFLECT, FC_VK_UPSAMPLE, FC_VK_RMS_NORM,
+    FC_VK_ROPE_NEOX, FC_VK_GATHER_ROWS, FC_VK_CHANNEL_AFFINE, FC_VK_ATTN_BIAS, FC_VK_COUNT
 };
 _Static_assert(FC_VK_COUNT <= FC_VOC_N_KERNELS, "fc_cuda_ctx.kern_voc too small");
 
@@ -41,7 +42,8 @@ static void fc_vocoder_load_kernels(fc_cuda_ctx *ctx)
         "fc_sinegen_scan", "fc_sinegen_apply", "fc_stft_small", "fc_istft_frames",
         "fc_istft_ola", "fc_attn_relpos", "fc_voc_act", "fc_voc_axpbz", "fc_layer_norm_cf",
         "fc_instance_norm_gb", "fc_voc_transpose", "fc_voc_pad_reflect",
-        "fc_voc_upsample_nearest" };
+        "fc_voc_upsample_nearest", "fc_voc_rms_norm", "fc_voc_rope_neox", "fc_voc_gather_rows",
+        "fc_voc_channel_affine", "fc_voc_attn_bias" };
     CUfunction *funcs[FC_VK_COUNT];
     for (int i = 0; i < FC_VK_COUNT; i++)
         funcs[i] = &ctx->kern_voc[i];
@@ -250,3 +252,4 @@ int fc_cfg_combine_ctx(fc_cuda_ctx *ctx, fc_buffer *c, fc_buffer *u, fc_buffer *
 
 #include "cuda/fc_cuda_vocoder_seq.c"
 #include "cuda/fc_cuda_vocoder_aux.c"
+#include "cuda/fc_cuda_vocoder_codec.c"
