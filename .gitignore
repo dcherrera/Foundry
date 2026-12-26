@@ -117,6 +117,7 @@ cuda/tests/bench_q80_tile
 cuda/tests/test_matvec_q80_ksplit
 cuda/tests/bench_q80_ksplit
 cuda/tests/test_copy_2d_graph
+cuda/tests/test_widen_bf16
 cuda/tests/test_xchg_2d
 cuda/tests/test_call_census
 cuda/tests/test_host_pinned_wait

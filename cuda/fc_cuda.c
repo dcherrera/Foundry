@@ -482,6 +482,7 @@ struct fc_cuda_ctx {
     CUfunction kern_add;
     CUfunction kern_copy_2d;   /* optional: absent from older PTX headers */
     CUfunction kern_xchg_2d;   /* optional, as kern_copy_2d */
+    CUfunction kern_widen_bf16;   /* optional, as kern_copy_2d */
     CUfunction kern_mul;
     CUfunction kern_silu;
     CUfunction kern_rms_norm;
@@ -1078,6 +1079,9 @@ static void fc_ctx_load_kernels(fc_cuda_ctx *ctx)
         if (ctx->mod_elem && p_cuModuleGetFunction(&ctx->kern_xchg_2d, ctx->mod_elem,
                                                    "fc_xchg_2d") != CUDA_SUCCESS)
             ctx->kern_xchg_2d = NULL;   /* fc_xchg_2d_async refuses */
+        if (ctx->mod_elem && p_cuModuleGetFunction(&ctx->kern_widen_bf16, ctx->mod_elem,
+                                                   "fc_widen_bf16") != CUDA_SUCCESS)
+            ctx->kern_widen_bf16 = NULL;   /* fc_widen_bf16_ctx refuses */
     }
     {
         const char *norm_names[] = { "fc_rms_norm", "fc_softmax",
@@ -3165,6 +3169,35 @@ void fc_silu_ctx(fc_cuda_ctx *ctx, fc_buffer *x, fc_buffer *out, int n)
     void *args[] = { &x->dptr, &out->dptr, &n };
     fc_dispatch_1d(ctx, ctx->kern_silu, args, n);
     fc_ctx_leave();
+}
+
+int fc_widen_bf16_available_ctx(fc_cuda_ctx *ctx)
+{
+    return fc_cuda_ctx_available(ctx) && ctx->kern_widen_bf16;
+}
+
+int fc_widen_bf16_ctx(fc_cuda_ctx *ctx, fc_buffer *w, fc_buffer *out, int rows, int cols,
+                      int row_stride)
+{
+    if (!fc_widen_bf16_available_ctx(ctx) || !w || !out || rows <= 0 || cols <= 0 ||
+        row_stride < cols * 2 || row_stride % 2 || (int64_t)rows * cols > INT32_MAX ||
+        w->size < (size_t)(rows - 1) * row_stride + (size_t)cols * 2 ||
+        out->size < (size_t)rows * cols * 4)
+        return -1;
+    if (fc_ctx_enter(ctx) != 0)
+        return -1;
+    int stride = row_stride / 2;
+    long long n = (long long)rows * cols;
+    unsigned int blocks = (unsigned int)((n + 255) / 256);
+    void *args[] = { &w->dptr, &out->dptr, &rows, &cols, &stride };
+    CUresult err = fcw_cuLaunchKernel(ctx->kern_widen_bf16, blocks, 1, 1, 256, 1, 1, 0, ctx->stream,
+                                      args, NULL);
+    fc_ctx_leave();
+    if (err != CUDA_SUCCESS) {
+        fprintf(stderr, "[fc_cuda] widen_bf16: cuLaunchKernel failed: %d\n", err);
+        return -1;
+    }
+    return 0;
 }
 
 void fc_rms_norm_ctx(fc_cuda_ctx *ctx, fc_buffer *x, fc_buffer *weight,
