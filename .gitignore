@@ -102,6 +102,8 @@ cuda/tests/test_vocoder_ops
 cuda/tests/test_vocoder_seq
 cuda/tests/test_vocoder_aux
 cuda/tests/test_vocoder_aux_ref
+cuda/tests/test_rife_ref
+cuda/tests/test_rife_ops
 cuda/tests/test_topk_logits
 cuda/tests/test_ple_engram
 cuda/tests/test_qsa_prefill
