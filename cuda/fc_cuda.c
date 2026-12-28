@@ -478,6 +478,7 @@ struct fc_cuda_ctx {
     CUmodule   mod_da;      /* dit_audio.ptx (fc_cuda_dit_audio.c) */
     CUmodule   mod_voc;     /* vocoder_ops.ptx (fc_cuda_vocoder.c) */
     CUmodule   mod_rife;    /* rife_ops.ptx (fc_cuda_rife.c) */
+    CUmodule   mod_rows;    /* matvec_rows.ptx (fc_cuda_rows.c) */
 
     /* Kernel function handles (resolved from this context's modules) */
     CUfunction kern_add;
@@ -734,6 +735,8 @@ struct fc_cuda_ctx {
     CUfunction kern_rife_resize, kern_rife_warp, kern_rife_bias_leaky, kern_rife_resconv;
     CUfunction kern_rife_col2im, kern_rife_shuffle, kern_rife_blend, kern_rife_fill;
     CUfunction kern_rife_from_rgb8, kern_rife_to_rgb8;
+    /* Warp-per-row dense matvecs (matvec_rows.ptx, fc_cuda_rows.c); NULL on an older PTX header. */
+    CUfunction kern_matvec_f32_wr, kern_matvec_f16_wr, kern_matvec_bf16_wr;
 
     /* Lazily-allocated device scratch for fc_topk_logits_slots_ctx: the
      * fast path's chunk maxima and candidates, the fallback tree's two
@@ -1063,6 +1066,7 @@ static void fc_dit_load_kernels(fc_cuda_ctx *ctx);       /* fc_cuda_dit.c */
 static void fc_dit_audio_load_kernels(fc_cuda_ctx *ctx);   /* fc_cuda_dit_audio.c */
 static void fc_vocoder_load_kernels(fc_cuda_ctx *ctx);   /* fc_cuda_vocoder.c */
 static void fc_rife_load_kernels(fc_cuda_ctx *ctx);      /* fc_cuda_rife.c */
+static void fc_rows_load_kernels(fc_cuda_ctx *ctx);      /* fc_cuda_rows.c */
 
 static void fc_ctx_load_kernels(fc_cuda_ctx *ctx)
 {
@@ -1071,6 +1075,7 @@ static void fc_ctx_load_kernels(fc_cuda_ctx *ctx)
     fc_dit_audio_load_kernels(ctx);
     fc_vocoder_load_kernels(ctx);
     fc_rife_load_kernels(ctx);
+    fc_rows_load_kernels(ctx);
     {
         const char *elem_names[] = { "fc_add", "fc_mul", "fc_silu" };
         CUfunction *elem_funcs[] = {
@@ -1741,6 +1746,7 @@ void fc_cuda_ctx_free(fc_cuda_ctx *ctx)
     if (ctx->mod_da   && p_cuModuleUnload) p_cuModuleUnload(ctx->mod_da);
     if (ctx->mod_voc  && p_cuModuleUnload) p_cuModuleUnload(ctx->mod_voc);
     if (ctx->mod_rife && p_cuModuleUnload) p_cuModuleUnload(ctx->mod_rife);
+    if (ctx->mod_rows && p_cuModuleUnload) p_cuModuleUnload(ctx->mod_rows);
 
     if (ctx->topk_scratch && p_cuMemFree)
         p_cuMemFree(ctx->topk_scratch);
@@ -9267,3 +9273,4 @@ int fc_qsa_attn_decode_kvt_ctx(fc_cuda_ctx *ctx, fc_buffer *q, fc_buffer *z,
 #include "cuda/fc_cuda_dit_audio.c"
 #include "cuda/fc_cuda_vocoder.c"
 #include "cuda/fc_cuda_rife.c"
+#include "cuda/fc_cuda_rows.c"
