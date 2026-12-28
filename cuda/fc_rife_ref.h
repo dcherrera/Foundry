@@ -1,5 +1,13 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
 /* Copyright (C) 2026 David (Corey) Herrera */
+/**
+ * @file   fc_rife_ref.h
+ * @brief  C references of the frame-interpolation kernels (cuda_kernels/rife_ops.cu).
+ *
+ * @status None
+ * @issues None
+ * @todo   None
+ */
 /*
  * fc_rife_ref.h — C references of the frame-interpolation kernels (cuda_kernels/rife_ops.cu)
  *

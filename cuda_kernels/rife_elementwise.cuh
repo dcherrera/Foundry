@@ -1,5 +1,13 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
 /* Copyright (C) 2026 David (Corey) Herrera */
+/**
+ * @file   rife_elementwise.cuh
+ * @brief  The per-element kernels of frame interpolation (rife_ops.cu).
+ *
+ * @status None
+ * @issues None
+ * @todo   None
+ */
 /*
  * rife_elementwise.cuh — the per-element kernels of frame interpolation (rife_ops.cu) around
  * its conv GEMMs. Images are fp32 [C][H][W] (channel-first, batch 1); LeakyReLU slope 0.2.

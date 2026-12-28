@@ -1,5 +1,13 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
 /* Copyright (C) 2026 David (Corey) Herrera */
+/**
+ * @file   rife_ops.cu
+ * @brief  Kernels for frame interpolation (an IFNet-style flow network).
+ *
+ * @status None
+ * @issues None
+ * @todo   None
+ */
 /*
  * rife_ops.cu — kernels for frame interpolation (an IFNet-style flow network): bilinear resize,
  * backward warp with border padding, ConvTranspose 4x4 s2 col2im, PixelShuffle(2), the conv

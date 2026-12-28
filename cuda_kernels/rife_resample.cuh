@@ -1,5 +1,13 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
 /* Copyright (C) 2026 David (Corey) Herrera */
+/**
+ * @file   rife_resample.cuh
+ * @brief  The two resampling kernels of frame interpolation (rife_ops.cu).
+ *
+ * @status None
+ * @issues None
+ * @todo   None
+ */
 /*
  * rife_resample.cuh — the two resampling kernels of frame interpolation (rife_ops.cu):
  * bilinear resize and the backward warp with border padding. Images are fp32 [C][H][W]

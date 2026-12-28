@@ -1,5 +1,13 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
 /* Copyright (C) 2026 David (Corey) Herrera */
+/**
+ * @file   rife_math.h
+ * @brief  The deterministic sigmoid of the frame-interpolation blend (rife_ops.cu).
+ *
+ * @status None
+ * @issues None
+ * @todo   None
+ */
 /*
  * rife_math.h — the deterministic sigmoid of the frame-interpolation blend (rife_ops.cu) and
  * its C reference (cuda/fc_rife_ref.c)

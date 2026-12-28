@@ -1,5 +1,13 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
 /* Copyright (C) 2026 David (Corey) Herrera */
+/**
+ * @file   fc_cuda_rife.c
+ * @brief  Launches for the frame-interpolation kernels (fc_cuda_rife.h).
+ *
+ * @status None
+ * @issues None
+ * @todo   None
+ */
 /*
  * fc_cuda_rife.c — launches for the frame-interpolation kernels (fc_cuda_rife.h). Included at
  * the end of fc_cuda.c: it uses the context struct, fc_ctx_enter / fc_ctx_leave and the driver
