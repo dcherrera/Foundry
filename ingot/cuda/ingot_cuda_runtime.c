@@ -28,6 +28,7 @@ struct ingot_cuda_runtime {
     CUcontext ctx;
     CUmodule module;
     CUfunction plain, delta, match, combine, q8; /* q8: NULL in kernels built before it */
+    CUfunction walk;                             /* NULL in kernels built before it */
     CUevent start, stop;
 };
 
@@ -76,6 +77,8 @@ static int load_module(ingot_cuda_runtime *rt, const char *ptx_path) {
         rc = check(cuModuleGetFunction(&rt->combine, rt->module, "ingot_cuda_combine"), "combine");
     if (!rc && cuModuleGetFunction(&rt->q8, rt->module, "ingot_cuda_q8") != CUDA_SUCCESS)
         rt->q8 = NULL;
+    if (!rc && cuModuleGetFunction(&rt->walk, rt->module, "ingot_cuda_match_walk") != CUDA_SUCCESS)
+        rt->walk = NULL;
     return rc;
 }
 
@@ -224,5 +227,27 @@ int ingot_cuda_launch(ingot_cuda_runtime *rt, const ingot_cuda_image *img,
     if (!rc && elapsed_ms)
         rc = check(cuEventElapsedTime(elapsed_ms, rt->start, rt->stop), "elapsed");
     ingot_cuda_free(rt, params);
+    return rc;
+}
+
+int ingot_cuda_walk_launch(ingot_cuda_runtime *rt, uint64_t walk, uint64_t item_count,
+                           uint32_t max_blocks, float *elapsed_ms) {
+    if (!rt->walk)
+        return -INGOT_EUNSUPPORTED;
+    CUdeviceptr arg = (CUdeviceptr)walk;
+    void *args[] = {&arg};
+    uint64_t want = (item_count + MATCH_BLOCKS_PER_GROUP - 1) / MATCH_BLOCKS_PER_GROUP;
+    unsigned grid = (unsigned)(want < max_blocks ? want : max_blocks);
+    int rc = check(cuEventRecord(rt->start, NULL), "event");
+    if (!rc)
+        rc = check(cuLaunchKernel(rt->walk, grid ? grid : 1, 1, 1, THREADS, 1, 1, 0, NULL, args,
+                                  NULL),
+                   "walk launch");
+    if (!rc)
+        rc = check(cuEventRecord(rt->stop, NULL), "event");
+    if (!rc)
+        rc = check(cuEventSynchronize(rt->stop), "synchronize");
+    if (!rc && elapsed_ms)
+        rc = check(cuEventElapsedTime(elapsed_ms, rt->start, rt->stop), "elapsed");
     return rc;
 }

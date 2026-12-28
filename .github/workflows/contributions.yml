@@ -1,6 +1,6 @@
 name: contributions
 
-# DCO sign-off + CLA roster check on every pull request.
+# DCO sign-off + CLA roster check on every pull request; ingot/ stays frozen.
 # The same scripts run locally: scripts/check-dco.sh, scripts/check-cla.sh
 #
 # Path note: Gitea/Forgejo Actions read .gitea/workflows first and fall back to
@@ -41,3 +41,8 @@ jobs:
         env:
           BASE: ${{ github.event.pull_request.base.ref }}
         run: ./scripts/check-headers.sh "origin/$BASE..HEAD"
+
+      - name: Frozen ingot/ (Ingot lives in third_party/ingot)
+        env:
+          BASE: ${{ github.event.pull_request.base.ref }}
+        run: ./tools/ingot_frozen_check.sh "origin/$BASE"

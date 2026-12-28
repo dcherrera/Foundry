@@ -261,10 +261,27 @@ INGOT_CUDA_FN uint32_t ingot_cuda_table_find(const uint8_t *table, uint32_t slot
     const uint16_t *coarse = (const uint16_t *)table;
     const unsigned long long *entry =
         (const unsigned long long *)(table + INGOT_CUDA_TABLE_HEADER);
-    uint32_t r = INGOT_CUDA_LOAD(coarse + (slot >> INGOT_CUDA_COARSE_SHIFT));
-    unsigned long long e = INGOT_CUDA_LOAD(entry + r);
-    while (slot - (uint32_t)(e & 0xFFFFu) > (uint32_t)((e >> 16) & 0xFFFFu))
-        e = INGOT_CUDA_LOAD(entry + ++r);
+    const uint32_t cell = slot >> INGOT_CUDA_COARSE_SHIFT;
+    uint32_t r = INGOT_CUDA_LOAD(coarse + cell);
+    unsigned long long e;
+    if (cell + 1 < INGOT_CUDA_COARSE_CELLS) {
+        /* The symbol lies in ranks [r, hi] (hi: the next cell's first symbol). Binary search
+         * for the last entry starting at or before slot: a flat table's cell spans dozens of
+         * symbols, and each step of a forward scan is a dependent load. */
+        uint32_t hi = INGOT_CUDA_LOAD(coarse + cell + 1);
+        while (r < hi) {
+            const uint32_t mid = (r + hi + 1) >> 1;
+            if ((uint32_t)(INGOT_CUDA_LOAD(entry + mid) & 0xFFFFu) <= slot)
+                r = mid;
+            else
+                hi = mid - 1;
+        }
+        e = INGOT_CUDA_LOAD(entry + r);
+    } else {
+        e = INGOT_CUDA_LOAD(entry + r);
+        while (slot - (uint32_t)(e & 0xFFFFu) > (uint32_t)((e >> 16) & 0xFFFFu))
+            e = INGOT_CUDA_LOAD(entry + ++r);
+    }
     *start = (uint32_t)(e & 0xFFFFu);
     *freq = (uint32_t)((e >> 16) & 0xFFFFu) + 1u;
     return (uint32_t)(e >> 32);

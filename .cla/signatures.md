@@ -26,6 +26,14 @@ you commit under more than one address, list each on its own `git-email:` line.
   date: 2026-08-11
   agreement: ICLA v1.0
   statement: I have read the Foundry ICLA and I agree to it.
+
+- name: Ahraz Arifuddin
+  git-email: shahid@askaconsult.com
+  forge-username: ahrazzle
+  commit-name: Ahraz Arifuddin
+  date: 2026-12-16
+  agreement: ICLA v1.0
+  statement: I have read the Foundry ICLA and I agree to it.
 ```
 
 <!-- Add your entry above this line, following the format exactly. -->

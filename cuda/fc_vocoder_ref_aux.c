@@ -39,6 +39,8 @@ float fc_ref_act1(float v, int act, float param)
     case FC_VA_GELU_TANH: return fc_vm_gelu_tanhf(v);
     case FC_VA_EXP: return fc_em_expf(v);
     case FC_VA_SIN: return (float)fc_vm_sin((double)v);
+    case FC_VA_SILU: return v * fc_vm_sigmoidf(v);
+    case FC_VA_CLAMP: return v > param ? param : v < -param ? -param : v;
     default: return v;
     }
 }

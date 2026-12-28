@@ -44,6 +44,8 @@ typedef struct {
 #define FC_VA_GELU_TANH 7    /* PyTorch approximate = "tanh" */
 #define FC_VA_EXP 8
 #define FC_VA_SIN 9
+#define FC_VA_SILU 10        /* x sigmoid(x) */
+#define FC_VA_CLAMP 11       /* clamp to [-param, param] */
 
 /* Snake over a [C][T] view: element (c, t) of batch b at x[b*sb + c*sc + t*st] (channel-first
  * [B][C][T]: sb = C*T, sc = T, st = 1; time-major [T][C] with row stride ld: sc = 1, st = ld).

@@ -62,7 +62,7 @@ Pure C implementation of essential ML tools for training large language models o
 | **potluck** | RWKV-7 LoRA training pieces (loader, Q8_0 base, data, batching) | — |
 | **hdc** | Hyperdimensional computing (binary hypervectors) | [hdc/README.md](../hdc/README.md) |
 | **hybridmem** | Disk-backed K/V memory tier, indexed with hdc | [hybridmem/README.md](../hybridmem/README.md) |
-| **ingot** | Lossless model file compression | [ingot/README.md](../ingot/README.md) |
+| **ingot** | Lossless model file compression (submodule `third_party/ingot`; `ingot/` is the frozen record) | [dcherrera/Ingot](https://github.com/dcherrera/Ingot) |
 | **dedup**, **retrieval** | Interfaces only (header + README), not implemented | [dedup](../dedup/README.md), [retrieval](../retrieval/README.md) |
 
 ### CLI Tools
@@ -134,7 +134,7 @@ foundry/
 ├── rwkvx/           # RWKV-X / RFA hybrid models
 ├── potluck/         # RWKV-7 LoRA training pieces
 ├── hdc/ hybridmem/  # Hypervectors, disk-backed K/V memory
-├── ingot/           # Lossless model file compression (own Makefile)
+├── ingot/           # Frozen record of Ingot (now third_party/ingot, dcherrera/Ingot)
 ├── pth/ convert/    # .pth reader, safetensors converter
 ├── threadpool/      # pthread parallel_for
 ├── cuda/ cuda_kernels/  # CUDA backend (host + kernels)

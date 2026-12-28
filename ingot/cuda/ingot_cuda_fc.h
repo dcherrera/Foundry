@@ -28,6 +28,7 @@
 
 #include "cuda/fc_cuda.h"
 #include "ingot/container/ingot_format.h"
+#include "ingot/container/ingot_reader.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -154,6 +155,47 @@ uint32_t ingot_fc_experts_bad_blocks(ingot_fc_experts *x);
 uint64_t ingot_fc_experts_device_bytes(const ingot_fc_experts *x);
 
 void ingot_fc_experts_free(ingot_fc_experts *x);
+
+/* ---- Match tensors at load: walks with a resident partner pool ---------------------------- */
+
+/** A coded file's match (mode 7) entries decoded on one die for a loader. Opaque. */
+typedef struct ingot_fc_match ingot_fc_match;
+
+/**
+ * Plan the file's match entries (their side streams: which rows of which tensors each reads),
+ * grouped into batches of payload-order runs of one layer.
+ * @return 0, -INGOT_EUNSUPPORTED (external refs, a predict entry or a non-BF16 source: decode on
+ *         the CPU), -INGOT_EFORMAT or -INGOT_ENOMEM
+ *
+ * Thread-safe: no (the die's owner)   Reentrant: yes   Signal-safe: no
+ */
+int ingot_fc_match_open(ingot_fc *k, const ingot_reader *r, ingot_fc_match **out);
+
+/**
+ * Entry i's decoded bytes into dst (its source_size). The first request in a batch decodes, in
+ * payload order, every batch up to and including entry i's, each in one walk launch; a decoded
+ * entry stays on the die until it is requested; afterwards only the rows later batches read
+ * stay, in a compact per-tensor buffer, until their last reader's batch is decoded. The caller
+ * checks the hash.
+ * @return 0, -INGOT_EUNSUPPORTED (not a match entry), -INGOT_ENOMEM (no room on the die: decode
+ *         it on the CPU), -INGOT_ECORRUPT (a block failed its checks or a wait gave up),
+ *         -INGOT_EINVAL or -INGOT_EIO
+ *
+ * Thread-safe: no (the die's owner)   Reentrant: yes   Signal-safe: no
+ */
+int ingot_fc_match_to_host(ingot_fc_match *m, size_t i, uint8_t *dst);
+
+/** What the match lane did: batches (one walk launch each), gather launches, times, memory. */
+typedef struct {
+    uint64_t tensors, weights, walks, gathers;
+    double build_s, put_s, kernel_s, gather_s, get_s;
+    uint64_t pool_peak, held_peak; /* compact rows; everything the lane holds on the die */
+} ingot_fc_match_stats;
+
+void ingot_fc_match_get_stats(const ingot_fc_match *m, ingot_fc_match_stats *out);
+
+/** Free everything the lane holds on the die (NULL is a no-op). */
+void ingot_fc_match_close(ingot_fc_match *m);
 
 #ifdef __cplusplus
 }

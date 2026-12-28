@@ -78,6 +78,18 @@ int ingot_cuda_image_upload(ingot_cuda_runtime *rt, const ingot_cuda_image *img,
 int ingot_cuda_launch(ingot_cuda_runtime *rt, const ingot_cuda_image *img,
                       const ingot_cuda_params *p, float *elapsed_ms);
 
+/**
+ * Run a walk (ingot_cuda_walk.h) already on the device at `walk` (its counter zeroed): one
+ * launch of min(ceil(item_count / 8), max_blocks) blocks of 128 threads, half-warps taking
+ * items until none are left. Returns after the launch finished; *elapsed_ms (optional) from
+ * events. Blocks are checked by the caller (each params' status; INGOT_CUDA_BAD_WAIT = a wait
+ * gave up).
+ * @return 0, -INGOT_EUNSUPPORTED (kernels built before the walk) or -INGOT_EIO
+ * Thread-safe: no (one caller per runtime)   Reentrant: yes   Signal-safe: no
+ */
+int ingot_cuda_walk_launch(ingot_cuda_runtime *rt, uint64_t walk, uint64_t item_count,
+                           uint32_t max_blocks, float *elapsed_ms);
+
 #ifdef __cplusplus
 }
 #endif

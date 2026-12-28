@@ -128,6 +128,12 @@ const ingot_entry *ingot_reader_entry(const ingot_reader *r, size_t i) {
     return (r && i < r->header.entry_count) ? &r->entries[i] : NULL;
 }
 
+size_t ingot_reader_ref_count(const ingot_reader *r) { return r ? r->tail.ref_count : 0; }
+
+const ingot_entry *ingot_reader_ref(const ingot_reader *r, size_t k) {
+    return (r && k < r->tail.ref_count) ? &r->tail.refs[k] : NULL;
+}
+
 const uint8_t *ingot_reader_payload(const ingot_reader *r, size_t i, uint64_t *size) {
     const ingot_entry *e = ingot_reader_entry(r, i);
     if (!e)

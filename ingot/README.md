@@ -1,5 +1,7 @@
 # ingot — exact model file compression
 
+> **Frozen at 0a4f6099.** Ingot continues at https://github.com/dcherrera/Ingot.
+
 Makes the model files people download smaller, **losslessly**: decoding gives back the exact
 original file (same sha256).
 
