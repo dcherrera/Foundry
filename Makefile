@@ -673,7 +673,7 @@ endif
 ifdef USE_CUDA
 cuda: cuda/fc_cuda.o
 
-cuda/fc_cuda.o: cuda/fc_cuda.c cuda/fc_cuda.h cuda/fc_cuda_ptx.h cuda/fc_megak.c cuda/fc_megak.h cuda/fc_cuda_encoder.c cuda/fc_cuda_encoder.h cuda_kernels/fc_udiv.h cuda/fc_cuda_dit_audio.c cuda/fc_cuda_dit_audio.h cuda/fc_conv1d_len.h cuda_kernels/megak_abi.h cuda_kernels/megak_reg.h cuda/fc_cuda_vocoder.c cuda/fc_cuda_vocoder_seq.c cuda/fc_cuda_vocoder.h cuda_kernels/vocoder_shapes.h cuda/fc_cuda_vocoder_aux.c cuda/fc_cuda_vocoder_codec.c cuda/fc_cuda_dit.c cuda/fc_cuda_dit.h cuda/fc_attn_bidir.h cuda/fc_cuda_rife.c cuda/fc_cuda_rife.h
+cuda/fc_cuda.o: cuda/fc_cuda.c cuda/fc_cuda.h cuda/fc_cuda_ptx.h cuda/fc_megak.c cuda/fc_megak.h cuda/fc_cuda_encoder.c cuda/fc_cuda_encoder.h cuda_kernels/fc_udiv.h cuda/fc_cuda_dit_audio.c cuda/fc_cuda_dit_audio.h cuda/fc_conv1d_len.h cuda_kernels/megak_abi.h cuda_kernels/megak_reg.h cuda/fc_cuda_vocoder.c cuda/fc_cuda_vocoder_seq.c cuda/fc_cuda_vocoder.h cuda_kernels/vocoder_shapes.h cuda/fc_cuda_vocoder_aux.c cuda/fc_cuda_vocoder_codec.c cuda/fc_cuda_dit.c cuda/fc_cuda_dit.h cuda/fc_attn_bidir.h cuda/fc_cuda_rife.c cuda/fc_cuda_rife.h cuda/fc_cuda_rows.c cuda/fc_cuda_rows.h
 	$(CC) $(CFLAGS) -c $< -o $@
 
 test-cuda: cuda/tests/test_cuda
@@ -797,6 +797,13 @@ test-widen-bf16: cuda/tests/test_widen_bf16
 
 cuda/tests/test_widen_bf16: cuda/tests/test_widen_bf16.c cuda/fc_cuda.c cuda/fc_cuda.h cuda/fc_cuda_ptx.h
 	$(CC) $(CFLAGS) -o $@ cuda/tests/test_widen_bf16.c cuda/fc_cuda.c -lm -ldl
+
+# Dense matvecs with one warp per row vs a double reference, timed against the block-per-row ones.
+test-matvec-rows: cuda/tests/test_matvec_rows
+	./cuda/tests/test_matvec_rows
+
+cuda/tests/test_matvec_rows: cuda/tests/test_matvec_rows.c cuda/fc_cuda.c cuda/fc_cuda.h cuda/fc_cuda_ptx.h cuda/fc_cuda_rows.c cuda/fc_cuda_rows.h
+	$(CC) $(CFLAGS) -fno-fast-math -o $@ cuda/tests/test_matvec_rows.c cuda/fc_cuda.c -lm -ldl
 
 # Two-die exchange ordered by device counters, direct and in a two-die graph (TP gathers).
 test-call-census: cuda/tests/test_call_census
@@ -1408,4 +1415,4 @@ compare-test: bin/compare_helper
 compare-test-quick: bin/compare_helper
 	cd tensor/testing_suite && python3 run_all.py --quick
 
-.PHONY: bench-dispatch all clean test test-progress test-tensor test-tokenizer test-safetensors test-lora test-data test-byte-data test-quantization test-export test-attention test-turboquant validate-turboquant test-distributed test-eval test-optim test-hdc test-hybridmem test-threadpool test-rwkvx test-rfa-train test-rfa-parallel test-barswap test-pth test-swarm test-metal test-cuda test-cuda-multi test-tt test-ingot submodule-check ingot-shadow-check ingot-fc ingot-fc-gpu test-encoder-math test-udiv test-encoder-ref test-audio-encoder test-attn-flash-hd test-dit-audio-ref test-dit-audio vram-persist compute-persist xcard-persist roundrobin-persist gpu-switch-probe worker-switch gpu-owner examples train bench-hybridmem rwkvx-generate rfa-generate rfa-train rfa-lora-merge quantize-model pth-convert swarm swarm-bin compare-helper compare-test compare-test-quick $(MODULES) test-vocoder-math test-vocoder-ref test-vocoder-ops test-vocoder-aux-ref test-vocoder-codec-ref test-dit-ref test-dit-ops test-rife-ref test-rife-ops
+.PHONY: bench-dispatch all clean test test-progress test-tensor test-tokenizer test-safetensors test-lora test-data test-byte-data test-quantization test-export test-attention test-turboquant validate-turboquant test-distributed test-eval test-optim test-hdc test-hybridmem test-threadpool test-rwkvx test-rfa-train test-rfa-parallel test-barswap test-pth test-swarm test-metal test-cuda test-cuda-multi test-tt test-ingot submodule-check ingot-shadow-check ingot-fc ingot-fc-gpu test-encoder-math test-udiv test-encoder-ref test-audio-encoder test-attn-flash-hd test-dit-audio-ref test-dit-audio vram-persist compute-persist xcard-persist roundrobin-persist gpu-switch-probe worker-switch gpu-owner examples train bench-hybridmem rwkvx-generate rfa-generate rfa-train rfa-lora-merge quantize-model pth-convert swarm swarm-bin compare-helper compare-test compare-test-quick $(MODULES) test-vocoder-math test-vocoder-ref test-vocoder-ops test-vocoder-aux-ref test-vocoder-codec-ref test-dit-ref test-dit-ops test-rife-ref test-rife-ops test-matvec-rows
