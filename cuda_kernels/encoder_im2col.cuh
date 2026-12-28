@@ -18,32 +18,37 @@
  * taps are 0 (bottom / right padding falls out of that). Then conv = col x W^T (one GEMM,
  * rows = positions, cols = channels). A copy: bit-exact by construction. One thread per col
  * element. The audio stem's 3x3 stride-2 pad-1 conv is stride 2, pads 1, the whole grid.
+ *
+ * Index math is 32-bit: one launch covers rows [n0, n0 + total / K) with total < 2^31 (the
+ * launcher splits larger calls and points col at row n0), and the divisions by K, per_b =
+ * n_ho * wo_n and inner (wo_n for order 0, n_ho for order 1) are fc_udiv multiply-highs with
+ * the launcher's (m, s). sm_37 has no integer divider: the size_t divisions this replaced left
+ * the kernel integer-bound (RIFE at 1024x576: 43 ms of a 91 ms frame on one K80 die).
  */
 
-__global__ void fc_im2col_3x3(const float *x, float *col, int B, int C, int H, int W, int sb,
-                              int sc, int sh, int sw, int order, int stride, int pad_t,
-                              int pad_l, int ho0, int n_ho, int wo_n)
+#include "fc_udiv.h"
+
+__global__ void fc_im2col_3x3(const float *__restrict__ x, float *__restrict__ col, int C, int H,
+                              int W, int sb, int sc, int sh, int sw, int order, int stride,
+                              int pad_t, int pad_l, int ho0, unsigned n0, unsigned total,
+                              unsigned K, unsigned mK, unsigned sK, unsigned per_b, unsigned mP,
+                              unsigned sP, unsigned inner, unsigned mI, unsigned sI)
 {
-    size_t K = (size_t)C * 9;
-    size_t total = (size_t)B * n_ho * wo_n * K;
-    size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    unsigned idx = blockIdx.x * blockDim.x + threadIdx.x;
     if (idx >= total)
         return;
-    size_t n = idx / K;
-    int k = (int)(idx - n * K);
-    int c = k / 9, kk = k - c * 9;
+    unsigned q = fc_udiv(idx, mK, sK);
+    unsigned k = idx - q * K;
+#if FC_ENC_RED == 9
+    unsigned n = q;   /* red: the chunk's first row dropped */
+#else
+    unsigned n = n0 + q;
+#endif
+    unsigned b = fc_udiv(n, mP, sP), rem = n - b * per_b;
+    unsigned a = fc_udiv(rem, mI, sI), r = rem - a * inner;
+    int ho = (int)(order == 0 ? a : r) + ho0, wo = (int)(order == 0 ? r : a);
+    int c = (int)(k / 9u), kk = (int)(k - (unsigned)c * 9u);
     int kh = kk / 3, kw = kk - kh * 3;
-    int per_b = n_ho * wo_n;
-    int b = (int)(n / (size_t)per_b), rem = (int)(n - (size_t)b * per_b);
-    int ho, wo;
-    if (order == 0) {
-        ho = rem / wo_n;
-        wo = rem - ho * wo_n;
-    } else {
-        wo = rem / n_ho;
-        ho = rem - wo * n_ho;
-    }
-    ho += ho0;
 #if FC_ENC_RED == 3
     int h = stride * ho + kh, w = stride * wo + kw;   /* red: padding offset dropped */
 #else
@@ -51,6 +56,6 @@ __global__ void fc_im2col_3x3(const float *x, float *col, int B, int C, int H, i
 #endif
     float v = 0.0f;
     if (h >= 0 && h < H && w >= 0 && w < W)
-        v = x[(size_t)b * sb + (size_t)c * sc + (size_t)h * sh + (size_t)w * sw];
+        v = __ldg(x + ((size_t)b * sb + (size_t)c * sc + (size_t)h * sh + (size_t)w * sw));
     col[idx] = v;
 }

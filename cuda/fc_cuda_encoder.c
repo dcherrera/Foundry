@@ -10,6 +10,8 @@
  * fc_ctx_enter / fc_ctx_leave and the driver / cuBLAS function table there.
  */
 
+#include "cuda_kernels/fc_udiv.h"
+
 #define FC_ENC_LN_THREADS 256   /* encoder_layer_norm.cuh FC_LN_THREADS */
 #define FC_ENC_AW_THREADS 128   /* encoder_attn_window.cuh FC_AW_THREADS */
 #define FC_ENC_AW_HEAD_DIM 64   /* encoder_attn_window.cuh FC_AW_HEAD_DIM */
@@ -123,22 +125,51 @@ int fc_bias_gelu_erf_nx_ctx(fc_cuda_ctx *ctx, fc_buffer *x, fc_buffer *bias, int
                                   x, bias, rows, cols, bias_rows);
 }
 
-/* One im2col launch over output rows [ho0, ho0 + n_ho) of an ho_n x wo_n grid. */
+/* Largest col elements per im2col launch: the kernel's 32-bit index (fc_udiv takes n < 2^31). */
+static size_t fc_enc_im2col_chunk = FC_UDIV_MAX - FC_ENC_EW_THREADS;
+
+size_t fc_im2col_chunk_elems_set(size_t elems)
+{
+    size_t prev = fc_enc_im2col_chunk;
+    fc_enc_im2col_chunk = elems && elems < FC_UDIV_MAX - FC_ENC_EW_THREADS
+                              ? elems
+                              : FC_UDIV_MAX - FC_ENC_EW_THREADS;
+    return prev;
+}
+
+/* im2col over output rows [ho0, ho0 + n_ho) of an ho_n x wo_n grid: one launch per chunk of
+ * whole col rows, col pointed at the chunk's first row. */
 static int fc_encoder_im2col_launch(fc_cuda_ctx *ctx, fc_buffer *x, fc_buffer *col,
                                     const fc_im2col_shape *s, int stride, int pad_t, int pad_l,
                                     int ho0, int n_ho, int wo_n, const char *what)
 {
-    size_t total = (size_t)s->B * n_ho * wo_n * (size_t)s->C * 9;
+    size_t rows = (size_t)s->B * n_ho * wo_n, K = (size_t)s->C * 9;
     size_t last = (size_t)(s->B - 1) * s->sb + (size_t)(s->C - 1) * s->sc +
                   (size_t)(s->H - 1) * s->sh + (size_t)(s->W - 1) * s->sw;
-    if (col->size < total * 4 || x->size < (last + 1) * 4 || total > 0xFFFFFFFFull * 256)
+    if (rows > FC_UDIV_MAX || K > fc_enc_im2col_chunk || col->size < rows * K * 4 ||
+        x->size < (last + 1) * 4)
         return fc_encoder_refuse(what);
-    int B = s->B, C = s->C, H = s->H, W = s->W, sb = s->sb, sc = s->sc, sh = s->sh, sw = s->sw;
+    int C = s->C, H = s->H, W = s->W, sb = s->sb, sc = s->sc, sh = s->sh, sw = s->sw;
     int order = s->order;
-    void *args[] = { &x->dptr, &col->dptr, &B, &C, &H, &W, &sb, &sc, &sh, &sw, &order,
-                     &stride, &pad_t, &pad_l, &ho0, &n_ho, &wo_n };
-    return fc_encoder_launch(ctx, ctx->kern_enc_im2col, what, fc_encoder_blocks(total), 1,
-                             FC_ENC_EW_THREADS, args);
+    unsigned Ku = (unsigned)K, per_b = (unsigned)n_ho * (unsigned)wo_n;
+    unsigned inner = (unsigned)(order == 0 ? wo_n : n_ho);
+    unsigned mK, sK, mP, sP, mI, sI;
+    fc_udiv_init(Ku, &mK, &sK);
+    fc_udiv_init(per_b, &mP, &sP);
+    fc_udiv_init(inner, &mI, &sI);
+    size_t step = fc_enc_im2col_chunk / K;
+    for (size_t r0 = 0; r0 < rows; r0 += step) {
+        size_t nr = rows - r0 < step ? rows - r0 : step;
+        unsigned n0 = (unsigned)r0, total = (unsigned)(nr * K);
+        CUdeviceptr cp = col->dptr + (CUdeviceptr)(r0 * K * 4);
+        void *args[] = { &x->dptr, &cp, &C, &H, &W, &sb, &sc, &sh, &sw, &order, &stride,
+                         &pad_t, &pad_l, &ho0, &n0, &total, &Ku, &mK, &sK, &per_b, &mP, &sP,
+                         &inner, &mI, &sI };
+        if (fc_encoder_launch(ctx, ctx->kern_enc_im2col, what, fc_encoder_blocks(total), 1,
+                              FC_ENC_EW_THREADS, args) != 0)
+            return -1;
+    }
+    return 0;
 }
 
 static int fc_encoder_im2col_base_ok(fc_cuda_ctx *ctx, fc_buffer *x, fc_buffer *col,

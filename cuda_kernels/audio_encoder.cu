@@ -23,7 +23,8 @@
  * library erff), 3 (im2col without the pad offset), 4 (softmax through the library expf),
  * 5 (bias period ignored), 6 (attention key mask ignored), 7 (a radius
  * block's key range one short), 8 (the last butterfly level of a head-dim-128 / 512 score
- * dropped); each must fail the test (6-8: cuda/tests/test_dit_ops.c).
+ * dropped), 9 (im2col's row offset of a later launch dropped); each must fail the
+ * test (6-8: cuda/tests/test_dit_attn.c; 9: cuda/tests/test_dit_ops.c).
  */
 
 #ifndef FC_ENC_RED
