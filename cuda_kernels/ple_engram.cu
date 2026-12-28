@@ -8,7 +8,7 @@
  * Target: sm_37 (K80). PTX symbols (FC_PTX_PLE_ENGRAM in ../cuda/fc_cuda_ptx.h):
  *   fc_ple_gather_q80  one engram shard: dequantize the rows it owns of each token's
  *                      n_heads row ids into a partial [n][n_heads * head_dim] + owner mask
- *   fc_ple_gather_q80r the same from an Ingot row access table (ple_q80r.h): each owned row
+ *   fc_ple_gather_q80r the same from an Ingot row access table (Ingot's ingot_q80r.h): each owned row
  *                      decoded from its group (a warp per row, the stream in shared memory;
  *                      _rows: a thread per row, for batches), then dequantized as
  *                      fc_ple_gather_q80 does
@@ -45,7 +45,7 @@
 
 #include <cuda_fp16.h>
 
-#include "ple_q80r.h"
+#include "../third_party/ingot/ingot/cuda/ingot_q80r.h"
 
 #ifndef FC_PLE_POISON
 #define FC_PLE_POISON 0

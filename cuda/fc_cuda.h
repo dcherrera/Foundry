@@ -260,7 +260,7 @@ uint64_t fc_buffer_device_address(const fc_buffer *b);
 
 typedef struct fc_module fc_module;
 
-/* Ingot's decode kernels (ingot/cuda/ingot_cuda_kernels.cu) as embedded
+/* Ingot's decode kernels (third_party/ingot/ingot/cuda/ingot_cuda_kernels.cu) as embedded
  * PTX text for fc_module_load_ctx, or NULL when fc_cuda_ptx.h predates them. */
 const char *fc_ptx_ingot_decode(void);
 
@@ -492,6 +492,15 @@ void fc_add(fc_buffer *a, fc_buffer *b, fc_buffer *out, int n);
 /* Elementwise multiplication: out = a * b */
 void fc_mul_ctx(fc_cuda_ctx *ctx, fc_buffer *a, fc_buffer *b, fc_buffer *out, int n);
 void fc_mul(fc_buffer *a, fc_buffer *b, fc_buffer *out, int n);
+
+/* BF16 rows (GGUF type 30, row_stride in bytes, >= cols * 2) -> dense f32 [rows][cols], bit
+ * exact (the 16 bits become the f32's high half; NaN payloads kept): the f32 operand of a
+ * cuBLAS GEMM over a BF16 weight (sm_37 cuBLAS takes no BF16 input). Queued on ctx's stream.
+ * OPTIONAL PTX symbol (fc_widen_bf16 in elementwise): probe fc_widen_bf16_available_ctx. 0, or
+ * -1 (kernel absent, bad sizes, launch failed). */
+int fc_widen_bf16_available_ctx(fc_cuda_ctx *ctx);
+int fc_widen_bf16_ctx(fc_cuda_ctx *ctx, fc_buffer *w, fc_buffer *out, int rows, int cols,
+                      int row_stride);
 
 /* INT8 quantized matrix-vector product.
  * x_q: [cols] int8, w: [rows, cols] int8, w_scales: [rows] float32,
@@ -2006,7 +2015,7 @@ int fc_ple_gather_q80_ctx(fc_cuda_ctx *ctx, fc_buffer *table, fc_buffer *rows,
                           int head_dim, unsigned long long row_begin,
                           unsigned long long row_end);
 
-/* One engram shard as an Ingot mode 3 Q8_0 row access table (ingot/FORMAT.md): area = its
+/* One engram shard as an Ingot mode 3 Q8_0 row access table (Ingot FORMAT.md): area = its
  * block area (u64 offsets[blocks + 1] relative to its first block, then the blocks; the shard
  * starts at a coded block), image = ingot_q8_row_image (INGOT_Q8_ROW_IMAGE_BYTES). */
 typedef struct {

@@ -170,7 +170,7 @@ static void test_pad_upsample(void)
 static void test_refusals(void)
 {
     fc_buffer *a = upload(NULL, 4096), *b = upload(NULL, 4096);
-    ASSERT_TRUE(fc_voc_act_ctx(g_ctx, a, b, 16, FC_VA_SIN + 1, 0.0f) == -1);   /* bad act */
+    ASSERT_TRUE(fc_voc_act_ctx(g_ctx, a, b, 16, FC_VA_CLAMP + 1, 0.0f) == -1);   /* bad act */
     ASSERT_TRUE(fc_voc_act_ctx(g_ctx, a, b, 2048, FC_VA_RELU, 0.0f) == -1);    /* too long */
     ASSERT_TRUE(fc_voc_transpose_ctx(g_ctx, a, a, 1, 4, 4) == -1);             /* in place */
     ASSERT_TRUE(fc_voc_pad_reflect_ctx(g_ctx, a, b, 1, 4, 4, 0) == -1);        /* left >= T */

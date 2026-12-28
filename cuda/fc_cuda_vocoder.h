@@ -106,4 +106,24 @@ int fc_voc_pad_reflect_ctx(fc_cuda_ctx *ctx, fc_buffer *x, fc_buffer *y, int row
 int fc_voc_upsample_nearest_ctx(fc_cuda_ctx *ctx, fc_buffer *x, fc_buffer *y, int rows, int T,
                                 int factor);
 
+/* A codec transformer / speaker encoder's ops (cuda_kernels/vocoder_codec.cuh; references in
+ * cuda/fc_vocoder_ref_codec.c). */
+/* RMSNorm of each row of x [rows][dim]: y = w * (x / sqrt(mean(x^2) + eps)) (w NULL: 1). y may be x. */
+int fc_voc_rms_norm_ctx(fc_cuda_ctx *ctx, fc_buffer *x, fc_buffer *y, fc_buffer *w, int rows, int dim,
+                        float eps);
+/* NEOX RoPE in place on x [rows][heads][dim], row r at position pos0 + r; inv_freq [dim / 2] the
+ * caller's (e.g. 1 / theta^(2i / dim) in float). */
+int fc_voc_rope_neox_ctx(fc_cuda_ctx *ctx, fc_buffer *x, fc_buffer *inv_freq, int rows, int heads, int dim,
+                         int pos0);
+/* y[r] = table[ids[r]] (accumulate: +=); ids int32 [rows] on the device, each < table_rows. */
+int fc_voc_gather_rows_ctx(fc_cuda_ctx *ctx, fc_buffer *table, int table_rows, fc_buffer *ids, fc_buffer *y,
+                           int rows, int dim, int accumulate);
+/* y[b][c][t] = x * scale[c] + shift[c] (NULL: 1 / 0). y may be x. */
+int fc_voc_channel_affine_ctx(fc_cuda_ctx *ctx, fc_buffer *x, fc_buffer *y, fc_buffer *scale, fc_buffer *shift,
+                              int B, int C, int T);
+/* Softmax attention with an additive bias [heads][t_q][t_k] (NULL: none; -1e30 masks a key): q [t_q][heads *
+ * dim], k / v [t_k][heads * dim], out [t_q][heads * dim] (not aliasing q / k / v). t_k <= 2048, dim <= 128. */
+int fc_voc_attn_bias_ctx(fc_cuda_ctx *ctx, fc_buffer *q, fc_buffer *k, fc_buffer *v, fc_buffer *bias,
+                         fc_buffer *out, int heads, int t_q, int t_k, int dim, float scale);
+
 #endif /* FC_CUDA_VOCODER_H */

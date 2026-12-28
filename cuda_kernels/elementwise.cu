@@ -47,6 +47,18 @@ __global__ void fc_silu(const float *x, float *out, int n) {
     }
 }
 
+/* BF16 rows -> dense f32: out[r * cols + c] = the f32 whose high half is w[r * stride + c]
+ * (stride in elements). Exact: the bit pattern is shifted, never rounded or canonicalized
+ * (NaN payloads kept). For a GEMM over a BF16 weight (sm_37 cuBLAS has no BF16 input). */
+__global__ void fc_widen_bf16(const unsigned short *w, unsigned int *out, int rows, int cols,
+                              int stride) {
+    long long idx = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx < (long long)rows * cols) {
+        long long r = idx / cols, c = idx - r * cols;
+        out[idx] = (unsigned int)w[r * stride + c] << 16;
+    }
+}
+
 /* Strided 2-D copy in 16-byte units: row r's width16 units from src + r * src_pitch16
  * to dst + r * dst_pitch16 (grid.y = rows). Runs on the die that owns dst; src may be
  * a peer die's memory (unified addressing, peer access enabled), so a cross-die copy
