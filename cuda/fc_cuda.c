@@ -520,6 +520,7 @@ struct fc_cuda_ctx {
     CUfunction kern_matvec_q80_nx8;
     CUfunction kern_matvec_f32_nx8;
     CUfunction kern_matvec_q80_r4c8; /* Q8_0 prefill tile: 4 rows x 8 cols a thread */
+    CUfunction kern_matvec_q80_multi; /* parts of one x in one launch (optional) */
     CUfunction kern_matvec_q80_r4c3; /* exact-width tiles for 3 / 4 / 5 columns */
     CUfunction kern_matvec_q80_r4c4;
     CUfunction kern_matvec_q80_r4c5;
@@ -718,6 +719,7 @@ struct fc_cuda_ctx {
     CUfunction kern_hc_up_mix_t[4];     /* large batches: 8-token tiles, warp sums at once */
     CUfunction kern_hc_combine;
     CUfunction kern_hc_norm;
+    CUfunction kern_hc_norm_s;          /* the norm by stream (optional): same bits, hc blocks a token */
     /* Audio encoder (audio_encoder.ptx, fc_cuda_encoder.c); NULL on an older PTX header. */
     CUfunction kern_enc_ln_bias, kern_enc_gelu, kern_enc_bias_add, kern_enc_bias_gelu;
     CUfunction kern_enc_im2col, kern_enc_attn_win;   /* attn_win: fc_attn_bidir_d64 */
@@ -1188,6 +1190,7 @@ static void fc_ctx_load_kernels(fc_cuda_ctx *ctx)
                 { "fc_matvec_q80_nx8", &ctx->kern_matvec_q80_nx8 },
                 { "fc_matvec_f32_nx8", &ctx->kern_matvec_f32_nx8 },
                 { "fc_matvec_q80_r4c8", &ctx->kern_matvec_q80_r4c8 },
+                { "fc_matvec_q80_multi", &ctx->kern_matvec_q80_multi },
                 { "fc_matvec_q80_r4c3", &ctx->kern_matvec_q80_r4c3 },
                 { "fc_matvec_q80_r4c4", &ctx->kern_matvec_q80_r4c4 },
                 { "fc_matvec_q80_r4c5", &ctx->kern_matvec_q80_r4c5 },
@@ -1589,6 +1592,9 @@ static void fc_ctx_load_kernels(fc_cuda_ctx *ctx)
             for (int i = 0; i < 7; i++)
                 if (p_cuModuleGetFunction(q8l_funcs[i], ctx->mod_hc, q8l_names[i]) != CUDA_SUCCESS)
                     *q8l_funcs[i] = NULL;
+            if (p_cuModuleGetFunction(&ctx->kern_hc_norm_s, ctx->mod_hc, "fc_hc_norm_s") !=
+                CUDA_SUCCESS)
+                ctx->kern_hc_norm_s = NULL;
         }
     }
 }
@@ -3470,6 +3476,46 @@ void fc_matvec_q80_ctx(fc_cuda_ctx *ctx, fc_buffer *w, fc_buffer *x,
     fc_matvec_kq_launch(ctx, ctx ? ctx->kern_matvec_q80 : NULL, "matvec_q80",
                         w, x, out, rows, cols, row_stride,
                         FC_Q80_ROWS_PER_BLOCK_HOST, 0);
+}
+
+/* Device layout of matvec_kquants.cu's fc_q80_multi_parts (pointers, then int arrays). */
+typedef struct {
+    CUdeviceptr w[FC_MATVEC_Q80_MULTI];
+    CUdeviceptr out[FC_MATVEC_Q80_MULTI];
+    int rows[FC_MATVEC_Q80_MULTI], stride[FC_MATVEC_Q80_MULTI], end[FC_MATVEC_Q80_MULTI];
+} fc_q80_multi_args;
+
+int fc_matvec_q80_multi_ctx(fc_cuda_ctx *ctx, int n_parts, fc_buffer *const *w,
+                            fc_buffer *const *out, const int *rows, const int *row_stride,
+                            fc_buffer *x, int cols)
+{
+    if (!fc_cuda_ctx_available(ctx) || !ctx->kern_matvec_q80_multi || !x || cols <= 0 ||
+        n_parts < 1 || n_parts > FC_MATVEC_Q80_MULTI)
+        return -1;
+    fc_q80_multi_args m;
+    memset(&m, 0, sizeof(m));
+    int blocks = 0;
+    for (int p = 0; p < n_parts; p++) {
+        if (!w[p] || !out[p] || rows[p] <= 0)
+            return -1;
+        m.w[p] = w[p]->dptr;
+        m.out[p] = out[p]->dptr;
+        m.rows[p] = rows[p];
+        m.stride[p] = row_stride[p];
+        blocks += (rows[p] + FC_Q80_ROWS_PER_BLOCK_HOST - 1) / FC_Q80_ROWS_PER_BLOCK_HOST;
+        m.end[p] = blocks;
+    }
+    const int sh_floats = cols < 2048 ? cols : 2048;   /* fc_matvec_kq_launch's */
+    if (fc_ctx_enter(ctx) != 0)
+        return 0;
+    void *args[] = { &m, &n_parts, &x->dptr, &cols };
+    CUresult err = fcw_cuLaunchKernel(ctx->kern_matvec_q80_multi, (unsigned int)blocks, 1, 1,
+                                      256, 1, 1, (unsigned int)(sh_floats * sizeof(float)),
+                                      ctx->stream, args, NULL);
+    fc_ctx_leave();
+    if (err != CUDA_SUCCESS)
+        fprintf(stderr, "[fc_cuda] matvec_q80_multi launch failed: %d\n", err);
+    return 0;
 }
 
 /* Bonsai native-ternary Q2_0_g128 (GGUF type 42). Row pair per warp (16 rows/block);
@@ -8805,6 +8851,19 @@ static int fc_hc_launch(fc_cuda_ctx *ctx, CUfunction fn, unsigned gx, unsigned g
     return 0;
 }
 
+/* FC_HC_NORM_STREAMS (default on; 0 = one block a token): fc_hc_norm_s for the batched norm.
+ * Process-constant. Must match hyper_conn.cu FC_HC_NORM_PT. */
+#define FC_HC_NORM_PT_HOST 8
+static int fc_hc_norm_streams(void)
+{
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("FC_HC_NORM_STREAMS");
+        on = !(e && e[0] == '0');
+    }
+    return on;
+}
+
 /* Kernel arguments of one mixer call, in device form. */
 typedef struct {
     CUdeviceptr X, y, injp, Xo, gamma, wd, wj, wu, lo, inj, xn, m;
@@ -8832,8 +8891,11 @@ static int fc_hc_launch_down(fc_cuda_ctx *ctx, int wt, fc_hc_args *a, size_t nor
                       &a->eps };
     void *dargs[] = { &a->xn, &a->wd, &a->wj, &a->ds, &a->lo, &a->inj, &a->e, &a->hc, &a->lr,
                       &a->n };
-    if (fc_hc_launch(ctx, ctx->kern_hc_norm, (unsigned)a->n, 1, norm_shared, nargs,
-                     "hc_norm") != 0)
+    /* The norm by stream (FC_HC_NORM_STREAMS=0 keeps one block a token): hc times the blocks */
+    const int by_stream = fc_hc_norm_streams() && ctx->kern_hc_norm_s &&
+                          a->e <= FC_HC_NORM_PT_HOST * FC_HC_THREADS;
+    if (fc_hc_launch(ctx, by_stream ? ctx->kern_hc_norm_s : ctx->kern_hc_norm, (unsigned)a->n,
+                     by_stream ? (unsigned)a->hc : 1, norm_shared, nargs, "hc_norm") != 0)
         return -1;
     if (nx4)
         return fc_hc_launch(ctx, ctx->kern_hc_down_nx4[wt], row_blocks,

@@ -606,14 +606,15 @@ __device__ __forceinline__ void fc_q80_store_row(float *out, float (&p)[NC][4], 
     }
 }
 
+/* bx: the row block (blockIdx.x, or a block's index inside its part of fc_matvec_q80_multi). */
 template <int NC, int CHUNK>
-__device__ __forceinline__ void fc_q80_body(const unsigned char *w, const float *x, float *out,
-                                            int rows, int cols, int row_stride, int col0,
-                                            int nc) {
+__device__ __forceinline__ void fc_q80_body_at(const unsigned char *w, const float *x, float *out,
+                                               int rows, int cols, int row_stride, int col0,
+                                               int nc, int bx) {
     float *sx = fc_kq_shared;
     const int lane = threadIdx.x & 31;
     const int sub = lane & (FC_Q80_LANES_PER_ROW - 1);
-    const int row = FC_Q80_ROWS_PER_BLOCK * blockIdx.x + threadIdx.x / FC_Q80_LANES_PER_ROW;
+    const int row = FC_Q80_ROWS_PER_BLOCK * bx + threadIdx.x / FC_Q80_LANES_PER_ROW;
     const bool active = row < rows;
     const unsigned char *row_blk = w + (long long)row * row_stride;
     const bool g4 = (cols & 127) == 0;   /* fc_repack_weight's G4 layout; CHUNKs are x128 */
@@ -637,6 +638,13 @@ __device__ __forceinline__ void fc_q80_body(const unsigned char *w, const float 
         row_blk += nblk * FC_Q80_BLOCK_BYTES;
     }
     fc_q80_store_row<NC>(out, p, rows, row, active, col0, nc);
+}
+
+template <int NC, int CHUNK>
+__device__ __forceinline__ void fc_q80_body(const unsigned char *w, const float *x, float *out,
+                                            int rows, int cols, int row_stride, int col0,
+                                            int nc) {
+    fc_q80_body_at<NC, CHUNK>(w, x, out, rows, cols, row_stride, col0, nc, (int)blockIdx.x);
 }
 
 /* ---------------------------------------------------------------------------------------
@@ -1128,6 +1136,42 @@ FC_KQ_FAMILY(fc_matvec_q6k, fc_q6k_body)
  * FC_MK_REG(fc_matvec_q80_nx, SYNC, const unsigned char *w, const float *x, float *out,
  *           int rows, int cols, int row_stride, int n) */
 FC_KQ_FAMILY(fc_matvec_q80, fc_q80_body)
+
+/* Up to FC_Q80_MULTI parts in one launch: independent Q8_0 matvecs of one x (same cols, own
+ * weights, rows, stride and output). Part p owns the row blocks [end[p-1], end[p]) of grid.x,
+ * and each of its rows runs fc_q80_body's code on its own block index, so every output has the
+ * bits of the part's own fc_matvec_q80. The part is block-uniform, so the body's barriers
+ * hold. One token only; not a megakernel body. */
+#define FC_Q80_MULTI 4
+#ifndef FC_Q80_MULTI_RED
+#define FC_Q80_MULTI_RED 0   /* test-only (test_matvec_q80_multi.c), never set in a shipped build */
+#endif
+struct fc_q80_multi_parts {
+    const unsigned char *w[FC_Q80_MULTI];
+    float *out[FC_Q80_MULTI];
+    int rows[FC_Q80_MULTI], stride[FC_Q80_MULTI], end[FC_Q80_MULTI];
+};
+
+__device__ __forceinline__ int fc_q80_multi_part(const fc_q80_multi_parts &m, int n, int *bx) {
+    int p = 0;
+    while (p < n - 1 && *bx >= m.end[p])
+        p++;
+#if FC_Q80_MULTI_RED == 1
+    *bx -= p ? m.end[p - 1] - 1 : 0;   /* red proof: a part's rows start one block late */
+#else
+    *bx -= p ? m.end[p - 1] : 0;
+#endif
+    return p;
+}
+
+extern "C" __global__ void fc_matvec_q80_multi(fc_q80_multi_parts m, int n_parts, const float *x,
+                                               int cols) {
+    int bx = (int)blockIdx.x;
+    const int p = fc_q80_multi_part(m, n_parts, &bx);
+    fc_q80_body_at<1, FC_KQ_SINGLE_CHUNK>(m.w[p], x, m.out[p], m.rows[p], cols, m.stride[p], 0, 1,
+                                          bx);
+}
+
 /* FC_MK_REG(fc_matvec_f32, SYNC, const unsigned char *w, const float *x, float *out, int rows,
  *           int cols, int row_stride)
  * FC_MK_REG(fc_matvec_f32_nx2, SYNC, const unsigned char *w, const float *x, float *out,
