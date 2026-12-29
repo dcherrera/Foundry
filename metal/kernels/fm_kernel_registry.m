@@ -47,6 +47,8 @@ static const fm_kernel_msl_fn fm_kernel_msl_table[] = {
     fm_kernel_msl_ssm_chunked,
     fm_kernel_msl_moe,
     fm_kernel_msl_attn,
+    fm_kernel_msl_bf16,   /* before asr: asr uses its GELU */
+    fm_kernel_msl_asr,
 };
 
 NSString *fm_kernel_library_source(void)

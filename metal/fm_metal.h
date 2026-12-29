@@ -414,6 +414,8 @@ bool fm_batch_active(void);
 #include "metal/kernels/fm_kernel_ssm_chunked.h"
 #include "metal/kernels/fm_kernel_moe.h"
 #include "metal/kernels/fm_kernel_attn.h"
+#include "metal/kernels/fm_kernel_bf16.h"
+#include "metal/kernels/fm_kernel_asr.h"
 #include "metal/kernels/fm_kernel_wkv7.h"
 
 #endif /* FOUNDRY_METAL_H */

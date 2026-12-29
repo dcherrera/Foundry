@@ -91,7 +91,9 @@ ifdef USE_METAL
               metal/kernels/fm_kernel_matvec_q3_k.m \
               metal/kernels/fm_kernel_matvec_q5_k.m \
               metal/kernels/fm_kernel_matvec_q6_k.m \
-              metal/kernels/fm_kernel_matvec_q8_0.m
+              metal/kernels/fm_kernel_matvec_q8_0.m \
+              metal/kernels/fm_kernel_bf16.m \
+              metal/kernels/fm_kernel_asr.m
   METAL_HDR = metal/fm_metal.h metal/fm_metal_internal.h $(wildcard metal/kernels/*.h)
   # Objective-C needs its own flags: no -std=c11, add -fobjc-arc
   OBJCFLAGS = -Wall -Wextra -O3 -ffast-math -fobjc-arc -DUSE_METAL -I.
@@ -548,6 +550,24 @@ test-metal-rope: metal/tests/test_metal_rope
 metal/tests/test_metal_rope: metal/tests/test_metal_rope.c metal/tests/fm_golden_vectors.h $(METAL_SRC) $(METAL_HDR)
 	$(CC) $(OBJCFLAGS) -o $@ metal/tests/test_metal_rope.c $(METAL_SRC) -lm $(LDFLAGS_METAL)
 
+test-metal-bf16: metal/tests/test_metal_bf16
+	./metal/tests/test_metal_bf16
+
+metal/tests/test_metal_bf16: metal/tests/test_metal_bf16.c $(METAL_SRC) $(METAL_HDR)
+	$(CC) $(OBJCFLAGS) -o $@ metal/tests/test_metal_bf16.c $(METAL_SRC) -lm $(LDFLAGS_METAL)
+
+test-metal-asr: metal/tests/test_metal_asr
+	./metal/tests/test_metal_asr
+
+metal/tests/test_metal_asr: metal/tests/test_metal_asr.c $(METAL_SRC) $(METAL_HDR)
+	$(CC) $(OBJCFLAGS) -o $@ metal/tests/test_metal_asr.c $(METAL_SRC) -lm $(LDFLAGS_METAL)
+
+bench-matvec-bf16: metal/tests/bench_matvec_bf16
+	./metal/tests/bench_matvec_bf16
+
+metal/tests/bench_matvec_bf16: metal/tests/bench_matvec_bf16.c $(METAL_SRC) $(METAL_HDR)
+	$(CC) $(OBJCFLAGS) -o $@ metal/tests/bench_matvec_bf16.c $(METAL_SRC) -lm $(LDFLAGS_METAL)
+
 test-metal-norm: metal/tests/test_metal_norm
 	./metal/tests/test_metal_norm
 
@@ -648,6 +668,12 @@ test-metal-matvec-q5-k:
 test-metal-matvec-q6-k:
 	@echo "Metal disabled. Build with USE_METAL=1 to enable."
 test-metal-rope:
+	@echo "Metal disabled. Build with USE_METAL=1 to enable."
+test-metal-bf16:
+	@echo "Metal disabled. Build with USE_METAL=1 to enable."
+test-metal-asr:
+	@echo "Metal disabled. Build with USE_METAL=1 to enable."
+bench-matvec-bf16:
 	@echo "Metal disabled. Build with USE_METAL=1 to enable."
 test-metal-norm:
 	@echo "Metal disabled. Build with USE_METAL=1 to enable."
@@ -1101,7 +1127,7 @@ clean:
 	rm -f pth/tests/test_pth
 	rm -f examples/pth_convert
 	rm -f metal/*.o metal/kernels/*.o
-	rm -f metal/tests/test_metal metal/tests/test_metal_fc metal/tests/test_metal_gemm_batched metal/tests/test_metal_region metal/tests/test_metal_q3_k metal/tests/test_metal_matvec_q5_k metal/tests/test_metal_matvec_q6_k metal/tests/test_metal_rope metal/tests/test_metal_norm metal/tests/test_metal_elementwise
+	rm -f metal/tests/test_metal metal/tests/test_metal_fc metal/tests/test_metal_gemm_batched metal/tests/test_metal_region metal/tests/test_metal_q3_k metal/tests/test_metal_matvec_q5_k metal/tests/test_metal_matvec_q6_k metal/tests/test_metal_rope metal/tests/test_metal_norm metal/tests/test_metal_elementwise metal/tests/test_metal_bf16 metal/tests/test_metal_asr metal/tests/bench_matvec_bf16
 	rm -f metal/tests/test_gemm_q4_k metal/tests/test_gemm_q4_k_f16 metal/tests/bench_dispatch
 	rm -f cuda/*.o
 	rm -f cuda/tests/test_cuda cuda/tests/test_multi_ctx
