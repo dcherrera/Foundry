@@ -719,6 +719,7 @@ struct fc_cuda_ctx {
     CUfunction kern_hc_up_mix_t[4];     /* large batches: 8-token tiles, warp sums at once */
     CUfunction kern_hc_combine;
     CUfunction kern_hc_norm;
+    CUfunction kern_hc_norm_s;          /* the norm by stream (optional): same bits, hc blocks a token */
     /* Audio encoder (audio_encoder.ptx, fc_cuda_encoder.c); NULL on an older PTX header. */
     CUfunction kern_enc_ln_bias, kern_enc_gelu, kern_enc_bias_add, kern_enc_bias_gelu;
     CUfunction kern_enc_im2col, kern_enc_attn_win;   /* attn_win: fc_attn_bidir_d64 */
@@ -1591,6 +1592,9 @@ static void fc_ctx_load_kernels(fc_cuda_ctx *ctx)
             for (int i = 0; i < 7; i++)
                 if (p_cuModuleGetFunction(q8l_funcs[i], ctx->mod_hc, q8l_names[i]) != CUDA_SUCCESS)
                     *q8l_funcs[i] = NULL;
+            if (p_cuModuleGetFunction(&ctx->kern_hc_norm_s, ctx->mod_hc, "fc_hc_norm_s") !=
+                CUDA_SUCCESS)
+                ctx->kern_hc_norm_s = NULL;
         }
     }
 }
@@ -8847,6 +8851,19 @@ static int fc_hc_launch(fc_cuda_ctx *ctx, CUfunction fn, unsigned gx, unsigned g
     return 0;
 }
 
+/* FC_HC_NORM_STREAMS (default on; 0 = one block a token): fc_hc_norm_s for the batched norm.
+ * Process-constant. Must match hyper_conn.cu FC_HC_NORM_PT. */
+#define FC_HC_NORM_PT_HOST 8
+static int fc_hc_norm_streams(void)
+{
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("FC_HC_NORM_STREAMS");
+        on = !(e && e[0] == '0');
+    }
+    return on;
+}
+
 /* Kernel arguments of one mixer call, in device form. */
 typedef struct {
     CUdeviceptr X, y, injp, Xo, gamma, wd, wj, wu, lo, inj, xn, m;
@@ -8874,8 +8891,11 @@ static int fc_hc_launch_down(fc_cuda_ctx *ctx, int wt, fc_hc_args *a, size_t nor
                       &a->eps };
     void *dargs[] = { &a->xn, &a->wd, &a->wj, &a->ds, &a->lo, &a->inj, &a->e, &a->hc, &a->lr,
                       &a->n };
-    if (fc_hc_launch(ctx, ctx->kern_hc_norm, (unsigned)a->n, 1, norm_shared, nargs,
-                     "hc_norm") != 0)
+    /* The norm by stream (FC_HC_NORM_STREAMS=0 keeps one block a token): hc times the blocks */
+    const int by_stream = fc_hc_norm_streams() && ctx->kern_hc_norm_s &&
+                          a->e <= FC_HC_NORM_PT_HOST * FC_HC_THREADS;
+    if (fc_hc_launch(ctx, by_stream ? ctx->kern_hc_norm_s : ctx->kern_hc_norm, (unsigned)a->n,
+                     by_stream ? (unsigned)a->hc : 1, norm_shared, nargs, "hc_norm") != 0)
         return -1;
     if (nx4)
         return fc_hc_launch(ctx, ctx->kern_hc_down_nx4[wt], row_blocks,
