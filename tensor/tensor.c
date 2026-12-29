@@ -8,6 +8,15 @@
 #include <math.h>
 #include <time.h>
 
+/* -inf from its bits: the INFINITY macro is undefined under -ffast-math (finite-math-only). */
+static inline float ft_neg_inf(void)
+{
+    const uint32_t bits = 0xff800000u;
+    float f;
+    memcpy(&f, &bits, sizeof(f));
+    return f;
+}
+
 #ifdef USE_BLAS
   #if defined(__APPLE__)
     #include <Accelerate/Accelerate.h>
@@ -5833,7 +5842,7 @@ tm_tensor* tm_scaled_dot_product_attention(tm_tensor* Q, tm_tensor* K, tm_tensor
 
                     /* Apply causal mask */
                     if (is_causal && j > i) {
-                        scores[i * seq_k + j] = -INFINITY;
+                        scores[i * seq_k + j] = ft_neg_inf();
                     }
 
                     /* Apply attention mask */
@@ -6167,7 +6176,7 @@ tm_tensor* tm_max_pool1d(tm_tensor* input, int kernel_size, int stride, int padd
     for (int64_t b = 0; b < batch; b++) {
         for (int64_t c = 0; c < channels; c++) {
             for (int64_t o = 0; o < out_length; o++) {
-                float max_val = -INFINITY;
+                float max_val = ft_neg_inf();
 
                 for (int k = 0; k < kernel_size; k++) {
                     int64_t in_pos = o * stride - padding + k;
@@ -6259,7 +6268,7 @@ tm_tensor* tm_max_pool2d(tm_tensor* input, int kernel_h, int kernel_w,
         for (int64_t c = 0; c < channels; c++) {
             for (int64_t oh = 0; oh < out_h; oh++) {
                 for (int64_t ow = 0; ow < out_w; ow++) {
-                    float max_val = -INFINITY;
+                    float max_val = ft_neg_inf();
 
                     for (int kh = 0; kh < kernel_h; kh++) {
                         for (int kw = 0; kw < kernel_w; kw++) {
