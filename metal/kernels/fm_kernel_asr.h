@@ -2,9 +2,12 @@
 /* Copyright (C) 2026 David (Corey) Herrera */
 /**
  * @file fm_kernel_asr.h
- * @brief Audio-encoder family: the ops a Whisper-style encoder (conv stem +
- *   pre-LN transformer with windowed bidirectional attention) needs beside
- *   the BF16 GEMM, plus the SwiGLU a dense decoder layer needs.
+ * @brief Audio-encoder family: the ops a Whisper-style encoder needs beside the
+ *   BF16 GEMM (conv stem, pre-LN windowed bidirectional attention), plus SwiGLU.
+ * @status Implemented and tested against CPU references
+ *   (metal/tests/test_metal_asr.c).
+ * @issues None
+ * @todo None
  *
  *   - fm_layer_norm_bias     LayerNorm with gain and bias, per row
  *   - fm_gelu_erf            GELU (erf form) in place
@@ -18,11 +21,6 @@
  *
  *   Every function validates its shapes and returns 0, or -1 without
  *   dispatching anything. All operands are fm_bufref, float32 unless noted.
- *
- * @status Implemented and tested against CPU references
- *   (metal/tests/test_metal_asr.c).
- * @issues None
- * @todo None
  *
  * FUNCTION-CONSTANT INDICES OWNED BY THIS FAMILY: 300-319 (none in use).
  */

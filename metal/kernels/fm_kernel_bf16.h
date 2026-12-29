@@ -2,9 +2,12 @@
 /* Copyright (C) 2026 David (Corey) Herrera */
 /**
  * @file fm_kernel_bf16.h
- * @brief BF16-weight family: matrix-vector and matrix-matrix products whose
- *   weight is stored as bfloat16 (the checkpoint's own bytes, read in place
- *   from a no-copy region) and whose activations and results are float32.
+ * @brief BF16-weight family: matvec and GEMM over bfloat16 weights read in
+ *   place (no-copy region), float32 activations and results.
+ * @status fm_matvec_bf16 and fm_gemm_bf16 are implemented and tested against
+ *   a double-precision CPU reference (metal/tests/test_metal_bf16.c).
+ * @issues None
+ * @todo None
  *
  *   BF16 -> f32 is exact (a bfloat16 is the top 16 bits of a float32), so the
  *   weights the GPU multiplies are the stored ones; only the summation order
@@ -14,11 +17,6 @@
  *   Both take an optional bias, an optional GELU (erf form, fm_bf16_gelu_ref) and
  *   an optional accumulate (out += W x, the residual add of a transformer
  *   layer) as flags.
- *
- * @status fm_matvec_bf16 and fm_gemm_bf16 are implemented and tested against
- *   a double-precision CPU reference (metal/tests/test_metal_bf16.c).
- * @issues None
- * @todo None
  *
  * FUNCTION-CONSTANT INDICES OWNED BY THIS FAMILY: 280-299 (none in use).
  *   Allocated so far: 0-2 probe / 30 Q3_K / 50 Q5_K / 60 Q6_K / 70 Q8_0 /
