@@ -103,6 +103,135 @@ FTP_INLINE uint64_t ftp_shl64(uint64_t x, uint32_t n)
     return ((uint64_t)((hi << n) | (lo >> (32u - n))) << 32) | (uint64_t)(lo << n);
 }
 
+/* ===== fp32 add and multiply on integers =================================================================
+ * The data-movement core has no FPU: a float operation is a libgcc call (~100 ns). These are the same IEEE operations
+ * (round to nearest even), done inline on 32-bit integers when both operands and the result are normal (or an operand
+ * is zero); anything else (a subnormal, inf or nan operand, a subnormal or overflowing result) is the compiler's own
+ * operation. So every result equals the IEEE one bit for bit (tests/test_inkling_preop.c holds them against the
+ * host's hardware). 32-bit arithmetic only: no 64-bit shifts, no runtime calls. */
+
+/** a * b, round to nearest even. */
+FTP_INLINE __attribute__((noinline)) float ftp_fmul(float a, float b)
+{
+    union { float f; uint32_t u; } x, y, r;
+    uint32_t ea, eb, ma, mb, hi, lo, m, rem, half, sign;
+    int32_t e;
+    uint64_t p;
+
+    x.f = a;
+    y.f = b;
+    ea = (x.u >> 23) & 0xFFu;
+    eb = (y.u >> 23) & 0xFFu;
+    sign = (x.u ^ y.u) & 0x80000000u;
+    if (ea == 0xFFu || eb == 0xFFu)
+        return a * b;
+    if ((x.u & 0x7FFFFFFFu) == 0u || (y.u & 0x7FFFFFFFu) == 0u) { /* a finite times zero */
+        r.u = sign;
+        return r.f;
+    }
+    if (ea == 0u || eb == 0u)
+        return a * b;
+    ma = (x.u & 0x7FFFFFu) | 0x800000u;
+    mb = (y.u & 0x7FFFFFu) | 0x800000u;
+    p = (uint64_t)ma * (uint64_t)mb; /* in [2^46, 2^48) */
+    hi = (uint32_t)(p >> 32);
+    lo = (uint32_t)p;
+    e = (int32_t)ea + (int32_t)eb - 127;
+    if (hi >= 0x8000u) { /* 48 bits: keep the top 24 */
+        m = (hi << 8) | (lo >> 24);
+        rem = lo & 0xFFFFFFu;
+        half = 0x800000u;
+        e++;
+    } else {
+        m = (hi << 9) | (lo >> 23);
+        rem = lo & 0x7FFFFFu;
+        half = 0x400000u;
+    }
+    if (rem > half || (rem == half && (m & 1u)))
+        m++;
+    if (m == 0x1000000u) {
+        m >>= 1;
+        e++;
+    }
+    if (e <= 0 || e >= 0xFF)
+        return a * b;
+    r.u = sign | ((uint32_t)e << 23) | (m & 0x7FFFFFu);
+    return r.f;
+}
+
+/** a + b, round to nearest even. */
+FTP_INLINE __attribute__((noinline)) float ftp_fadd(float a, float b)
+{
+    union { float f; uint32_t u; } x, y, r;
+    uint32_t ea, eb, ma, mb, d, m, g, sign, t;
+    int32_t e;
+
+    x.f = a;
+    y.f = b;
+    if ((x.u & 0x7FFFFFFFu) < (y.u & 0x7FFFFFFFu)) { /* |a| >= |b| */
+        t = x.u;
+        x.u = y.u;
+        y.u = t;
+    }
+    ea = (x.u >> 23) & 0xFFu;
+    eb = (y.u >> 23) & 0xFFu;
+    if (ea == 0xFFu || ea == 0u)
+        return a + b;
+    if ((y.u & 0x7FFFFFFFu) == 0u) /* x + 0 = x for nonzero x */
+        return x.f;
+    if (eb == 0u)
+        return a + b;
+    sign = x.u & 0x80000000u;
+    ma = ((x.u & 0x7FFFFFu) | 0x800000u) << 3; /* three bits below: guard, round, sticky */
+    mb = ((y.u & 0x7FFFFFu) | 0x800000u) << 3;
+    d = ea - eb;
+    if (d > 26u) {
+        mb = 1u;
+    } else if (d) {
+        const uint32_t s = mb >> d;
+
+        mb = s | ((s << d) != mb);
+    }
+    e = (int32_t)ea;
+    if (((x.u ^ y.u) & 0x80000000u) == 0u) {
+        m = ma + mb;
+        if (m >= 0x8000000u) { /* 28 bits: one right, the sticky kept */
+            m = (m >> 1) | (m & 1u);
+            e++;
+        }
+    } else {
+        m = ma - mb;
+        if (m == 0u) { /* x - x = +0 */
+            r.u = 0u;
+            return r.f;
+        }
+        if (m < 0x40000u) { /* below 2^18: up to 26 bits of cancellation */
+            m <<= 8;
+            e -= 8;
+        }
+        if (m < 0x400000u) {
+            m <<= 4;
+            e -= 4;
+        }
+        while (m < 0x4000000u) {
+            m <<= 1;
+            e--;
+        }
+    }
+    g = m & 7u;
+    m >>= 3;
+    if (g > 4u || (g == 4u && (m & 1u)))
+        m++;
+    if (m == 0x1000000u) {
+        m >>= 1;
+        e++;
+    }
+    if (e <= 0 || e >= 0xFF)
+        return a + b;
+    r.u = sign | ((uint32_t)e << 23) | (m & 0x7FFFFFu);
+    return r.f;
+}
+
 /* ===== The norms' fp64 sums, as integer code (no fp64 runtime on a data-movement core) ======================
  * Only what the sums of squares need: every term is a non-negative float widened exactly, every addition is of two
  * non-negative finite doubles rounded to nearest even, the sum is divided only by a power of two (exact) and narrowed
@@ -257,14 +386,14 @@ FTP_INLINE void ftp_conv(const float *cur, const float *w, const float *const *h
         float acc = 0.0f;
 
         for (uint32_t k = 0; k < past; k++)
-            acc += (hist[k] ? hist[k][c] : 0.0f) * w[c * conv + k];
-        acc += cur[c] * w[c * conv + past];
+            acc = ftp_fadd(acc, ftp_fmul(hist[k] ? hist[k][c] : 0.0f, w[c * conv + k]));
+        acc = ftp_fadd(acc, ftp_fmul(cur[c], w[c * conv + past]));
         if (taps)
             for (uint32_t lag = 0; lag < conv; lag++) {
                 const float x = lag == 0u ? cur[c] : (hist[past - lag] ? hist[past - lag][c] : 0.0f);
-                acc += x * taps[lag];
+                acc = ftp_fadd(acc, ftp_fmul(x, taps[lag]));
             }
-        out[c] = (cur[c] + acc) * scale;
+        out[c] = ftp_fmul(ftp_fadd(cur[c], acc), scale);
     }
 }
 
@@ -276,12 +405,12 @@ FTP_INLINE void ftp_clip(float *v, const float *scale, uint32_t n, float thr)
 
     if (scale)
         for (uint32_t i = 0; i < n; i++)
-            v[i] *= scale[i];
+            v[i] = ftp_fmul(v[i], scale[i]);
     for (uint32_t i = 0; i < n; i++)
-        sum = ftp_dadd(sum, ftp_widen(v[i] * v[i]));
+        sum = ftp_dadd(sum, ftp_widen(ftp_fmul(v[i], v[i])));
     inv = 1.0f / ftp_fmaxf(ftp_sqrtf(ftp_narrow(sum)), thr);
     for (uint32_t i = 0; i < n; i++)
-        v[i] = (v[i] * inv) * thr;
+        v[i] = ftp_fmul(ftp_fmul(v[i], inv), thr);
 }
 
 /** pn_ik_rmsnorm with no weight: out = x * (1 / sqrt(mean(x^2) + eps)), the mean of a double sum. `n` a power of
@@ -295,10 +424,10 @@ FTP_INLINE void ftp_rmsnorm(float *x, uint32_t n, float eps)
     while ((1u << log2n) < n)
         log2n++;
     for (uint32_t i = 0; i < n; i++)
-        sum = ftp_dadd(sum, ftp_widen(x[i] * x[i]));
-    scale = 1.0f / ftp_sqrtf(ftp_narrow(ftp_dscale_down(sum, log2n)) + eps);
+        sum = ftp_dadd(sum, ftp_widen(ftp_fmul(x[i], x[i])));
+    scale = 1.0f / ftp_sqrtf(ftp_fadd(ftp_narrow(ftp_dscale_down(sum, log2n)), eps));
     for (uint32_t i = 0; i < n; i++)
-        x[i] = x[i] * scale;
+        x[i] = ftp_fmul(x[i], scale);
 }
 
 #endif /* FT_TT_INKLING_PREOP_H */
