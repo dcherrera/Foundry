@@ -379,10 +379,10 @@ static float tile_value(uint32_t tile, uint32_t col)
 /** x as three bf16 pieces, nearest-even each (ft_tt_op_ikattn_split3's arithmetic). */
 static void split3(float x, uint16_t p[kIkPieces])
 {
-    const float r1 = x - ftp_from_bf16(p[0] = ftp_to_bf16(x));
+    const float r1 = ftp_fadd(x, -ftp_from_bf16(p[0] = ftp_to_bf16(x)));
 
     p[1] = ftp_to_bf16(r1);
-    p[2] = ftp_to_bf16(r1 - ftp_from_bf16(p[1]));
+    p[2] = ftp_to_bf16(ftp_fadd(r1, -ftp_from_bf16(p[1])));
 }
 
 /**
@@ -485,9 +485,9 @@ static bool pre_ops(ftq_context *ctx, const fik_shape *shape, volatile FTQ_L1_PT
         ftp_clip(r + h * kIkRelDim, rs + h * kIkRelDim, kIkRelDim, rel_clip);
         if (global) {
             for (uint32_t i = 0; i < hd; i++)
-                q[h * hd + i] *= tau;
+                q[h * hd + i] = ftp_fmul(q[h * hd + i], tau);
             for (uint32_t i = 0; i < kIkRelDim; i++)
-                r[h * kIkRelDim + i] *= tau;
+                r[h * kIkRelDim + i] = ftp_fmul(r[h * kIkRelDim + i], tau);
         }
     }
     /* this position's inputs into the ring, its K / V rows (three pieces) into the cache */
@@ -549,7 +549,7 @@ static bool pre_ops(ftq_context *ctx, const fik_shape *shape, volatile FTQ_L1_PT
             for (uint32_t i = 0; i < hd; i++) {
                 uint16_t p3[kIkPieces];
 
-                split3(q[h * hd + i] * scale, p3);
+                split3(ftp_fmul(q[h * hd + i], scale), p3);
                 for (uint32_t p = 0; p < kIkPieces; p++)
                     put_spread(cq + ((t * D + i / kAttnTileRows) * kIkPieces + p) * TILE_BYTES, h, i % kAttnTileRows,
                                p3[p]);
