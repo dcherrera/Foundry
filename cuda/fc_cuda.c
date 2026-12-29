@@ -520,6 +520,7 @@ struct fc_cuda_ctx {
     CUfunction kern_matvec_q80_nx8;
     CUfunction kern_matvec_f32_nx8;
     CUfunction kern_matvec_q80_r4c8; /* Q8_0 prefill tile: 4 rows x 8 cols a thread */
+    CUfunction kern_matvec_q80_multi; /* parts of one x in one launch (optional) */
     CUfunction kern_matvec_q80_r4c3; /* exact-width tiles for 3 / 4 / 5 columns */
     CUfunction kern_matvec_q80_r4c4;
     CUfunction kern_matvec_q80_r4c5;
@@ -1188,6 +1189,7 @@ static void fc_ctx_load_kernels(fc_cuda_ctx *ctx)
                 { "fc_matvec_q80_nx8", &ctx->kern_matvec_q80_nx8 },
                 { "fc_matvec_f32_nx8", &ctx->kern_matvec_f32_nx8 },
                 { "fc_matvec_q80_r4c8", &ctx->kern_matvec_q80_r4c8 },
+                { "fc_matvec_q80_multi", &ctx->kern_matvec_q80_multi },
                 { "fc_matvec_q80_r4c3", &ctx->kern_matvec_q80_r4c3 },
                 { "fc_matvec_q80_r4c4", &ctx->kern_matvec_q80_r4c4 },
                 { "fc_matvec_q80_r4c5", &ctx->kern_matvec_q80_r4c5 },
@@ -3470,6 +3472,46 @@ void fc_matvec_q80_ctx(fc_cuda_ctx *ctx, fc_buffer *w, fc_buffer *x,
     fc_matvec_kq_launch(ctx, ctx ? ctx->kern_matvec_q80 : NULL, "matvec_q80",
                         w, x, out, rows, cols, row_stride,
                         FC_Q80_ROWS_PER_BLOCK_HOST, 0);
+}
+
+/* Device layout of matvec_kquants.cu's fc_q80_multi_parts (pointers, then int arrays). */
+typedef struct {
+    CUdeviceptr w[FC_MATVEC_Q80_MULTI];
+    CUdeviceptr out[FC_MATVEC_Q80_MULTI];
+    int rows[FC_MATVEC_Q80_MULTI], stride[FC_MATVEC_Q80_MULTI], end[FC_MATVEC_Q80_MULTI];
+} fc_q80_multi_args;
+
+int fc_matvec_q80_multi_ctx(fc_cuda_ctx *ctx, int n_parts, fc_buffer *const *w,
+                            fc_buffer *const *out, const int *rows, const int *row_stride,
+                            fc_buffer *x, int cols)
+{
+    if (!fc_cuda_ctx_available(ctx) || !ctx->kern_matvec_q80_multi || !x || cols <= 0 ||
+        n_parts < 1 || n_parts > FC_MATVEC_Q80_MULTI)
+        return -1;
+    fc_q80_multi_args m;
+    memset(&m, 0, sizeof(m));
+    int blocks = 0;
+    for (int p = 0; p < n_parts; p++) {
+        if (!w[p] || !out[p] || rows[p] <= 0)
+            return -1;
+        m.w[p] = w[p]->dptr;
+        m.out[p] = out[p]->dptr;
+        m.rows[p] = rows[p];
+        m.stride[p] = row_stride[p];
+        blocks += (rows[p] + FC_Q80_ROWS_PER_BLOCK_HOST - 1) / FC_Q80_ROWS_PER_BLOCK_HOST;
+        m.end[p] = blocks;
+    }
+    const int sh_floats = cols < 2048 ? cols : 2048;   /* fc_matvec_kq_launch's */
+    if (fc_ctx_enter(ctx) != 0)
+        return 0;
+    void *args[] = { &m, &n_parts, &x->dptr, &cols };
+    CUresult err = fcw_cuLaunchKernel(ctx->kern_matvec_q80_multi, (unsigned int)blocks, 1, 1,
+                                      256, 1, 1, (unsigned int)(sh_floats * sizeof(float)),
+                                      ctx->stream, args, NULL);
+    fc_ctx_leave();
+    if (err != CUDA_SUCCESS)
+        fprintf(stderr, "[fc_cuda] matvec_q80_multi launch failed: %d\n", err);
+    return 0;
 }
 
 /* Bonsai native-ternary Q2_0_g128 (GGUF type 42). Row pair per warp (16 rows/block);
