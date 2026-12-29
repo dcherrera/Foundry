@@ -56,6 +56,7 @@ typedef struct {
     int wrap_param;            /* b wrapped in torch._utils._rebuild_parameter */
     int odd_global;            /* a torch class as a metadata value: valid pickle, not a state_dict */
     int memo_base;             /* memo indices from here (LONG_BINPUT); c reuses a.weight's storage by LONG_BINGET */
+    int bare;                  /* 1: b alone is the pickle (torch.save(tensor)); 2: the tuple (b, a.weight) */
 } fx_opts;
 
 static const fx_tensor FX[3] = {
@@ -107,6 +108,12 @@ static void pk_tensor(buf *b, const fx_tensor *t, const fx_opts *o, int *memo) {
 static void build_pickle(buf *b, const fx_opts *o) {
     int memo = 0;
     put1(b, 0x80); put1(b, 2);
+    if (o->bare) {
+        pk_tensor(b, &FX[1], o, &memo);
+        if (o->bare == 2) { pk_tensor(b, &FX[0], o, &memo); put1(b, 0x86); }
+        put1(b, '.');
+        return;
+    }
     if (o->evil_global) pk_global(b, "os", "system");
     else pk_global(b, "collections", "OrderedDict");
     pk_put(b, o, &memo);
@@ -296,6 +303,34 @@ static void test_strict_odd_global(void) {
     fx_opts o = {0}; o.odd_global = 1; int ok; strict_only(&o, "blocked GLOBAL torch.nn.Linear", &ok); ASSERT_TRUE(ok);
 }
 
+/* torch.save(tensor): lax reads the one tensor, named ""; strict refuses it; two unnamed tensors are refused. */
+static void test_bare_tensor(void) {
+    fx_opts o = {0};
+    o.bare = 1;
+    ASSERT_TRUE(write_fixture(&o));
+    char err[256] = "";
+    pt_file *f = pt_open_ex(FIX_PATH, 0, err, sizeof(err));
+    if (!f) printf("    err: %s\n", err);
+    ASSERT_NOT_NULL(f);
+    if (f) {
+        ASSERT_INT_EQ(pt_tensor_count(f), 1);
+        const pt_tensor *t = pt_tensor_at(f, 0);
+        const float *v = t->data;
+        ASSERT_TRUE(t->name[0] == '\0' && t->ndim == 1 && t->shape[0] == 4 && t->dtype == FS_DTYPE_F32);
+        for (int i = 0; i < 4; i++) ASSERT_TRUE(v[i] == -(float)i);
+        pt_close(f);
+    }
+    f = pt_open_ex(FIX_PATH, PT_OPEN_STRICT, err, sizeof(err));
+    if (f) pt_close(f);
+    ASSERT_TRUE(!f && strstr(err, "has no name"));
+    o.bare = 2;
+    ASSERT_TRUE(write_fixture(&o));
+    err[0] = '\0';
+    f = pt_open_ex(FIX_PATH, 0, err, sizeof(err));
+    if (f) pt_close(f);
+    ASSERT_TRUE(!f && strstr(err, "has no name"));
+}
+
 int main(void) {
     printf("\n  pth fixture tests\n\n");
     RUN_TEST(good_strict);
@@ -308,6 +343,7 @@ int main(void) {
     RUN_TEST(strict_list_op);
     RUN_TEST(strict_param_wrapper);
     RUN_TEST(strict_odd_global);
+    RUN_TEST(bare_tensor);
     unlink(FIX_PATH);
     TEST_REPORT();
     return __ft_failed > 0 ? 1 : 0;

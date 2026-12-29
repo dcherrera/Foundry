@@ -23,5 +23,8 @@ mutant naming        's/if (key->type != PK_T_STRING || val->type != PK_T_TENSOR
 mutant passthrough   's/r = args.seq.items\[0\];/;/'
 mutant memo-grow     's/if (idx >= PK_MEMO_LIMIT) return -1;/if (idx >= 1024) return -1;/'
 mutant memoize      's/if (pk_memo_put(s, idx) != 0) return -1;/;/'
+mutant bare-strict  's/(pkl->n_tensors > 1 || (flags \& PT_OPEN_STRICT))/(pkl->n_tensors > 1)/'
+mutant bare-two     's/(pkl->n_tensors > 1 || (flags \& PT_OPEN_STRICT))/(flags \& PT_OPEN_STRICT)/'
+mutant bare-none    's/(pkl->n_tensors > 1 || (flags \& PT_OPEN_STRICT))/1/'
 rm -rf "$D"
 [ "$fail" = 0 ] && echo "all mutants killed" || { echo "MUTANTS FAILED"; exit 1; }
