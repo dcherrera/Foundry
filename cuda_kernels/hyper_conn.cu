@@ -112,7 +112,8 @@
  * 4 reads every Q8_0 chunk with the scale of the row's first block, 5 swaps the first two
  * FMAs of each chunk in the large-batch kernels (a rounding-only change), 6 gives each
  * lanes-layout chunk of a group the next round's scale, 7 sums the batched [D;J] (_nx, _nx4)
- * lanes' partials in the other warp-tree order (rounding-only). */
+ * lanes' partials in the other warp-tree order (rounding-only), 8 sums fc_hc_norm_s's warp
+ * partials in the other order (rounding-only). */
 #ifndef FC_HC_RED
 #define FC_HC_RED 0
 #endif
@@ -696,6 +697,68 @@ extern "C" __global__ void fc_hc_norm(const float *X, const float *y, const floa
                    inj_prev ? inj_prev + (size_t)tok * hc : NULL,
                    X_out ? X_out + (size_t)tok * hcd : NULL, gamma, Xn + (size_t)tok * hcd, xs,
                    xs + hcd, e, hc, eps, 0, hcd);
+}
+
+/* Batched launch 1a by stream: block (token blockIdx.x, stream blockIdx.y) does fc_hc_build_xn's
+ * register-path work for that stream alone (e <= FC_HC_NORM_PT * threads): the same thread holds
+ * the same elements, the same FMA chain, warp sum and in-order sum over warps, the same 1 / sqrt
+ * and products, so the same bits as fc_hc_norm, on hc blocks a token instead of one. Not a
+ * megakernel body. */
+extern "C" __global__ void fc_hc_norm_s(const float *X, const float *y, const float *inj_prev,
+                                        float *X_out, const float *gamma, float *Xn, int e,
+                                        int hc, float eps) {
+    float *red = (float *)fc_hc_smem, *inv_s = red + 32;   /* 33 floats of the launch's shared */
+    const int tok = blockIdx.x, s = blockIdx.y, tid = threadIdx.x, nt = blockDim.x;
+    const int lane = tid & 31, warp = tid >> 5, nwarps = nt >> 5;
+    if (s >= hc || e > FC_HC_NORM_PT * nt)   /* block-uniform; the host never launches these */
+        return;
+    const size_t hcd = (size_t)hc * e, base = (size_t)tok * hcd + (size_t)s * e;
+    const float *xt = X + base, *yt = y ? y + (size_t)tok * e : NULL;
+    float v[FC_HC_NORM_PT], g[FC_HC_NORM_PT], yv[FC_HC_NORM_PT];
+    #pragma unroll
+    for (int j = 0; j < FC_HC_NORM_PT; j++) {
+        const int i = tid + j * nt;
+        yv[j] = yt && i < e ? __ldg(yt + i) : 0.0f;
+        v[j] = i < e ? __ldg(xt + i) : 0.0f;
+        g[j] = i < e ? fc_hc_gamma(gamma, s * e + i, s, hc) : 0.0f;
+    }
+    const float wc = yt ? fc_hc_combine_weight(__ldg(inj_prev + (size_t)tok * hc + s)) : 0.0f;
+    float ss = 0.0f;
+    #pragma unroll
+    for (int j = 0; j < FC_HC_NORM_PT; j++) {
+        const int i = tid + j * nt;
+        if (i < e) {
+            if (yt) {
+                v[j] = __fadd_rn(v[j], __fmul_rn(wc, yv[j]));
+                if (X_out)
+                    X_out[base + i] = v[j];
+            }
+            ss = __fmaf_rn(v[j], v[j], ss);
+        }
+    }
+    ss = fc_hc_warp_sum(ss);
+    if (lane == 0)
+        red[warp] = ss;
+    __syncthreads();
+    if (tid == 0) {
+        float t = 0.0f;
+#if FC_HC_RED == 8
+        for (int w = nwarps - 1; w >= 0; w--)   /* red: the warp partials in the other order */
+            t += red[w];
+#else
+        for (int w = 0; w < nwarps; w++)
+            t += red[w];
+#endif
+        *inv_s = 1.0f / sqrtf(t / (float)e + eps);
+    }
+    __syncthreads();
+    const float is = *inv_s;
+    #pragma unroll
+    for (int j = 0; j < FC_HC_NORM_PT; j++) {
+        const int i = tid + j * nt;
+        if (i < e)
+            Xn[base + i] = __fmul_rn(__fmul_rn(v[j], is), g[j]);
+    }
 }
 
 /* Launch 1b's weight loads for the first round of a stage, issued before the stage's Xn is in

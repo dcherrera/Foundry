@@ -22,7 +22,8 @@
  * bits against one-token calls; run the suite again with FC_HC_BATCH_MIN_N=2 to put every
  * batch through them, and with FC_HC_BATCH_MIN_N=0 for none.
  *
- * Red proof: build the PTX with NVCCFLAGS_EXTRA=-DFC_HC_RED=1, 2, 3 or 4 (hyper_conn.cu);
+ * Red proof: build the PTX with NVCCFLAGS_EXTRA=-DFC_HC_RED=1, 2, 3, 4 or 8 (hyper_conn.cu;
+ * 8 = the batched norm by stream, fc_hc_norm_s);
  * each mutation must fail this test.
  *
  * Build: make USE_CUDA=1 test-hyper-conn. `test_hyper_conn --timing N` runs only the timing
