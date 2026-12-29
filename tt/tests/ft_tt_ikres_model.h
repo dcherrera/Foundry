@@ -31,8 +31,18 @@
 #include <math.h>
 #include <stdint.h>
 #include <stdlib.h>
+#include <string.h>
 
 #include "ft_tt_ikattn_hilo_model.h"
+
+/* -inf from its bits: the INFINITY macro is undefined under -ffast-math (finite-math-only). */
+static inline float ft_ikr_neg_inf(void)
+{
+    const uint32_t bits = 0xff800000u;
+    float f;
+    memcpy(&f, &bits, sizeof(f));
+    return f;
+}
 
 /** x as three bf16 pieces whose sum is x exactly (finite x, no underflow). */
 static inline void ft_ikr_split3(float x, float *h, float *m, float *l)
@@ -125,7 +135,7 @@ static inline void ft_ikr_mix(const float *const *rows, int nr, const float *q, 
     for (int r = 0; r < nr; r++)
         inv[r] = 1.0f / sqrtf(ft_ikr_dot_card(NULL, rows[r], E, r / 2) / (float)E + 1e-6f);
     for (int j = 0; j < nq; j++) {
-        float s[32], mx = -INFINITY, l = 0.0f;
+        float s[32], mx = ft_ikr_neg_inf(), l = 0.0f;
         float *o = out + (size_t)j * (size_t)E;
 
         for (int r = 0; r < nr; r++) {
