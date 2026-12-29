@@ -569,6 +569,14 @@ void fc_matvec_q6k_ctx(fc_cuda_ctx *ctx, fc_buffer *w, fc_buffer *x,
                        fc_buffer *out, int rows, int cols, int row_stride);
 void fc_matvec_q80_ctx(fc_cuda_ctx *ctx, fc_buffer *w, fc_buffer *x,
                        fc_buffer *out, int rows, int cols, int row_stride);
+/* Up to FC_MATVEC_Q80_MULTI independent Q8_0 matvecs of one x (same cols; each part its own
+ * weight, rows, row_stride and output) in ONE launch: every output has the bits of
+ * fc_matvec_q80_ctx on its part (matvec_kquants.cu fc_matvec_q80_multi). One token. 0, or -1
+ * without the kernel or with bad arguments (nothing launched: the caller runs the parts). */
+#define FC_MATVEC_Q80_MULTI 4
+int fc_matvec_q80_multi_ctx(fc_cuda_ctx *ctx, int n_parts, fc_buffer *const *w,
+                            fc_buffer *const *out, const int *rows, const int *row_stride,
+                            fc_buffer *x, int cols);
 /* Bonsai native ternary (GGUF type 42, Q2_0_g128): conditional add/sub, no
  * dequant. Repack via fc_repack_weight(42, ...). Row pair per warp. */
 void fc_matvec_q2_0_ctx(fc_cuda_ctx *ctx, fc_buffer *w, fc_buffer *x,
