@@ -91,7 +91,9 @@ ifdef USE_METAL
               metal/kernels/fm_kernel_matvec_q3_k.m \
               metal/kernels/fm_kernel_matvec_q5_k.m \
               metal/kernels/fm_kernel_matvec_q6_k.m \
-              metal/kernels/fm_kernel_matvec_q8_0.m
+              metal/kernels/fm_kernel_matvec_q8_0.m \
+              metal/kernels/fm_kernel_bf16.m \
+              metal/kernels/fm_kernel_asr.m
   METAL_HDR = metal/fm_metal.h metal/fm_metal_internal.h $(wildcard metal/kernels/*.h)
   # Objective-C needs its own flags: no -std=c11, add -fobjc-arc
   OBJCFLAGS = -Wall -Wextra -O3 -ffast-math -fobjc-arc -DUSE_METAL -I.
@@ -201,7 +203,7 @@ safetensors/safetensors.o: safetensors/safetensors.c safetensors/safetensors.h
 	$(CC) $(CFLAGS) -c $< -o $@
 
 # Test targets
-test: test-progress test-tensor test-tokenizer test-safetensors test-lora test-rfa-train test-rfa-parallel test-data test-quantization test-export test-attention test-turboquant test-distributed test-eval test-optim test-hdc test-hybridmem test-threadpool test-rwkvx test-barswap test-pth test-q2-0-half-round test-encoder-math test-encoder-ref test-dit-audio-ref test-ingot ingot-shadow-check test-vocoder-math test-vocoder-ref test-vocoder-aux-ref test-vocoder-codec-ref test-dit-ref test-rife-ref
+test: test-progress test-tensor test-tokenizer test-safetensors test-lora test-rfa-train test-rfa-parallel test-data test-quantization test-export test-attention test-turboquant test-distributed test-eval test-optim test-hdc test-hybridmem test-threadpool test-rwkvx test-barswap test-pth test-q2-0-half-round test-encoder-math test-udiv test-encoder-ref test-dit-audio-ref test-ingot ingot-shadow-check test-vocoder-math test-vocoder-ref test-vocoder-aux-ref test-vocoder-codec-ref test-dit-ref test-rife-ref
 
 # Ingot: exact model file compression, the pinned submodule third_party/ingot
 # (github.com/dcherrera/Ingot; own Makefile, strict warnings). Foundry's ingot/ is the frozen
@@ -248,6 +250,13 @@ test-encoder-math: cuda/tests/test_encoder_math
 
 cuda/tests/test_encoder_math: cuda/tests/test_encoder_math.c cuda_kernels/encoder_math.h
 	$(CC) $(ENC_REF_CFLAGS) -o $@ $< -lm
+
+# The kernels' multiply-high division (cuda_kernels/fc_udiv.h) vs C division (host only).
+test-udiv: cuda/tests/test_udiv
+	./cuda/tests/test_udiv
+
+cuda/tests/test_udiv: cuda/tests/test_udiv.c cuda_kernels/fc_udiv.h
+	$(CC) $(ENC_REF_CFLAGS) -o $@ $<
 
 test-encoder-ref: cuda/tests/test_encoder_ref
 	./cuda/tests/test_encoder_ref
@@ -541,6 +550,24 @@ test-metal-rope: metal/tests/test_metal_rope
 metal/tests/test_metal_rope: metal/tests/test_metal_rope.c metal/tests/fm_golden_vectors.h $(METAL_SRC) $(METAL_HDR)
 	$(CC) $(OBJCFLAGS) -o $@ metal/tests/test_metal_rope.c $(METAL_SRC) -lm $(LDFLAGS_METAL)
 
+test-metal-bf16: metal/tests/test_metal_bf16
+	./metal/tests/test_metal_bf16
+
+metal/tests/test_metal_bf16: metal/tests/test_metal_bf16.c $(METAL_SRC) $(METAL_HDR)
+	$(CC) $(OBJCFLAGS) -o $@ metal/tests/test_metal_bf16.c $(METAL_SRC) -lm $(LDFLAGS_METAL)
+
+test-metal-asr: metal/tests/test_metal_asr
+	./metal/tests/test_metal_asr
+
+metal/tests/test_metal_asr: metal/tests/test_metal_asr.c $(METAL_SRC) $(METAL_HDR)
+	$(CC) $(OBJCFLAGS) -o $@ metal/tests/test_metal_asr.c $(METAL_SRC) -lm $(LDFLAGS_METAL)
+
+bench-matvec-bf16: metal/tests/bench_matvec_bf16
+	./metal/tests/bench_matvec_bf16
+
+metal/tests/bench_matvec_bf16: metal/tests/bench_matvec_bf16.c $(METAL_SRC) $(METAL_HDR)
+	$(CC) $(OBJCFLAGS) -o $@ metal/tests/bench_matvec_bf16.c $(METAL_SRC) -lm $(LDFLAGS_METAL)
+
 test-metal-norm: metal/tests/test_metal_norm
 	./metal/tests/test_metal_norm
 
@@ -642,6 +669,12 @@ test-metal-matvec-q6-k:
 	@echo "Metal disabled. Build with USE_METAL=1 to enable."
 test-metal-rope:
 	@echo "Metal disabled. Build with USE_METAL=1 to enable."
+test-metal-bf16:
+	@echo "Metal disabled. Build with USE_METAL=1 to enable."
+test-metal-asr:
+	@echo "Metal disabled. Build with USE_METAL=1 to enable."
+bench-matvec-bf16:
+	@echo "Metal disabled. Build with USE_METAL=1 to enable."
 test-metal-norm:
 	@echo "Metal disabled. Build with USE_METAL=1 to enable."
 test-metal-elementwise:
@@ -666,7 +699,7 @@ endif
 ifdef USE_CUDA
 cuda: cuda/fc_cuda.o
 
-cuda/fc_cuda.o: cuda/fc_cuda.c cuda/fc_cuda.h cuda/fc_cuda_ptx.h cuda/fc_megak.c cuda/fc_megak.h cuda/fc_cuda_encoder.c cuda/fc_cuda_encoder.h cuda/fc_cuda_dit_audio.c cuda/fc_cuda_dit_audio.h cuda/fc_conv1d_len.h cuda_kernels/megak_abi.h cuda_kernels/megak_reg.h cuda/fc_cuda_vocoder.c cuda/fc_cuda_vocoder_seq.c cuda/fc_cuda_vocoder.h cuda_kernels/vocoder_shapes.h cuda/fc_cuda_vocoder_aux.c cuda/fc_cuda_vocoder_codec.c cuda/fc_cuda_dit.c cuda/fc_cuda_dit.h cuda/fc_attn_bidir.h cuda/fc_cuda_rife.c cuda/fc_cuda_rife.h
+cuda/fc_cuda.o: cuda/fc_cuda.c cuda/fc_cuda.h cuda/fc_cuda_ptx.h cuda/fc_megak.c cuda/fc_megak.h cuda/fc_cuda_encoder.c cuda/fc_cuda_encoder.h cuda_kernels/fc_udiv.h cuda/fc_cuda_dit_audio.c cuda/fc_cuda_dit_audio.h cuda/fc_conv1d_len.h cuda_kernels/megak_abi.h cuda_kernels/megak_reg.h cuda/fc_cuda_vocoder.c cuda/fc_cuda_vocoder_seq.c cuda/fc_cuda_vocoder.h cuda_kernels/vocoder_shapes.h cuda/fc_cuda_vocoder_aux.c cuda/fc_cuda_vocoder_codec.c cuda/fc_cuda_dit.c cuda/fc_cuda_dit.h cuda/fc_attn_bidir.h cuda/fc_cuda_rife.c cuda/fc_cuda_rife.h cuda/fc_cuda_rows.c cuda/fc_cuda_rows.h
 	$(CC) $(CFLAGS) -c $< -o $@
 
 test-cuda: cuda/tests/test_cuda
@@ -791,6 +824,13 @@ test-widen-bf16: cuda/tests/test_widen_bf16
 cuda/tests/test_widen_bf16: cuda/tests/test_widen_bf16.c cuda/fc_cuda.c cuda/fc_cuda.h cuda/fc_cuda_ptx.h
 	$(CC) $(CFLAGS) -o $@ cuda/tests/test_widen_bf16.c cuda/fc_cuda.c -lm -ldl
 
+# Dense matvecs with one warp per row vs a double reference, timed against the block-per-row ones.
+test-matvec-rows: cuda/tests/test_matvec_rows
+	./cuda/tests/test_matvec_rows
+
+cuda/tests/test_matvec_rows: cuda/tests/test_matvec_rows.c cuda/fc_cuda.c cuda/fc_cuda.h cuda/fc_cuda_ptx.h cuda/fc_cuda_rows.c cuda/fc_cuda_rows.h
+	$(CC) $(CFLAGS) -fno-fast-math -o $@ cuda/tests/test_matvec_rows.c cuda/fc_cuda.c -lm -ldl
+
 # Two-die exchange ordered by device counters, direct and in a two-die graph (TP gathers).
 test-call-census: cuda/tests/test_call_census
 	./cuda/tests/test_call_census
@@ -871,13 +911,13 @@ cuda/tests/test_attn_flash_hd: cuda/tests/test_attn_flash_hd.c cuda/fc_cuda.c cu
 test-audio-encoder: cuda/tests/test_audio_encoder
 	./cuda/tests/test_audio_encoder
 
-cuda/tests/test_audio_encoder: cuda/tests/test_audio_encoder.c cuda/fc_cuda.c cuda/fc_cuda.h cuda/fc_cuda_ptx.h cuda/fc_cuda_encoder.c cuda/fc_cuda_encoder.h cuda/fc_cuda_dit.c cuda/fc_cuda_dit.h cuda/fc_attn_bidir.h cuda/fc_encoder_ref.c cuda/fc_encoder_ref.h cuda_kernels/encoder_math.h
+cuda/tests/test_audio_encoder: cuda/tests/test_audio_encoder.c cuda/fc_cuda.c cuda/fc_cuda.h cuda/fc_cuda_ptx.h cuda/fc_cuda_encoder.c cuda/fc_cuda_encoder.h cuda_kernels/fc_udiv.h cuda/fc_cuda_dit.c cuda/fc_cuda_dit.h cuda/fc_attn_bidir.h cuda/fc_encoder_ref.c cuda/fc_encoder_ref.h cuda_kernels/encoder_math.h
 	$(CC) $(CFLAGS) -fno-fast-math -ffp-contract=off -o $@ cuda/tests/test_audio_encoder.c cuda/fc_cuda.c cuda/fc_encoder_ref.c -lm -ldl
 
 # DiT / VAE kernels (dit_ops.cu, the general im2col and bidirectional attention in
 # audio_encoder.cu) vs their C references bit for bit, the Q8_0 + cuBLAS GEMM path's error
 # bound, and their times, at a 6B DiT's and a VAE's shapes (ONE K80 die). Own flags as above.
-DIT_GPU_DEPS = cuda/fc_cuda.c cuda/fc_cuda.h cuda/fc_cuda_ptx.h cuda/fc_cuda_encoder.c cuda/fc_cuda_encoder.h cuda/fc_cuda_dit.c cuda/fc_cuda_dit.h cuda/fc_attn_bidir.h cuda/fc_dit_ref.c cuda/fc_dit_ref.h cuda/fc_encoder_ref.c cuda/fc_encoder_ref.h cuda_kernels/encoder_math.h cuda_kernels/dit_math.h
+DIT_GPU_DEPS = cuda/fc_cuda.c cuda/fc_cuda.h cuda/fc_cuda_ptx.h cuda/fc_cuda_encoder.c cuda/fc_cuda_encoder.h cuda_kernels/fc_udiv.h cuda/fc_cuda_dit.c cuda/fc_cuda_dit.h cuda/fc_attn_bidir.h cuda/fc_dit_ref.c cuda/fc_dit_ref.h cuda/fc_encoder_ref.c cuda/fc_encoder_ref.h cuda_kernels/encoder_math.h cuda_kernels/dit_math.h
 test-dit-ops: cuda/tests/test_dit_ops cuda/tests/test_dit_gemm cuda/tests/test_dit_attn
 	./cuda/tests/test_dit_ops && ./cuda/tests/test_dit_gemm && ./cuda/tests/test_dit_attn
 
@@ -895,7 +935,7 @@ cuda/tests/test_dit_attn: cuda/tests/test_dit_attn.c $(DIT_GPU_DEPS)
 test-dit-audio: cuda/tests/test_dit_audio
 	./cuda/tests/test_dit_audio
 
-cuda/tests/test_dit_audio: cuda/tests/test_dit_audio.c cuda/fc_cuda.c cuda/fc_cuda.h cuda/fc_cuda_ptx.h cuda/fc_cuda_encoder.c cuda/fc_cuda_encoder.h cuda/fc_cuda_dit_audio.c cuda/fc_cuda_dit_audio.h cuda/fc_dit_audio_ref.c cuda/fc_dit_audio_ref.h cuda/fc_conv1d_len.h
+cuda/tests/test_dit_audio: cuda/tests/test_dit_audio.c cuda/fc_cuda.c cuda/fc_cuda.h cuda/fc_cuda_ptx.h cuda/fc_cuda_encoder.c cuda/fc_cuda_encoder.h cuda_kernels/fc_udiv.h cuda/fc_cuda_dit_audio.c cuda/fc_cuda_dit_audio.h cuda/fc_dit_audio_ref.c cuda/fc_dit_audio_ref.h cuda/fc_conv1d_len.h
 	$(CC) $(CFLAGS) -fno-fast-math -ffp-contract=off -o $@ cuda/tests/test_dit_audio.c cuda/fc_cuda.c cuda/fc_dit_audio_ref.c -lm -ldl
 # Vocoder (TTS) kernels (vocoder_ops.cu) vs their C references bit for bit at Kokoro /
 # Chatterbox shapes, with times (ONE K80 die). Own flags as above.
@@ -1087,7 +1127,7 @@ clean:
 	rm -f pth/tests/test_pth
 	rm -f examples/pth_convert
 	rm -f metal/*.o metal/kernels/*.o
-	rm -f metal/tests/test_metal metal/tests/test_metal_fc metal/tests/test_metal_gemm_batched metal/tests/test_metal_region metal/tests/test_metal_q3_k metal/tests/test_metal_matvec_q5_k metal/tests/test_metal_matvec_q6_k metal/tests/test_metal_rope metal/tests/test_metal_norm metal/tests/test_metal_elementwise
+	rm -f metal/tests/test_metal metal/tests/test_metal_fc metal/tests/test_metal_gemm_batched metal/tests/test_metal_region metal/tests/test_metal_q3_k metal/tests/test_metal_matvec_q5_k metal/tests/test_metal_matvec_q6_k metal/tests/test_metal_rope metal/tests/test_metal_norm metal/tests/test_metal_elementwise metal/tests/test_metal_bf16 metal/tests/test_metal_asr metal/tests/bench_matvec_bf16
 	rm -f metal/tests/test_gemm_q4_k metal/tests/test_gemm_q4_k_f16 metal/tests/bench_dispatch
 	rm -f cuda/*.o
 	rm -f cuda/tests/test_cuda cuda/tests/test_multi_ctx
@@ -1401,4 +1441,4 @@ compare-test: bin/compare_helper
 compare-test-quick: bin/compare_helper
 	cd tensor/testing_suite && python3 run_all.py --quick
 
-.PHONY: bench-dispatch all clean test test-progress test-tensor test-tokenizer test-safetensors test-lora test-data test-byte-data test-quantization test-export test-attention test-turboquant validate-turboquant test-distributed test-eval test-optim test-hdc test-hybridmem test-threadpool test-rwkvx test-rfa-train test-rfa-parallel test-barswap test-pth test-swarm test-metal test-cuda test-cuda-multi test-tt test-ingot submodule-check ingot-shadow-check ingot-fc ingot-fc-gpu test-encoder-math test-encoder-ref test-audio-encoder test-attn-flash-hd test-dit-audio-ref test-dit-audio vram-persist compute-persist xcard-persist roundrobin-persist gpu-switch-probe worker-switch gpu-owner examples train bench-hybridmem rwkvx-generate rfa-generate rfa-train rfa-lora-merge quantize-model pth-convert swarm swarm-bin compare-helper compare-test compare-test-quick $(MODULES) test-vocoder-math test-vocoder-ref test-vocoder-ops test-vocoder-aux-ref test-vocoder-codec-ref test-dit-ref test-dit-ops test-rife-ref test-rife-ops
+.PHONY: bench-dispatch all clean test test-progress test-tensor test-tokenizer test-safetensors test-lora test-data test-byte-data test-quantization test-export test-attention test-turboquant validate-turboquant test-distributed test-eval test-optim test-hdc test-hybridmem test-threadpool test-rwkvx test-rfa-train test-rfa-parallel test-barswap test-pth test-swarm test-metal test-cuda test-cuda-multi test-tt test-ingot submodule-check ingot-shadow-check ingot-fc ingot-fc-gpu test-encoder-math test-udiv test-encoder-ref test-audio-encoder test-attn-flash-hd test-dit-audio-ref test-dit-audio vram-persist compute-persist xcard-persist roundrobin-persist gpu-switch-probe worker-switch gpu-owner examples train bench-hybridmem rwkvx-generate rfa-generate rfa-train rfa-lora-merge quantize-model pth-convert swarm swarm-bin compare-helper compare-test compare-test-quick $(MODULES) test-vocoder-math test-vocoder-ref test-vocoder-ops test-vocoder-aux-ref test-vocoder-codec-ref test-dit-ref test-dit-ops test-rife-ref test-rife-ops test-matvec-rows

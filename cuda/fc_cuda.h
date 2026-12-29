@@ -2239,6 +2239,7 @@ int fc_qsa_attn_decode_kvt_ctx(fc_cuda_ctx *ctx, fc_buffer *q, fc_buffer *z,
 #include "cuda/fc_cuda_dit_audio.h"
 #include "cuda/fc_cuda_vocoder.h"
 #include "cuda/fc_cuda_rife.h"
+#include "cuda/fc_cuda_rows.h"
 
 #ifdef __cplusplus
 }

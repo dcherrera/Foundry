@@ -10,10 +10,11 @@
  * width), the FFN at 10,240 through a fused [T][2F] gate|up buffer, RoPE over 30 heads of
  * 128, GroupNorm (32 groups, eps 1e-6, + SiLU) and upsample at the decoder's
  * channels x resolutions up to 128 x 1024^2, im2col for 3x3 s1 and the s2 (0,1,0,1)
- * downsample. The GEMM path (Q8_0 dequant + cuBLAS) is cuda/tests/test_dit_gemm.c.
+ * downsample, and one im2col call split into many launches (both row orders, 2 images).
+ * The GEMM path (Q8_0 dequant + cuBLAS) is cuda/tests/test_dit_gemm.c.
  *
  * Red proof: cuda/tests/run_dit_gate.sh rebuilds dit_ops.ptx with -DFC_DIT_RED=1..8 (and
- * audio_encoder.ptx with -DFC_ENC_RED=3 for im2col); each build must end "gate=FAIL".
+ * audio_encoder.ptx with -DFC_ENC_RED=3 and 9 for im2col); each build must end "gate=FAIL".
  *
  * Build: make USE_CUDA=1 cuda/tests/test_dit_ops (no fast-math, no FMA contraction).
  * Run:   CUDA_VISIBLE_DEVICES=<die> ./cuda/tests/test_dit_ops [quick]
@@ -276,6 +277,30 @@ static void test_im2col(int C, int H, int W, int stride)
     free(x), free(r);
 }
 
+/* One im2col call split into launches of 7 col rows (the chunk limit set to 7 rows + 5
+ * elements): rows past the first launch must land at their own place. s1 pad 1, B images. */
+static void test_im2col_launches(int B, int C, int H, int W, int order)
+{
+    size_t n = (size_t)B * C * H * W, ncol = (size_t)B * H * W * C * 9;
+    float *x = host_rand(n, -1, 1), *r = malloc(sizeof(float) * ncol);
+    fc_buffer *bx = up(x, n * 4), *bcol = up(NULL, ncol * 4);
+    fc_ref_im2col_3x3(x, r, B, C, H, W, C * H * W, H * W, W, 1, order, 1, 1, 1, 0, H, W);
+    fc_im2col_ex_shape s = { { B, C, H, W, C * H * W, H * W, W, 1, order }, 1, 1, 1, 1, 1, 0, 0 };
+    size_t prev = fc_im2col_chunk_elems_set((size_t)C * 9 * 7 + 5);
+    int rc = fc_im2col_3x3_ctx(g_ctx, bx, bcol, &s);
+    fc_im2col_chunk_elems_set(prev);
+    char nm[64];
+    snprintf(nm, sizeof nm, "im2col %d launches B%d order %d %dx%dx%d", (B * H * W + 6) / 7, B,
+             order, C, H, W);
+    if (rc != 0) {
+        printf("FAIL %s: rc %d\n", nm, rc);
+        g_fail = 1;
+    }
+    expect_same(nm, bcol, r, ncol);
+    fc_buffer_free(bx), fc_buffer_free(bcol);
+    free(x), free(r);
+}
+
 int main(int argc, char **argv)
 {
     int quick = argc > 1 && strcmp(argv[1], "quick") == 0;
@@ -314,6 +339,8 @@ int main(int argc, char **argv)
     test_im2col(128, 96, 80, 1);
     test_im2col(128, 96, 80, 2);
     test_im2col(16, 128, 128, 1);
+    test_im2col_launches(2, 5, 13, 11, 0);
+    test_im2col_launches(2, 5, 13, 11, 1);
     fc_cuda_ctx_free(g_ctx);
     printf("RESULT gate=%s\n", g_fail ? "FAIL" : "PASS");
     return g_fail ? 1 : 0;

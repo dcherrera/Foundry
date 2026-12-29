@@ -65,6 +65,11 @@ typedef struct {
 int fc_im2col_3x3_ctx(fc_cuda_ctx *ctx, fc_buffer *x, fc_buffer *col,
                       const fc_im2col_ex_shape *shape);
 
+/* Tests: col elements per im2col launch (whole rows; default and cap 2^31 - 1 - 256, the
+ * kernel's 32-bit index), so a small value runs a call as several launches; 0 restores the
+ * default. Returns the previous value. Not thread-safe; no other caller. */
+size_t fc_im2col_chunk_elems_set(size_t elems);
+
 /* Bidirectional attention inside windows: window w = rows [cu_seqlens[w], cu_seqlens[w+1])
  * (device ints, n_win + 1 of them); head h = columns [64h, 64h + 64). q, k, v rows have
  * stride ld_qkv floats (views of one fused buffer work: fc_buffer_offset_view), out rows

@@ -57,6 +57,8 @@ NSString *fm_kernel_msl_matvec_q8(void);
 NSString *fm_kernel_msl_matvec_q4_k(void);
 NSString *fm_kernel_msl_convert(void);
 NSString *fm_kernel_msl_rope(void);
+NSString *fm_kernel_msl_bf16(void);
+NSString *fm_kernel_msl_asr(void);
 NSString *fm_kernel_msl_matvec_q3_k(void);
 NSString *fm_kernel_msl_matvec_q5_k(void);
 NSString *fm_kernel_msl_matvec_q6_k(void);

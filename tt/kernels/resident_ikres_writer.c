@@ -18,6 +18,7 @@
 #include <stdint.h>
 
 #include "ft_tensix_dataflow.h"
+#include "resident_busy_clock.h"
 #include "resident_group_pull.h"
 #include "resident_queue_protocol.h"
 
@@ -44,6 +45,7 @@ void kernel_main(void)
 
         ctx.aborting = false;
         ftq_status_set(&ctx, kStateExec);
+        const uint32_t busy_started = ftq_busy_pickup(&ctx);
 
         volatile FTQ_L1_PTR uint32_t *descriptor = ftq_descriptor(&ctx);
         const uint32_t opcode = descriptor[kDescOpcode];
@@ -62,6 +64,7 @@ void kernel_main(void)
 
         ctx.cursor++;
         ctx.control[kFieldGroupDone] = group_sequence;
+        ftq_busy_publish(&ctx, busy_started); /* control words 12-15 (resident_busy_clock.h) */
         // Token before count: a host that sees the count is entitled to trust the token it reads next.
         ctx.control[kFieldCompletedToken] = token;
         ctx.control[kFieldCompletedCount] = ++completed;

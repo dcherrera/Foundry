@@ -12,7 +12,7 @@
 # 3. on the die (CUDA_VISIBLE_DEVICES from the scheduler): test_audio_encoder (the head-dim-64
 #    attention and stem im2col unchanged), test_dit_ops, test_dit_gemm, test_dit_attn must
 #    PASS; every red must FAIL: dit_ops.ptx with -DFC_DIT_RED=1..8, audio_encoder.ptx with
-#    -DFC_ENC_RED=1..8 (each against the test that covers it), test_dit_gemm "red"; the clean
+#    -DFC_ENC_RED=1..9 (each against the test that covers it), test_dit_gemm "red"; the clean
 #    header is rebuilt and must match the first build. The green header is copied to <out>.
 # The tree must be writable (it rebuilds cuda_kernels/*.ptx, cuda/fc_cuda_ptx.h and the tests).
 #
@@ -118,7 +118,7 @@ red() {
 for n in 1 2 3 4 5 6 8; do red dit_ops "-DFC_DIT_RED=$n" test_dit_ops quick; done
 red dit_ops "-DFC_DIT_RED=7" test_dit_gemm quick
 for n in 1 2 3 4 5; do red audio_encoder "-DFC_ENC_RED=$n" test_audio_encoder; done
-red audio_encoder "-DFC_ENC_RED=3" test_dit_ops quick
+for n in 3 9; do red audio_encoder "-DFC_ENC_RED=$n" test_dit_ops quick; done
 for n in 4 6 7 8; do red audio_encoder "-DFC_ENC_RED=$n" test_dit_attn quick; done
 
 build "" audio_encoder dit_ops || fail "restore build"
