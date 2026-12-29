@@ -111,7 +111,7 @@ FTP_INLINE uint64_t ftp_shl64(uint64_t x, uint32_t n)
  * host's hardware). 32-bit arithmetic only: no 64-bit shifts, no runtime calls. */
 
 /** a * b, round to nearest even. */
-FTP_INLINE __attribute__((noinline)) float ftp_fmul(float a, float b)
+static __attribute__((noinline, unused)) float ftp_fmul(float a, float b)
 {
     union { float f; uint32_t u; } x, y, r;
     uint32_t ea, eb, ma, mb, hi, lo, m, rem, half, sign;
@@ -160,7 +160,7 @@ FTP_INLINE __attribute__((noinline)) float ftp_fmul(float a, float b)
 }
 
 /** a + b, round to nearest even. */
-FTP_INLINE __attribute__((noinline)) float ftp_fadd(float a, float b)
+static __attribute__((noinline, unused)) float ftp_fadd(float a, float b)
 {
     union { float f; uint32_t u; } x, y, r;
     uint32_t ea, eb, ma, mb, d, m, g, sign, t;
