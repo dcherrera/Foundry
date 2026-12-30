@@ -699,7 +699,7 @@ endif
 ifdef USE_CUDA
 cuda: cuda/fc_cuda.o
 
-cuda/fc_cuda.o: cuda/fc_cuda.c cuda/fc_cuda.h cuda/fc_cuda_ptx.h cuda/fc_megak.c cuda/fc_megak.h cuda/fc_cuda_encoder.c cuda/fc_cuda_encoder.h cuda_kernels/fc_udiv.h cuda/fc_cuda_dit_audio.c cuda/fc_cuda_dit_audio.h cuda/fc_conv1d_len.h cuda_kernels/megak_abi.h cuda_kernels/megak_reg.h cuda/fc_cuda_vocoder.c cuda/fc_cuda_vocoder_seq.c cuda/fc_cuda_vocoder.h cuda_kernels/vocoder_shapes.h cuda/fc_cuda_vocoder_aux.c cuda/fc_cuda_vocoder_codec.c cuda/fc_cuda_dit.c cuda/fc_cuda_dit.h cuda/fc_attn_bidir.h cuda/fc_cuda_rife.c cuda/fc_cuda_rife.h cuda/fc_cuda_rows.c cuda/fc_cuda_rows.h
+cuda/fc_cuda.o: cuda/fc_cuda.c cuda/fc_cuda.h cuda/fc_cuda_ptx.h cuda/fc_megak.c cuda/fc_megak.h cuda/fc_cuda_encoder.c cuda/fc_cuda_encoder.h cuda_kernels/fc_udiv.h cuda/fc_cuda_dit_audio.c cuda/fc_cuda_dit_audio.h cuda/fc_conv1d_len.h cuda_kernels/megak_abi.h cuda_kernels/megak_reg.h cuda/fc_cuda_vocoder.c cuda/fc_cuda_vocoder_seq.c cuda/fc_cuda_vocoder.h cuda_kernels/vocoder_shapes.h cuda/fc_cuda_vocoder_aux.c cuda/fc_cuda_vocoder_codec.c cuda/fc_cuda_dit.c cuda/fc_cuda_dit.h cuda/fc_attn_bidir.h cuda/fc_cuda_rife.c cuda/fc_cuda_rife.h cuda/fc_cuda_rows.c cuda/fc_cuda_rows.h cuda/fc_xboard.c cuda/fc_xboard.h
 	$(CC) $(CFLAGS) -c $< -o $@
 
 test-cuda: cuda/tests/test_cuda
@@ -858,6 +858,12 @@ test-xchg-2d: cuda/tests/test_xchg_2d
 
 cuda/tests/test_xchg_2d: cuda/tests/test_xchg_2d.c cuda/fc_cuda.c cuda/fc_cuda.h cuda/fc_cuda_ptx.h
 	$(CC) $(CFLAGS) -o $@ cuda/tests/test_xchg_2d.c cuda/fc_cuda.c -lm -ldl
+
+test-xboard: cuda/tests/test_xboard
+	./cuda/tests/test_xboard
+
+cuda/tests/test_xboard: cuda/tests/test_xboard.c cuda/fc_cuda.c cuda/fc_cuda.h cuda/fc_cuda_ptx.h cuda/fc_xboard.c cuda/fc_xboard.h
+	$(CC) $(CFLAGS) -o $@ cuda/tests/test_xboard.c cuda/fc_cuda.c -lm -ldl
 # Grouped MoE Q8_0 gate+up / down split by output rows bit-exact vs the full launch (tensor-parallel MoE).
 test-moe-q80-rowsplit: cuda/tests/test_moe_q80_rowsplit
 	./cuda/tests/test_moe_q80_rowsplit
