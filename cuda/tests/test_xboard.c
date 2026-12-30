@@ -181,7 +181,7 @@ static void run_direct(size_t row, long height)
     ASSERT_TRUE(ok);
     printf("    %d ranks on %d boards, %zu x %zu B rows%s: 4 sites x 30 rounds byte-exact\n", g_n,
            fc_xb_group_boards(t.g), t.sh.height, row, height < 0 ? ", rank 1 empty" : "");
-    if (ok) {   /* refusals */
+    if (ok && height > 0) {   /* refusals (with an empty run, an "overlap" is legal) */
         shape bad = t.sh;
         bad.off[1] = bad.off[0];   /* overlapping runs */
         ASSERT_TRUE(fc_xb_gather_async(t.g, 0, 0, t.dst[0], t.src[0][0], bad.width[0], bad.width, bad.off,
