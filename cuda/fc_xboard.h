@@ -44,7 +44,8 @@ int fc_xb_reset(fc_xb_group *g);
 /* Rank `rank`'s call for `site`, queued on ctx[rank]'s stream. src holds `height` runs of width[rank] bytes,
  * src_pitch apart; afterwards every rank's dst holds rank r's run h at off[r] + h * dst_pitch, for every r.
  * dst_of[r] is rank r's dst (owned by ctx[r]; the partner's is written over the peer link). width, off,
- * src_pitch, dst_pitch in 16-byte multiples; runs must not overlap and must fit dst_pitch; height <= 65535;
+ * src_pitch, dst_pitch in 16-byte multiples (a width may be 0: that rank contributes nothing); runs must not
+ * overlap and must fit dst_pitch; height <= 65535;
  * width[r] * height <= part_bytes. Every rank passes the same width / off / dst_pitch / height for a call.
  * Returns -1 with nothing queued on a bad shape, wrong owners or a PTX without the kernel. */
 int fc_xb_gather_async(fc_xb_group *g, int rank, int site, fc_buffer *const *dst_of, fc_buffer *src,

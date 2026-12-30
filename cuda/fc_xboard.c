@@ -221,13 +221,13 @@ int fc_xb_gather_async(fc_xb_group *g, int rank, int site, fc_buffer *const *dst
     fc_xb_kargs a;
     memset(&a, 0, sizeof(a));
     for (int r = 0; r < g->n; r++) {
-        if (width[r] == 0 || (width[r] | off[r]) % 16 || off[r] + width[r] > dst_pitch ||
+        if ((width[r] | off[r]) % 16 || off[r] + width[r] > dst_pitch ||
             width[r] * (size_t)height > g->part16 * 16 ||
             off[r] + (size_t)(height - 1) * dst_pitch + width[r] > dst->size ||
             (pdst && off[r] + (size_t)(height - 1) * dst_pitch + width[r] > pdst->size))
             return -1;
         for (int s = 0; s < r; s++)
-            if (off[r] < off[s] + width[s] && off[s] < off[r] + width[r])
+            if (width[r] && width[s] && off[r] < off[s] + width[s] && off[s] < off[r] + width[r])
                 return -1;   /* overlapping runs */
         a.w16[r] = (int)(width[r] / 16);
         a.off16[r] = (int)(off[r] / 16);

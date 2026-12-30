@@ -99,10 +99,17 @@ static void new_sources(rig *t, int i)
     }
 }
 
-static int rig_init(rig *t, size_t row, size_t height)
+/* height < 0: |height| rows, rank 1's run empty (its share goes to rank 0). */
+static int rig_init(rig *t, size_t row, long height_arg)
 {
     memset(t, 0, sizeof(*t));
+    const size_t height = (size_t)(height_arg < 0 ? -height_arg : height_arg);
     t->sh = make_shape(row, height, g_n);
+    if (height_arg < 0) {
+        t->sh.width[0] += t->sh.width[1];
+        t->sh.width[1] = 0;
+        t->sh.off[1] = 0;
+    }
     t->g = fc_xb_group_new(g_ctx, g_n, SITES, t->sh.width[0] * height);
     if (!t->g)
         return 0;
@@ -110,9 +117,10 @@ static int rig_init(rig *t, size_t row, size_t height)
     int ok = zero != NULL;
     for (int i = 0; ok && i < SETS; i++)
         for (int r = 0; ok && r < g_n; r++) {
-            t->host[i][r] = malloc(t->sh.width[r] * height);
+            const size_t sb = t->sh.width[r] ? t->sh.width[r] * height : 16;
+            t->host[i][r] = malloc(sb);
             ok = t->host[i][r] != NULL;
-            t->src[i][r] = ok ? fc_buffer_from_ptr_ctx(g_ctx[r], zero, t->sh.width[r] * height) : NULL;
+            t->src[i][r] = ok ? fc_buffer_from_ptr_ctx(g_ctx[r], zero, sb) : NULL;
             t->dst[i][r] = ok ? fc_buffer_from_ptr_ctx(g_ctx[r], zero, row * height) : NULL;
             ok = t->src[i][r] && t->dst[i][r];
         }
@@ -158,7 +166,7 @@ static int set_ok(rig *t, int i)
     return ok;
 }
 
-static void run_direct(size_t row, size_t height)
+static void run_direct(size_t row, long height)
 {
     rig t;
     int ok = rig_init(&t, row, height);
@@ -171,8 +179,8 @@ static void run_direct(size_t row, size_t height)
             ok = ok && set_ok(&t, s);
         }
     ASSERT_TRUE(ok);
-    printf("    %d ranks on %d boards, %zu x %zu B rows: 4 sites x 30 rounds byte-exact\n", g_n,
-           fc_xb_group_boards(t.g), height, row);
+    printf("    %d ranks on %d boards, %zu x %zu B rows%s: 4 sites x 30 rounds byte-exact\n", g_n,
+           fc_xb_group_boards(t.g), t.sh.height, row, height < 0 ? ", rank 1 empty" : "");
     if (ok) {   /* refusals */
         shape bad = t.sh;
         bad.off[1] = bad.off[0];   /* overlapping runs */
@@ -195,6 +203,7 @@ static void test_direct(void)
 {
     run_direct(16384, 1);
     run_direct(2048, 9);
+    run_direct(16384, -1);   /* rank 1 contributes nothing (a rank without the layer's heads) */
 }
 
 static void test_waits(void)
