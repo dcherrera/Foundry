@@ -8,8 +8,12 @@
  *     kernel's shared-memory copy: read where they are) the same;
  *   - fc_q80r_check: every row of both shards equals its raw bytes; one flipped word in a
  *     shard's copy is caught, and restoring it clears the check;
- *   - timing: gather_q80r against gather_q80, per launch, n = 1 and n = 256.
- * Red: the PTX built with -DQ80R_RED=1 (code context without the median) must fail.
+ *   - checkpoints (fc_q80r_ckpt_build) every 2, 3, 4 and 8 rows: the gather from them
+ *     bit-identical to the raw gather, n = 1 and 7, both shards;
+ *   - timing: gather_q80r against gather_q80, with and without checkpoints, per launch, n = 1
+ *     and n = 256.
+ * Red: the PTX built with -DQ80R_RED=1 (code context without the median) or -DFC_Q80R_CK_RED=1
+ * (checkpoints without the amax reference) must fail.
  */
 #include "lib/test.h"
 #include "cuda/fc_cuda.h"
@@ -121,7 +125,7 @@ static int setup(void) {
         s->table = fc_buffer_from_ptr_ctx(g_ctx, g_raw + s->begin * RB, (s->end - s->begin) * RB);
         s->area = fc_buffer_from_ptr_ctx(g_ctx, s->area_host, s->area_bytes);
         s->s = (fc_q80r_shard){s->area, b1 - b0, g_image, rpb,
-                               ingot_qrow_reader_group_rows(g_reader)};
+                               ingot_qrow_reader_group_rows(g_reader), NULL, 0};
         if (!s->table || !s->area)
             return -1;
     }
@@ -185,6 +189,79 @@ static void test_gather_bit_identical(void) {
     }
 }
 
+/* Checkpoints every 2, 3, 4 and 8 rows (both shards): the gather from them equals the raw
+ * gather at n = 1 and 7 (edge rows, then random), and building them flags no corrupt stream. */
+static fc_buffer *build_ckpt(shard *s, unsigned int every) {
+    const unsigned long long n_rows = s->end - s->begin;
+    const size_t bytes = fc_q80r_ckpt_bytes(&s->s, n_rows, every);
+    int zero = 0, flag = 1;
+    fc_buffer *ck = bytes ? fc_buffer_alloc_ctx(g_ctx, bytes) : NULL;
+    fc_buffer *err = fc_buffer_from_ptr_ctx(g_ctx, &zero, sizeof(zero));
+    if (!ck || !err || fc_q80r_ckpt_build_ctx(g_ctx, &s->s, n_rows, every, COLS / 32, ck, err)) {
+        fc_buffer_free(ck);
+        fc_buffer_free(err);
+        return NULL;
+    }
+    fc_sync_ctx(g_ctx);
+    fc_buffer_to_cpu_n(err, &flag, sizeof(flag));
+    fc_buffer_free(err);
+    if (flag) {
+        fc_buffer_free(ck);
+        return NULL;
+    }
+    return ck;
+}
+
+static void test_gather_checkpoints(void) {
+    static const unsigned int evs[] = {2, 3, 4, 8};
+    static const int ns[] = {1, 7};
+    ASSERT_TRUE(fc_q80r_ckpt_available_ctx(g_ctx));
+    for (size_t e = 0; e < sizeof(evs) / sizeof(evs[0]); e++) {
+        fc_buffer *ck[2];
+        for (int i = 0; i < 2; i++) {
+            ck[i] = build_ckpt(&g_sh[i], evs[e]);
+            ASSERT_TRUE(ck[i] != NULL);
+        }
+        int diff = 0;
+        for (size_t k = 0; k < sizeof(ns) / sizeof(ns[0]); k++) {
+            const int n = ns[k];
+            const size_t pb = (size_t)n * HEADS * COLS * sizeof(float);
+            unsigned long long *ids = malloc((size_t)n * HEADS * 8);
+            make_rows(ids, n);
+            fc_buffer *rows = fc_buffer_from_ptr_ctx(g_ctx, ids, (size_t)n * HEADS * 8);
+            fc_buffer *pa = fc_buffer_alloc_ctx(g_ctx, pb), *pr = fc_buffer_alloc_ctx(g_ctx, pb);
+            fc_buffer *ma = fc_buffer_alloc_ctx(g_ctx, (size_t)n * 8);
+            fc_buffer *mr = fc_buffer_alloc_ctx(g_ctx, (size_t)n * 8);
+            float *a = malloc(pb), *r = malloc(pb);
+            for (int i = 0; i < 2 && ck[i]; i++) {
+                shard *s = &g_sh[i];
+                fc_q80r_shard sc = s->s;
+                sc.ckpt = ck[i];
+                sc.ckpt_every = evs[e];
+                ASSERT_INT_EQ(0, fc_ple_gather_q80_ctx(g_ctx, s->table, rows, pa, ma, n, HEADS,
+                                                       COLS, s->begin, s->end));
+                ASSERT_INT_EQ(0, fc_ple_gather_q80r_ctx(g_ctx, &sc, rows, pr, mr, NULL, n, HEADS,
+                                                        COLS, s->begin, s->end));
+                fc_sync_ctx(g_ctx);
+                fc_buffer_to_cpu_n(pa, a, pb);
+                fc_buffer_to_cpu_n(pr, r, pb);
+                diff += memcmp(a, r, pb) != 0;
+            }
+            fc_buffer *bufs[] = {rows, pa, pr, ma, mr};
+            for (size_t b = 0; b < sizeof(bufs) / sizeof(bufs[0]); b++)
+                fc_buffer_free(bufs[b]);
+            free(ids);
+            free(a);
+            free(r);
+        }
+        printf("  checkpoints every %u: partials %s on both shards (n 1, 7)\n", evs[e],
+               diff ? "DIFFER" : "bit-identical");
+        ASSERT_INT_EQ(0, diff);
+        fc_buffer_free(ck[0]);
+        fc_buffer_free(ck[1]);
+    }
+}
+
 /* Groups of 256 rows: each stream (~16,000 words) is longer than a warp's shared copy, so the
  * gather reads it from global memory; partials must still equal the raw gather's. */
 static void test_gather_long_groups(void) {
@@ -212,7 +289,7 @@ static void test_gather_long_groups(void) {
     fc_buffer *img = fc_buffer_from_ptr_ctx(g_ctx, image, INGOT_Q8_ROW_IMAGE_BYTES);
     sh.table = fc_buffer_from_ptr_ctx(g_ctx, raw, (size_t)LROWS * RB);
     sh.area = fc_buffer_from_ptr_ctx(g_ctx, sh.area_host, sh.area_bytes);
-    sh.s = (fc_q80r_shard){sh.area, blocks, img, rpb, 256};
+    sh.s = (fc_q80r_shard){sh.area, blocks, img, rpb, 256, NULL, 0};
     unsigned long long ids[N * HEADS];
     for (int i = 0; i < N * HEADS; i++)   /* late rows of their groups first: the longest decodes */
         ids[i] = i < 8 ? (unsigned long long)(256 * i + 255) : test_next() % LROWS;
@@ -299,13 +376,19 @@ static void test_report_timing(void) {
         fc_buffer *rows = fc_buffer_from_ptr_ctx(g_ctx, ids, (size_t)n * HEADS * 8);
         fc_buffer *p = fc_buffer_alloc_ctx(g_ctx, (size_t)n * HEADS * COLS * sizeof(float));
         fc_buffer *m = fc_buffer_alloc_ctx(g_ctx, (size_t)n * 8);
-        double us[2];
-        for (int v = 0; v < 2; v++) {
+        static const unsigned int evs[4] = {0, 0, 4, 2};   /* arms 2, 3: checkpoints */
+        double us[4];
+        for (int v = 0; v < 4; v++) {
             shard *s = &g_sh[0];
+            fc_q80r_shard sc = s->s;
+            fc_buffer *ck = evs[v] ? build_ckpt(s, evs[v]) : NULL;
+            ASSERT_TRUE(!evs[v] || ck);
+            sc.ckpt = ck;
+            sc.ckpt_every = evs[v];
             fc_sync_ctx(g_ctx);
             double t0 = now_us();
             for (int r = 0; r < reps; r++) {
-                int rc = v ? fc_ple_gather_q80r_ctx(g_ctx, &s->s, rows, p, m, NULL, n, HEADS, COLS,
+                int rc = v ? fc_ple_gather_q80r_ctx(g_ctx, &sc, rows, p, m, NULL, n, HEADS, COLS,
                                                     s->begin, s->end)
                            : fc_ple_gather_q80_ctx(g_ctx, s->table, rows, p, m, n, HEADS, COLS,
                                                    s->begin, s->end);
@@ -313,9 +396,11 @@ static void test_report_timing(void) {
                 fc_sync_ctx(g_ctx);
             }
             us[v] = (now_us() - t0) / reps;
+            fc_buffer_free(ck);
         }
-        printf("  n %d (%d rows): gather_q80 %.1f us, gather_q80r %.1f us per launch (synced)\n",
-               n, n * HEADS, us[0], us[1]);
+        printf("  n %d (%d rows): gather_q80 %.1f us, gather_q80r %.1f us, checkpoints every 4 %.1f "
+               "us, every 2 %.1f us per launch (synced)\n", n, n * HEADS, us[0], us[1], us[2],
+               us[3]);
         fc_buffer_free(rows);
         fc_buffer_free(p);
         fc_buffer_free(m);
@@ -334,6 +419,7 @@ int main(void) {
         return 1;
     }
     RUN_TEST(gather_bit_identical);
+    RUN_TEST(gather_checkpoints);
     RUN_TEST(gather_long_groups);
     RUN_TEST(check_every_row);
     RUN_TEST(report_timing);

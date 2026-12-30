@@ -2063,14 +2063,28 @@ typedef struct {
     fc_buffer *image;
     unsigned long long rows_per_block;
     unsigned int group_rows;
+    fc_buffer *ckpt;            /* optional (fc_q80r_ckpt_build_ctx; NULL: none) */
+    unsigned int ckpt_every;    /* rows between its checkpoints inside a group */
 } fc_q80r_shard;
 
 /* 1 when the row access kernels loaded (fc_ple_gather_q80r, fc_q80r_check). */
 int fc_ple_q80r_available_ctx(fc_cuda_ctx *ctx);
 
+/* Checkpoints of a row access shard: each group's decoder state (16 bytes) before its rows
+ * every, 2 every, .. (1 <= every < group_rows, rows_per_block a multiple of group_rows), so a
+ * gathered row decodes at most every rows instead of up to group_rows. fc_q80r_ckpt_bytes: the
+ * table's size for a shard of n_rows local rows (0 on a bad shape). fc_q80r_ckpt_build_ctx
+ * decodes every group once into ckpt (that many bytes; err, optional int, set on a corrupt
+ * stream); the caller then sets s->ckpt and s->ckpt_every. 1 / 0 for available, 0 or -1. */
+int fc_q80r_ckpt_available_ctx(fc_cuda_ctx *ctx);
+size_t fc_q80r_ckpt_bytes(const fc_q80r_shard *s, unsigned long long n_rows, unsigned int every);
+int fc_q80r_ckpt_build_ctx(fc_cuda_ctx *ctx, const fc_q80r_shard *s, unsigned long long n_rows,
+                           unsigned int every, int nblk, fc_buffer *ckpt, fc_buffer *err);
+
 /* fc_ple_gather_q80_ctx on a row access shard (row_begin a multiple of rows_per_block,
- * head_dim <= 256): every owned row decoded on the die, same output bits. err (optional, int)
- * is set to 1 on a corrupt stream. */
+ * head_dim <= 256): every owned row decoded on the die, same output bits (from the shard's
+ * checkpoints when it has them, decode steps only). err (optional, int) is set to 1 on a
+ * corrupt stream. */
 int fc_ple_gather_q80r_ctx(fc_cuda_ctx *ctx, const fc_q80r_shard *s, fc_buffer *rows,
                            fc_buffer *partial, fc_buffer *mask, fc_buffer *err, int n,
                            int n_heads, int head_dim, unsigned long long row_begin,
