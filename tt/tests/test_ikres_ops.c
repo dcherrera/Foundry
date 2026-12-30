@@ -72,6 +72,34 @@ int main(void)
                       s = fir_decode(w), !fir_shape_is_valid(&s)), "");
     ft_tt_test_check("nine rows are refused", ft_tt_op_ikres_mix_words(&c, rows, 9, 1, &a, NULL, &b, 0, w) == FT_TT_EINVAL, "");
     ft_tt_test_check("outputs closer than a strip are refused", ft_tt_op_ikres_mix_words(&c, rows, 2, 2, &a, NULL, &b, 2048u, w) == FT_TT_EINVAL, "");
+    ft_tt_test_check("MIX to the pool encodes",
+                     ft_tt_op_ikres_mix_pool_words(&c, rows, 6, 4, &a, &b, T * 2048u, 20u, w) == FT_TT_OK, "");
+    s = fir_decode(w);
+    ft_tt_test_check_fmt("MIX to the pool decodes (flag, no norm, outputs from 20)",
+                         s.mode == kIrModeMix && s.flags == kIrFlagPool && s.pool_out == 20u && s.nq == 4u &&
+                             fir_shape_is_valid(&s) && s.self_x == 11u,
+                         "flags %u pool %u", s.flags, s.pool_out);
+    ft_tt_test_check("a pool output among the rows is refused",
+                     ft_tt_op_ikres_mix_pool_words(&c, rows, 6, 4, &a, &b, T * 2048u, 2u, w) == FT_TT_EINVAL, "");
+    ft_tt_test_check("a MIX with both the norm and the pool is invalid",
+                     (ft_tt_op_ikres_mix_pool_words(&c, rows, 6, 1, &a, &b, T * 2048u, 20u, w),
+                      w[kIrMode] |= (uint32_t)kIrFlagNorm << 8, s = fir_decode(w), !fir_shape_is_valid(&s)), "");
+    ft_tt_test_check("CTL words encode", ft_tt_op_ikres_ctl_words(&c, 30u, 31u, &a, &h, &b, w) == FT_TT_OK, "");
+    s = fir_decode(w);
+    ft_tt_test_check_fmt("CTL decodes (x 30, msg 31, gates, gamma, out)",
+                         s.mode == kIrModeCtl && s.flags == 0u && fir_shape_is_valid(&s) && (w[kIrRows] & 0xFFu) == 30u &&
+                             ((w[kIrRows] >> 8) & 0xFFu) == 31u && w[kIrABase] == a.address &&
+                             w[kIrBBase] == h.address && w[kIrCBase] == b.address,
+                         "mode %u flags %u", s.mode, s.flags);
+    c.mix32 = 1u;
+    ft_tt_test_check_fmt("CTL at three pieces carries the mix32 flag",
+                         ft_tt_op_ikres_ctl_words(&c, 30u, 31u, &a, &h, &b, w) == FT_TT_OK &&
+                             (s = fir_decode(w), s.flags == kIrFlagMix32 && fir_shape_is_valid(&s)),
+                         "flags %u", s.flags);
+    c.mix32 = 0u;
+    ft_tt_test_check("a CTL with the norm flag is invalid",
+                     (ft_tt_op_ikres_ctl_words(&c, 30u, 31u, &a, &h, &b, w), w[kIrMode] |= (uint32_t)kIrFlagNorm << 8,
+                      s = fir_decode(w), !fir_shape_is_valid(&s)), "");
     for (uint32_t i = 0; i < 2u * E; i++)
         g_x[i] = ldexpf((float)((i * 2654435761u) % 1000003u) / 1000003.0f - 0.5f, (int)(i % 40u) - 20);
     ft_tt_op_ikres_build_vector(g_x, T, g_tiles);
