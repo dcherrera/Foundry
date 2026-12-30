@@ -6,7 +6,9 @@
  *   (E = 2304): the conv with and without its residual add and the add are the host's fp32 BIT FOR BIT
  *   (tests/ft_tt_ikres_model.h, the CPU reference's order), the history row x overwrote is x's bytes and the other two
  *   are unchanged; the depth mix (1-7 rows, 1-4 queries, with and without its norm) against the fp64 definition and
- *   the model; the reds (x's tap dropped; the rows' lo pieces zeroed) must fail; the ms a descriptor.
+ *   the model; the reds (x's tap dropped; the rows' lo pieces zeroed) must fail; the ms a descriptor. Then the same
+ *   mixes at three pieces throughout (kIrFlagMix32, U7): against the fp32 mix (ft_ikr_mix_x FT_IKR_X_ALL) and the
+ *   kernel's own order (ft_tt_ikres_steps_model.h FT_IKS_KIND_F32).
  *
  * Environment: FT_TT_TENSIX_INDEX (the core), FT_TT_FIRMWARE_DIR (the program directory's fw_*.elf).
  * Usage: FT_TT_FIRMWARE_DIR=<prog>/ikres FT_TT_TENSIX_INDEX=76 ./build-ikres-card/test_ikres_card <prog>/ikres
@@ -14,6 +16,8 @@
  *   FT_TT_IKRES_DUMP=<file>: the card's MIX outputs to <file> (the MIX inputs are seeded alone, so a model-only run
  *   regenerates them). FT_TT_IKRES_RANK=<file> (model only): every step-model variant (tests/ft_tt_ikres_steps_model.h)
  *   against that dump, the share of outputs each reproduces (FT_TT_IKRES_OLD=1: a build-14 kernel's dump).
+ *   FT_TT_IKRES_DUMP32=<file>: the kIrFlagMix32 MIX outputs (FT_TT_IKRES_DUMP keeps the hi / lo kernel's alone, so a
+ *   dump compares byte for byte with an earlier kernel's).
  *
  * @status New 2026-12-24.
  * @issues None
@@ -90,7 +94,9 @@ static unsigned char g_cb_buffer[FT_TT_NUM_CIRCULAR_BUFFERS * FT_TT_WORDS_PER_LO
 static uint32_t g_done;
 static uint16_t g_self_x, g_self_y;
 static bool g_model_only;
-static FILE *g_dump, *g_rank;
+static uint32_t g_mix32; /* the MIX cases at three pieces throughout (kIrFlagMix32) */
+static size_t g_f32_same, g_f32_total; /* the non-red cases' outputs equal to the fp32 mix's, pooled */
+static FILE *g_dump, *g_dump32, *g_rank;
 
 static float g_vec[NVEC][E];
 static uint16_t g_vec_tiles[VT * TILE_ELEMENTS];
@@ -176,6 +182,7 @@ static ft_tt_op_ikres_common common(uint32_t red)
     c.self_x = g_self_x;
     c.self_y = g_self_y;
     c.red = red;
+    c.mix32 = g_mix32;
     return c;
 }
 
@@ -495,10 +502,11 @@ static void mix_case(const ft_tt_hardware_session *s, const char *label, uint32_
     ft_tt_op_ikres_common c = common(red);
     ft_tt_op_operand q = operand(BANK_Q, Q_BASE), g = operand(BANK_Q, G_BASE), out = operand(BANK_POOL, OUT_BASE);
     uint32_t words[FT_TT_OP_IKRES_WORDS], rows[8];
-    static float ref[4u * E], mod[4u * E], got[4u * E];
+    static float ref[4u * E], mod[4u * E], got[4u * E], f32[4u * E];
     const float *rp[8];
     double err = 0.0, err_model = 0.0, mean_ref = 0.0, mean_model = 0.0;
-    size_t same = 0, same_steps = 0;
+    size_t same = 0, same_steps = 0, same_f32 = 0;
+    FILE *dump = g_mix32 ? g_dump32 : g_dump;
     char text[200];
     int rc = FT_TT_OK;
 
@@ -513,9 +521,11 @@ static void mix_case(const ft_tt_hardware_session *s, const char *label, uint32_
     for (uint32_t i = 0; i < E; i++)
         g_gamma[i] = 1.0f + 0.3f * uni();
     mix_reference(rows, nr, nq, norm ? g_gamma : NULL, eps, ref);
+    /* the model: the hi / lo card's, or (mix32) the fp32 mix; f32: the fp32 mix's bf16 outputs either way */
+    ft_ikr_mix_x(rp, (int)nr, g_q, (int)nq, (int)E, norm ? g_gamma : NULL, eps, FT_IKR_X_ALL, f32);
     ft_ikr_mix(rp, (int)nr, g_q, (int)nq, (int)E, norm ? g_gamma : NULL, eps, mod);
     for (uint32_t j = 0; j < nq * E; j++)
-        mod[j] = bf(mod[j]);
+        f32[j] = bf(f32[j]), mod[j] = g_mix32 ? f32[j] : bf(mod[j]);
     if (!g_model_only) {
         ft_tt_op_ikres_build_queries(g_q, nq, T, g_q_tiles);
         ft_tt_op_ikres_build_gamma(g_gamma, T, g_g_tiles);
@@ -538,20 +548,31 @@ static void mix_case(const ft_tt_hardware_session *s, const char *label, uint32_
             ft_tt_test_check_fmt("the dump holds this case", false, "%s", label);
             return;
         }
+    } else if (red & kIrRedNoL) { /* the red's kernel order: the steps on rows at hi / lo */
+        static float lo_rows[8][E];
+        const float *lp[8];
+        const ft_iks_config cfg = {{FT_IKS_EXACT, 24}, 0u, FT_IKS_KIND_F32, 1};
+
+        for (uint32_t r = 0; r < nr; r++) {
+            for (uint32_t i = 0; i < E; i++)
+                lo_rows[r][i] = ft_ikm_add(ft_ikm_bf(rp[r][i]), ft_ikm_lo(rp[r][i]));
+            lp[r] = lo_rows[r];
+        }
+        ft_iks_mix(&cfg, lp, (int)nr, g_q, (int)nq, (int)E, norm ? g_gamma : NULL, eps, got);
     } else {
         memcpy(got, mod, nq * E * sizeof(float));
     }
-    if (g_dump && !red && rc == FT_TT_OK) {
+    if (dump && !red && rc == FT_TT_OK) {
         const uint32_t head[3] = {nr, nq, (uint32_t)norm};
 
-        (void)fwrite(head, sizeof(head), 1, g_dump);
-        (void)fwrite(got, sizeof(float), nq * E, g_dump);
+        (void)fwrite(head, sizeof(head), 1, dump);
+        (void)fwrite(got, sizeof(float), nq * E, dump);
     }
-    if (g_rank && !red)
+    if (g_rank && !red && !g_mix32)
         rank_case(label, rp, nr, nq, norm ? g_gamma : NULL, eps, got);
     { /* against the card's own steps, exact sums (tests/ft_tt_ikres_steps_model.h, this kernel's kind) */
         static float st[4u * E];
-        const ft_iks_config cfg = {{FT_IKS_EXACT, 24}, 0u, steps_kind(), 1};
+        const ft_iks_config cfg = {{FT_IKS_EXACT, 24}, 0u, g_mix32 ? FT_IKS_KIND_F32 : steps_kind(), 1};
 
         ft_iks_mix(&cfg, rp, (int)nr, g_q, (int)nq, (int)E, norm ? g_gamma : NULL, eps, st);
         same_steps = 0;
@@ -566,8 +587,15 @@ static void mix_case(const ft_tt_hardware_session *s, const char *label, uint32_
         mean_ref += fabs((double)got[j] - ref[j]);
         mean_model += fabs((double)mod[j] - ref[j]);
         same += got[j] == mod[j];
+        same_f32 += got[j] == f32[j];
     }
     mean_ref /= nq * E, mean_model /= nq * E;
+    if (red & kIrRedNoL) {
+        snprintf(text, sizeof text, "%s: the red equals the fp32 mix on < 99.9%% of outputs", label);
+        ft_tt_test_check_fmt(text, rc == FT_TT_OK && same_f32 < (size_t)(0.999 * nq * E), "%.3f%%, rc=%d",
+                             100.0 * (double)same_f32 / (nq * E), rc);
+        return;
+    }
     if (red & kIrRedMask) {
         snprintf(text, sizeof text, "%s: the red is past 2^-8 of fp64", label);
         ft_tt_test_check_fmt(text, rc == FT_TT_OK && err > 1.0 / 256.0, "max %.3g, rc=%d", err, rc);
@@ -584,10 +612,17 @@ static void mix_case(const ft_tt_hardware_session *s, const char *label, uint32_
     ft_tt_test_check_fmt(text, rc == FT_TT_OK && err <= 1.0 / 256.0 && mean_ref <= 2.0 * mean_model + 1e-7,
                          "max %.3g (model %.3g), mean-abs %.3g (model %.3g), rc=%d", err, err_model, mean_ref,
                          mean_model, rc);
-    printf("      %-36s %5.1f%% of outputs equal the model's bf16\n", label, 100.0 * (double)same / (nq * E));
+    printf("      %-36s %5.1f%% of outputs equal the model's bf16, %6.2f%% the fp32 mix's\n", label,
+           100.0 * (double)same / (nq * E), 100.0 * (double)same_f32 / (nq * E));
     snprintf(text, sizeof text, "%s: >= 99%% of outputs equal the step model's (exact sums)", label);
     ft_tt_test_check_fmt(text, rc == FT_TT_OK && same_steps >= (size_t)(0.99 * nq * E), "%.2f%%",
                          100.0 * (double)same_steps / (nq * E));
+    if (!g_mix32)
+        return;
+    g_f32_same += same_f32, g_f32_total += nq * E;
+    snprintf(text, sizeof text, "%s: >= 99.9%% of outputs equal the fp32 mix's (ft_ikr_mix_x, all points)", label);
+    ft_tt_test_check_fmt(text, rc == FT_TT_OK && same_f32 >= (size_t)(0.999 * nq * E), "%.3f%%",
+                         100.0 * (double)same_f32 / (nq * E));
 }
 
 static void timing(const ft_tt_hardware_session *s)
@@ -600,7 +635,7 @@ static void timing(const ft_tt_hardware_session *s)
     struct {
         const char *name;
         uint32_t words[FT_TT_OP_IKRES_WORDS];
-    } cases[4];
+    } cases[7];
     int rc;
 
     cases[0].name = "CONV + residual";
@@ -611,8 +646,15 @@ static void timing(const ft_tt_hardware_session *s)
          ft_tt_op_ikres_mix_words(&c, rows, 7u, 3u, &q, NULL, &out, T * TILE_BYTES, cases[1].words) |
          ft_tt_op_ikres_mix_words(&c, rows, 7u, 1u, &q, &g, &out, T * TILE_BYTES, cases[2].words) |
          ft_tt_op_ikres_mix_words(&c, rows, 6u, 4u, &q, NULL, &out, T * TILE_BYTES, cases[3].words);
+    c.mix32 = 1u;
+    cases[4].name = "MIX32 7 rows x 3 queries";
+    cases[5].name = "MIX32 7 rows x 1 query + norm";
+    cases[6].name = "MIX32 6 rows x 4 queries";
+    rc |= ft_tt_op_ikres_mix_words(&c, rows, 7u, 3u, &q, NULL, &out, T * TILE_BYTES, cases[4].words) |
+          ft_tt_op_ikres_mix_words(&c, rows, 7u, 1u, &q, &g, &out, T * TILE_BYTES, cases[5].words) |
+          ft_tt_op_ikres_mix_words(&c, rows, 6u, 4u, &q, NULL, &out, T * TILE_BYTES, cases[6].words);
     ft_tt_test_step("timing — ms a descriptor (one core, host wall: enqueue + wait)");
-    for (unsigned k = 0; k < 4u && rc == FT_TT_OK; k++) {
+    for (unsigned k = 0; k < 7u && rc == FT_TT_OK; k++) {
         double t0;
 
         rc = run(s, cases[k].words);
@@ -633,25 +675,37 @@ static void run_all(const ft_tt_hardware_session *s)
         conv_case(s, "CONV red: x's tap dropped", 1, kIrRedNoTap3);
         add_case(s);
     }
-    ft_tt_test_step("MIX: against fp64 and the model (tests/ft_tt_ikres_model.h)");
-    g_seed = 4242u; /* the MIX inputs alone: a model-only run (FT_TT_IKRES_RANK) regenerates the card's */
-    for (uint32_t v = 0; v < NVEC; v++) { /* pool vectors at the stream's scales */
-        const float sc = 0.5f + 10.0f * (float)(v % 5u);
+    for (g_mix32 = 0u; g_mix32 < 2u; g_mix32++) {
+        ft_tt_test_step(g_mix32 ? "MIX at three pieces (kIrFlagMix32, U7): against fp64, the fp32 mix and its steps"
+                                : "MIX: against fp64 and the model (tests/ft_tt_ikres_model.h)");
+        g_seed = 4242u; /* the MIX inputs alone: a model-only run (FT_TT_IKRES_RANK) regenerates the card's */
+        for (uint32_t v = 0; v < NVEC; v++) { /* pool vectors at the stream's scales */
+            const float sc = 0.5f + 10.0f * (float)(v % 5u);
 
-        for (uint32_t i = 0; i < E; i++)
-            g_vec[v][i] = sc * uni();
-        if (!g_model_only)
-            (void)put_vector(s, v);
+            for (uint32_t i = 0; i < E; i++)
+                g_vec[v][i] = sc * uni();
+            if (!g_model_only)
+                (void)put_vector(s, v);
+        }
+        mix_case(s, "MIX 7 rows, 3 queries", 7u, 3u, 0, 0u);
+        mix_case(s, "MIX 1 row, 1 query (after 7: stale rows)", 1u, 1u, 0, 0u);
+        mix_case(s, "MIX 4 rows, 4 queries", 4u, 4u, 0, 0u);
+        mix_case(s, "MIX 6 rows, 1 query + norm", 6u, 1u, 1, 0u);
+        mix_case(s, "MIX 2 rows, 1 query + norm", 2u, 1u, 1, 0u);
+        if (g_mix32) {
+            ft_tt_test_check_fmt("MIX32: >= 99.95% of the cases' outputs equal the fp32 mix's, pooled",
+                                 g_f32_same >= (size_t)(0.9995 * (double)g_f32_total), "%.3f%% of %zu",
+                                 100.0 * (double)g_f32_same / (double)(g_f32_total ? g_f32_total : 1u), g_f32_total);
+            mix_case(s, "MIX32 red: the rows' l zeroed", 4u, 4u, 0, kIrRedNoL);
+        }
+        if (!g_model_only) {
+            mix_case(s, "MIX red: the rows' lo zeroed", 6u, 1u, 1, kIrRedNoLo);
+            mix_case(s, "MIX red: no mask (stale rows mixed in)", 2u, 1u, 0, kIrRedMask);
+        }
+        if (g_rank)
+            break; /* a rank dump holds the hi / lo kernel's cases */
     }
-    mix_case(s, "MIX 7 rows, 3 queries", 7u, 3u, 0, 0u);
-    mix_case(s, "MIX 1 row, 1 query (after 7: stale rows)", 1u, 1u, 0, 0u);
-    mix_case(s, "MIX 4 rows, 4 queries", 4u, 4u, 0, 0u);
-    mix_case(s, "MIX 6 rows, 1 query + norm", 6u, 1u, 1, 0u);
-    mix_case(s, "MIX 2 rows, 1 query + norm", 2u, 1u, 1, 0u);
-    if (!g_model_only) {
-        mix_case(s, "MIX red: the rows' lo zeroed", 6u, 1u, 1, kIrRedNoLo);
-        mix_case(s, "MIX red: no mask (stale rows mixed in)", 2u, 1u, 0, kIrRedMask);
-    }
+    g_mix32 = 0u;
 }
 
 int main(int argc, char **argv)
@@ -665,6 +719,8 @@ int main(int argc, char **argv)
     ft_tt_test_step("ikres — the Inkling residual stream ON THE CARD, E = %u", E);
     if (getenv("FT_TT_IKRES_DUMP"))
         g_dump = fopen(getenv("FT_TT_IKRES_DUMP"), "wb");
+    if (getenv("FT_TT_IKRES_DUMP32"))
+        g_dump32 = fopen(getenv("FT_TT_IKRES_DUMP32"), "wb");
     if (getenv("FT_TT_IKRES_RANK")) {
         g_rank = fopen(getenv("FT_TT_IKRES_RANK"), "rb");
         if (!g_rank)
@@ -730,5 +786,7 @@ release:
     ft_tt_hardware_session_close(&session);
     if (g_dump)
         (void)fclose(g_dump);
+    if (g_dump32)
+        (void)fclose(g_dump32);
     return ft_tt_test_finish();
 }

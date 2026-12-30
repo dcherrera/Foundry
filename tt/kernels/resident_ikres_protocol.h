@@ -40,6 +40,11 @@
 //       (O_j inv_j) gamma, inv_j = rsqrt(O_j . O_j / E + eps_norm), gamma DENSE h3. Every FPU matmul but the norm's
 //       positive row sums has one nonzero term in each inner sum (the FPU's multi-term sums are not fp32).
 //       Output j (bf16 nearest-even) in row 0 of the strip at word 12 / 13 + j * word 14 bytes.
+// MIX + kIrFlagMix32: every hi / lo point at three exact pieces (an fp32 value end to end): the rows (h + m + l) in
+//       G, D and O, G / D / inv / S / P / c / Y / O as h3, D_jr = sum q_p x over q's three pieces (x fp32, each product
+//       one IEEE multiply), L = sum_r p_r as SFPU adds, and the norm's O . O as G's dot (the SFPU reduce, placed at
+//       (0, 0)) broadcast to every element by two one-term matmuls a piece. tests/ft_tt_ikres_steps_model.h
+//       FT_IKS_KIND_F32 is its order.
 //
 // ===========================================================================
 // 3. THE WORDS
@@ -52,7 +57,7 @@
 /** byte 0 the mode, byte 1 flags, byte 2 nq (MIX, 1..kIrMaxQueries), byte 3 nr (MIX, 1..kIrMaxRows). */
 enum { kIrMode = 0 };
 enum { kIrModeConv = 1, kIrModeAdd = 2, kIrModeMix = 3 };
-enum { kIrFlagResidual = 1, kIrFlagNorm = 2 };
+enum { kIrFlagResidual = 1, kIrFlagNorm = 2, kIrFlagMix32 = 4 };
 /** byte 0 strip_tiles, byte 1 dense_tiles. */
 enum { kIrTiles = 1 };
 /** The constants operand (part 4 below). */
@@ -72,9 +77,10 @@ enum { kIrOrder = 14 };
 /** Bits 0-7: test-only reds (kIrRed*); bits 16-31 this core's own NoC coordinate (x | y << 8): MIX copies the rows'
  *  dense lines L1 to L1 over it (DRAM reads stay 64-byte aligned). */
 enum { kIrRed = 15 };
-enum { kIrRedNoLo = 1 };   /* MIX: the rows' lo pieces read as zero (A at bf16) */
+enum { kIrRedNoLo = 1 };   /* MIX: the rows' pieces past h read as zero (A at bf16) */
 enum { kIrRedNoTap3 = 2 }; /* CONV: x's tap dropped */
 enum { kIrRedMask = 4 };   /* MIX: the mask of kIrMaxRows rows whatever nr (the stale rows past nr mixed in) */
+enum { kIrRedNoL = 8 };    /* MIX + kIrFlagMix32: the rows' l pieces read as zero (A at hi / lo) */
 enum { kIrWords = 16 };
 
 enum { kIrMaxRows = 8, kIrMaxQueries = 4 };
@@ -133,7 +139,7 @@ static inline int fir_shape_is_valid(const fir_shape *s)
         return 0;
     if (s->mode == kIrModeMix)
         return s->nq >= 1u && s->nq <= kIrMaxQueries && s->nr >= 1u && s->nr <= kIrMaxRows &&
-               (s->flags & ~(uint32_t)kIrFlagNorm) == 0u && (s->nq * s->dense_tiles) % 3u == 0u;
+               (s->flags & ~(uint32_t)(kIrFlagNorm | kIrFlagMix32)) == 0u && (s->nq * s->dense_tiles) % 3u == 0u;
     if (s->mode == kIrModeConv)
         return (s->flags & ~(uint32_t)kIrFlagResidual) == 0u;
     return s->mode == kIrModeAdd && s->flags == 0u;

@@ -27,7 +27,7 @@
 #define FT_TT_OP_IKRES_TILE_VALUES 1024u
 #define FT_TT_OP_IKRES_MAX_ROWS 8u
 #define FT_TT_OP_IKRES_MAX_QUERIES 4u
-#define FT_TT_OP_IKRES_CB_COUNT 20u
+#define FT_TT_OP_IKRES_CB_COUNT 17u
 
 /** The program's shape: E = 32 * strip_tiles values a vector (strip_tiles <= 96). */
 typedef struct ft_tt_op_ikres_residency {
@@ -43,7 +43,7 @@ uint32_t ft_tt_op_ikres_const_tiles(void);
 
 size_t ft_tt_op_ikres_l1_bytes(const ft_tt_op_ikres_residency *residency);
 
-/** Place the triad's 20 circular buffers (kernels/cb_tables/ikres_float16b.cbtable). FT_TT_OK; FT_TT_EINVAL; FT_TT_ENOMEM. */
+/** Place the triad's 17 circular buffers (kernels/cb_tables/ikres_float16b.cbtable). FT_TT_OK; FT_TT_EINVAL; FT_TT_ENOMEM. */
 int ft_tt_op_ikres_place_cbs(const ft_tt_op_ikres_residency *residency,
                              ft_tt_launch_cb_entry out_entries[FT_TT_OP_IKRES_CB_COUNT], void *buffer,
                              size_t buffer_bytes, uint64_t *out_mask);
@@ -55,6 +55,7 @@ typedef struct ft_tt_op_ikres_common {
     ft_tt_op_operand pool;      /**< vector v at address + v * vector tiles * 2048 */
     uint32_t self_x, self_y;
     uint32_t red;               /**< tests only: kIrRed* bits */
+    uint32_t mix32;             /**< 1: MIX at three pieces throughout (kIrFlagMix32) */
 } ft_tt_op_ikres_common;
 
 /**
@@ -73,6 +74,7 @@ int ft_tt_op_ikres_add_words(const ft_tt_op_ikres_common *c, uint32_t cur, uint3
 /**
  * MIX: the `nr` pool vectors `rows` under `nq` queries (ft_tt_op_ikres_build_queries()), output j into row 0 of the
  * strip at outputs->address + j * stride; `gamma` (ft_tt_op_ikres_build_gamma()) or NULL: the outputs RMS-normed.
+ * c->mix32: the mix at three pieces throughout (resident_ikres_protocol.h kIrFlagMix32).
  */
 int ft_tt_op_ikres_mix_words(const ft_tt_op_ikres_common *c, const uint32_t *rows, uint32_t nr, uint32_t nq,
                              const ft_tt_op_operand *queries, const ft_tt_op_operand *gamma,

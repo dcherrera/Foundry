@@ -78,7 +78,9 @@ static inline float ft_ikr_conv(float x, const float hist[3], const float w[4], 
  * SFPU's 32 sums its 32 registers in Dst order (register v = face v / 8, row group (v % 8) / 2, odd columns when v is
  * odd; lane L = row L / 8 of the group, column pair L % 8) from register 0's; t_c = ((s_c + s_8+c) + s_16+c) + s_24+c; then in
  * eight lanes u = t + ror1(t), u + ror2(u), u + ror4(u) (lane c takes lane c - k mod 8); lane `c` (the target
- * column / 2) is the total, placed as (u 2^-5) 32 added to +0.
+ * column / 2) is the total, placed as (u 2^-5) 32 added to +0. x32: 0 x at hi / lo and q's pieces each times it (the
+ * hi / lo kernel); 1 x fp32 and one multiply by q's sum (ft_ikr_mix_x's FT_IKR_X_DOT); 2 x fp32 and q's pieces each
+ * times it, each product one IEEE multiply (the kIrFlagMix32 kernel).
  */
 enum { FT_IKR_X_DOT = 1u, FT_IKR_X_SUM = 2u, FT_IKR_X_C = 4u, FT_IKR_X_NORM = 8u, FT_IKR_X_ALL = 15u };
 
@@ -99,7 +101,7 @@ static inline float ft_ikr_dot_x(const float *q, const float *x, int E, int c, i
 
                 if (!q) {
                     acc[row][col] = ft_ikm_add(acc[row][col], ft_ikm_mul(xv, xv));
-                } else if (x32) {
+                } else if (x32 == 1) {
                     acc[row][col] = ft_ikm_add(acc[row][col], ft_ikm_mul(e < E ? q[e] : 0.0f, xv));
                 } else {
                     float h, m, l;

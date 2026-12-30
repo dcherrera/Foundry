@@ -119,6 +119,12 @@ static FT_BH_INLINE void ft_sfpu_ikr_coef_split(void)
     });
 }
 
+/** Tile 0 = (tile 1 * tile 2) / tile 0 (tile 0 >= 1: the softmax sum): the mix32 coefficient, split after. */
+static FT_BH_INLINE void ft_sfpu_ikr_coef(void)
+{
+    FT_IKR_FACE(FT_IKR_ST(0, ft_inksw_mul(ft_inksw_mul(FT_IKR_LD(1), FT_IKR_LD(2)), ft_inksw_reciprocal(FT_IKR_LD(0)))));
+}
+
 /** Tile 0 = bf16_rne(tile 0) (exact in bf16: the packer's rounding never applies). */
 static FT_BH_INLINE void ft_sfpu_ikr_rne(void)
 {
@@ -185,6 +191,7 @@ static __attribute__((noinline)) void ft_tensix_math_ikr_rsqrt(void)
     FT_IKR_TILES(ft_sfpu_ikr_rsqrt());
 }
 static __attribute__((noinline)) void ft_tensix_math_ikr_coef_split(void) { FT_IKR_TILES(ft_sfpu_ikr_coef_split()); }
+static __attribute__((noinline)) void ft_tensix_math_ikr_coef(void) { FT_IKR_TILES(ft_sfpu_ikr_coef()); }
 static __attribute__((noinline)) void ft_tensix_math_ikr_rne(void) { FT_IKR_TILES(ft_sfpu_ikr_rne()); }
 static __attribute__((noinline)) void ft_tensix_math_ikr_split3(void) { FT_IKR_TILES(ft_sfpu_ikr_split3()); }
 

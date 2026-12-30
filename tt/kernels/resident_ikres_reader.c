@@ -5,7 +5,8 @@
  *   of a descriptor, so the next descriptor's reads (on this processor, in order) always see this one's writes.
  *   CONV: the constants, x gathered from its row-0 strip into the dense layout (and written over the oldest history
  *   row), the history, the taps, cur; then the output vector's pieces back to the pool. ADD: cur, v, the output. MIX:
- *   the constants, the rows' dense h / m pieces pushed as read (CB_STAGE: the compute's G, D and O), the queries'
+ *   the constants, the rows' dense h / m (kIrFlagMix32: h / m / l) pieces pushed as read (CB_STAGE: the compute's G,
+ *   D and O), the queries'
  *   dense three pieces, gamma one dense tile at a time (norm), and each output's dense tiles scattered to row 0 of its
  *   strip (dense row p of tile d is strip tile 32 d + p), and of each of the strip's mirrors the host's replica table
  *   names (resident_output_replicas.h; the MoE's input, so its 48 readers spread over the banks).
@@ -195,24 +196,28 @@ static bool read_stream(ftq_context *ctx, volatile FTQ_L1_PTR uint32_t *w, const
     return write_vector(ctx, w, s, out);
 }
 
-/** The rows' h and m pieces read whole into CB_STAGE, pushed whole (row r's piece p, dense tile d at page (2 r + p) dt + d;
- *  rows past nr stale), so it advances by its size every descriptor. */
+/** The rows' h and m pieces (kIrFlagMix32: h, m and l) read whole into CB_STAGE, pushed whole (row r's piece p, dense
+ *  tile d at page (3 r + p) dt + d; the l pages of a hi / lo mix and rows past nr stale), so it advances by its size
+ *  every descriptor. */
 static bool stage_rows(ftq_context *ctx, volatile FTQ_L1_PTR uint32_t *w, const fir_shape *s)
 {
-    const uint32_t dt = s->dense_tiles;
+    const uint32_t dt = s->dense_tiles, pieces = (s->flags & kIrFlagMix32) ? 3u : 2u;
     uint32_t stage;
 
-    if (!ftq_cb_reserve_back_stoppable(ctx, (int32_t)CB_STAGE, (int32_t)(2u * dt * kIrMaxRows), WAIT_MODE))
+    if (!ftq_cb_reserve_back_stoppable(ctx, (int32_t)CB_STAGE, (int32_t)(3u * dt * kIrMaxRows), WAIT_MODE))
         return false;
     stage = ft_tensix_cb_write_pointer(CB_STAGE);
     for (uint32_t r = 0; r < s->nr; r++)
-        ft_tensix_noc_read(at(w[kIrPoolCoord], pool_vector(w, s, fir_row(w, r))), stage + r * 2u * dt * TILE_BYTES,
-                           2u * dt * TILE_BYTES);
+        ft_tensix_noc_read(at(w[kIrPoolCoord], pool_vector(w, s, fir_row(w, r))), stage + r * 3u * dt * TILE_BYTES,
+                           pieces * dt * TILE_BYTES);
     ft_tensix_noc_read_barrier();
     if (s->red & kIrRedNoLo)
         for (uint32_t r = 0; r < s->nr; r++)
-            zero_words(stage + (r * 2u + 1u) * dt * TILE_BYTES, dt * TILE_BYTES);
-    ft_tensix_cb_push_back(CB_STAGE, (int32_t)(2u * dt * kIrMaxRows));
+            zero_words(stage + (r * 3u + 1u) * dt * TILE_BYTES, (pieces - 1u) * dt * TILE_BYTES);
+    else if ((s->red & kIrRedNoL) && pieces == 3u)
+        for (uint32_t r = 0; r < s->nr; r++)
+            zero_words(stage + (r * 3u + 2u) * dt * TILE_BYTES, dt * TILE_BYTES);
+    ft_tensix_cb_push_back(CB_STAGE, (int32_t)(3u * dt * kIrMaxRows));
     return true;
 }
 
