@@ -173,17 +173,16 @@ static FT_BH_INLINE void ft_sfpu_ikr_gacc(void)
 #define FT_IKC_K_MINUS_TWO 0xC0000000u
 #define FT_IKC_TANH(v) ft_inksw_capped_tanh((v), FT_INKSW_K_ONE, FT_INKSW_K_ONE, FT_IKC_K_MINUS_TWO)
 
-/** Tile 0 = tile 0 - tanh(tile 2) * tile 1 (the forget gate on x: tiles 0 and 1 hold x). */
-static FT_BH_INLINE void ft_sfpu_ikc_forget(void)
+/** Tile 2 = tanh(tile 2) (one copy of the tanh in the image: both gates take it). */
+static FT_BH_INLINE void ft_sfpu_ikc_tanh2(void)
 {
-    FT_IKR_FACE(FT_IKR_ST(0, ft_inksw_add(FT_IKR_LD(0),
-                                          ft_sfpu_float_neg(ft_inksw_mul(FT_IKC_TANH(FT_IKR_LD(2)), FT_IKR_LD(1))))));
+    FT_IKR_FACE(FT_IKR_ST(2, FT_IKC_TANH(FT_IKR_LD(2))));
 }
 
-/** Tile 0 = tile 0 + tanh(tile 2) * tile 1 (the gain gate on the message, in tile 1). */
-static FT_BH_INLINE void ft_sfpu_ikc_gain(void)
+/** Tile 0 = tile 0 - tile 1 * tile 2 (the product rounded, then one IEEE add of its negation: x - tanh(f) x). */
+static FT_BH_INLINE void ft_sfpu_ikc_msub(void)
 {
-    FT_IKR_FACE(FT_IKR_ST(0, ft_inksw_add(FT_IKR_LD(0), ft_inksw_mul(FT_IKC_TANH(FT_IKR_LD(2)), FT_IKR_LD(1)))));
+    FT_IKR_FACE(FT_IKR_ST(0, ft_inksw_add(FT_IKR_LD(0), ft_sfpu_float_neg(ft_inksw_mul(FT_IKR_LD(1), FT_IKR_LD(2))))));
 }
 
 #define FT_IKR_TILES(body)                                                                           \
@@ -212,8 +211,8 @@ static __attribute__((noinline)) void ft_tensix_math_ikr_coef_split(void) { FT_I
 static __attribute__((noinline)) void ft_tensix_math_ikr_coef(void) { FT_IKR_TILES(ft_sfpu_ikr_coef()); }
 static __attribute__((noinline)) void ft_tensix_math_ikr_rne(void) { FT_IKR_TILES(ft_sfpu_ikr_rne()); }
 static __attribute__((noinline)) void ft_tensix_math_ikr_split3(void) { FT_IKR_TILES(ft_sfpu_ikr_split3()); }
-static __attribute__((noinline)) void ft_tensix_math_ikc_forget(void) { FT_IKR_TILES(ft_sfpu_ikc_forget()); }
-static __attribute__((noinline)) void ft_tensix_math_ikc_gain(void) { FT_IKR_TILES(ft_sfpu_ikc_gain()); }
+static __attribute__((noinline)) void ft_tensix_math_ikc_tanh2(void) { FT_IKR_TILES(ft_sfpu_ikc_tanh2()); }
+static __attribute__((noinline)) void ft_tensix_math_ikc_msub(void) { FT_IKR_TILES(ft_sfpu_ikc_msub()); }
 
 
 /**

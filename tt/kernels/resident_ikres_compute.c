@@ -771,12 +771,14 @@ static bool compute_ctl(ftq_context *ctx, const fir_shape *s)
         SFPU(ft_tensix_math_ikr_add());
         copy_init(cb_x);
         cp(cb_x, d, 2);
-        SFPU(ft_tensix_math_ikc_forget());
+        SFPU(ft_tensix_math_ikc_tanh2());
+        SFPU(ft_tensix_math_ikc_msub()); /* x - tanh(f) x */
         if (!(s->red & kIrRedCtlGain)) {
             piece_value(cb_h, d, dt, f32);
             copy_init(cb_w);
             cp(cb_w, d, 2);
-            SFPU(ft_tensix_math_ikc_gain());
+            SFPU(ft_tensix_math_ikc_tanh2());
+            SFPU(ft_tensix_math_ikr_mac()); /* + msg tanh(g) */
         }
         SFPU(ft_tensix_math_ikx_split3());
         commit3(ctx, cb_o, 3);

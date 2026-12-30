@@ -92,10 +92,13 @@ int main(void)
                              w[kIrBBase] == h.address && w[kIrCBase] == b.address,
                          "mode %u flags %u", s.mode, s.flags);
     c.mix32 = 1u;
-    ft_tt_test_check_fmt("CTL at three pieces carries the mix32 flag",
-                         ft_tt_op_ikres_ctl_words(&c, 30u, 31u, &a, &h, &b, w) == FT_TT_OK &&
-                             (s = fir_decode(w), s.flags == kIrFlagMix32 && fir_shape_is_valid(&s)),
-                         "flags %u", s.flags);
+    {
+        const int encoded = ft_tt_op_ikres_ctl_words(&c, 30u, 31u, &a, &h, &b, w) == FT_TT_OK;
+
+        s = fir_decode(w);
+        ft_tt_test_check_fmt("CTL at three pieces carries the mix32 flag",
+                             encoded && s.flags == kIrFlagMix32 && fir_shape_is_valid(&s), "flags %u", s.flags);
+    }
     c.mix32 = 0u;
     ft_tt_test_check("a CTL with the norm flag is invalid",
                      (ft_tt_op_ikres_ctl_words(&c, 30u, 31u, &a, &h, &b, w), w[kIrMode] |= (uint32_t)kIrFlagNorm << 8,
