@@ -20,8 +20,7 @@
 #define TILE_DIM 32u
 
 /* cb_tables/ikres_float16b.cbtable's indices, in the order their page counts are set below. */
-static const unsigned cb_index[FT_TT_OP_IKRES_CB_COUNT] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 14, 15, 16,
-                                                            17, 18, 19, 20};
+static const unsigned cb_index[FT_TT_OP_IKRES_CB_COUNT] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 10, 12, 14, 15, 16, 18, 19, 20};
 
 uint32_t ft_tt_op_ikres_dense_tiles(uint32_t strip_tiles)
 {
@@ -56,15 +55,15 @@ static void page_counts(const ft_tt_op_ikres_residency *r, uint32_t pages[FT_TT_
     pages[5] = 1u;                                 /* A: unused since the SFPU dots (build 15) */
     pages[6] = 3u * dt * FT_TT_OP_IKRES_MAX_QUERIES; /* Q: the queries' dense pieces */
     pages[7] = 6u;                                 /* gamma, two dense tiles ahead */
-    pages[8] = pages[9] = pages[10] = pages[11] = 2u; /* t0 - t3 */
-    pages[12] = 4u;                                /* 12 inv: hi, lo */
-    pages[13] = 2u;                                /* 14 c0 */
-    pages[14] = 2u * dt * FT_TT_OP_IKRES_MAX_ROWS; /* 15 stage */
-    pages[15] = 6u;                                /* 16 out: CONV / ADD's blocks of 3, MIX's of 1 */
-    pages[16] = 2u;                                /* 17 c1 */
-    pages[17] = 2u;                                /* 18 max */
-    pages[18] = 2u * dt;                           /* 19 O hi / lo, one query's dense tiles */
-    pages[19] = 2u * FT_TT_OP_IKRES_MAX_ROWS;      /* 20 Y_r hi / lo, every r */
+    /* MIX's values are blocks of 3 pages (h, m, l; hi / lo + one unread page), so either form keeps every block whole */
+    pages[8] = pages[9] = 6u;                      /* 8 t0, 10 t2: two values each */
+    pages[10] = 6u;                                /* 12 inv */
+    pages[11] = 6u;                                /* 14 c */
+    pages[12] = 3u * dt * FT_TT_OP_IKRES_MAX_ROWS; /* 15 stage: the rows' three pieces */
+    pages[13] = 6u;                                /* 16 out: CONV / ADD's blocks of 3, MIX's of 1 */
+    pages[14] = 2u;                                /* 18 max */
+    pages[15] = 3u * dt;                           /* 19 O, one query's dense tiles */
+    pages[16] = 3u * FT_TT_OP_IKRES_MAX_ROWS;      /* 20 Y_r, every r */
 }
 
 size_t ft_tt_op_ikres_l1_bytes(const ft_tt_op_ikres_residency *residency)
@@ -163,7 +162,9 @@ int ft_tt_op_ikres_mix_words(const ft_tt_op_ikres_common *c, const uint32_t *row
     if (!rows || nr == 0u || nr > FT_TT_OP_IKRES_MAX_ROWS || nq == 0u || nq > FT_TT_OP_IKRES_MAX_QUERIES ||
         !operand_ok(queries) || (gamma && !operand_ok(gamma)) || !operand_ok(outputs) ||
         (nq > 1u && stride < (c ? c->strip_tiles : 0u) * TILE_BYTES) ||
-        common_words(c, kIrModeMix, gamma ? (uint32_t)kIrFlagNorm : 0u, nq, nr, out_words) != FT_TT_OK)
+        (c && c->mix32 > 1u) ||
+        common_words(c, kIrModeMix, (gamma ? (uint32_t)kIrFlagNorm : 0u) | (c && c->mix32 ? (uint32_t)kIrFlagMix32 : 0u),
+                     nq, nr, out_words) != FT_TT_OK)
         return FT_TT_EINVAL;
     for (uint32_t r = 0; r < nr; r++) {
         if (rows[r] > 0xFFu)

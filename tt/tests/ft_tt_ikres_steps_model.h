@@ -20,7 +20,9 @@
  * scale + mask; (4) m = rowmax(S hi); (5) P = exp((S hi - m) + S lo); (6) L = P . ONES (KIND_OLD) or one-hot
  * P . E_r summed in Dst (KIND_NEW), c = (P inv) / L; (7) O = C . A (KIND_OLD) or the SFPU's
  * sum_r c_r (x_h + x_m) in fp32 (KIND_NEW); (8-10) the norm. SFPU steps are the card's IEEE adds / multiplies
- * (ft_ikm_*), its exp, reciprocal and (optionally) rsqrt sequences.
+ * (ft_ikm_*), its exp, reciprocal and (optionally) rsqrt sequences. KIND_F32 is the kIrFlagMix32 kernel
+ * (ft_iks_mix_f32): every value carried at three exact pieces, so each step is one IEEE op on fp32 values and no FPU
+ * sum has more than one nonzero term (the rule moves nothing).
  */
 #ifndef FT_TT_IKRES_STEPS_MODEL_H
 #define FT_TT_IKRES_STEPS_MODEL_H
@@ -48,7 +50,7 @@ typedef struct {
 enum { FT_IKS_S1 = 1, FT_IKS_S6 = 2, FT_IKS_S7 = 4, FT_IKS_S9 = 8, FT_IKS_ALL = 15 };
 /** The kernel's form: KIND_OLD build 14's, KIND_NEW build 15's first (steps 6 and 7), KIND_DOT its second (step 1
  *  too: the SFPU dots, ft_ikr_dot_card; the S1 rule then moves nothing). */
-enum { FT_IKS_KIND_OLD = 0, FT_IKS_KIND_NEW = 1, FT_IKS_KIND_DOT = 2 };
+enum { FT_IKS_KIND_OLD = 0, FT_IKS_KIND_NEW = 1, FT_IKS_KIND_DOT = 2, FT_IKS_KIND_F32 = 3 };
 
 typedef struct {
     ft_iks_rule rule;
@@ -182,6 +184,61 @@ static inline float ft_iks_h3(float x)
 }
 
 /**
+ * KIND_F32 (resident_ikres_compute.c with kIrFlagMix32), in the kernel's order: G_r and D_jr the SFPU dots on the fp32
+ * rows (D: q's three pieces each times x); inv_r = rsqrt(G / E + eps); s = (D inv) scale; m = max_r bf16(s);
+ * p = exp(((s_h - m) + s_m) + s_l); L = sum_r p in r's order; c = (p inv) / L; O = sum_r c x_r in r's order; with the
+ * norm inv_j = rsqrt(O . O / E + eps) (O . O as G's dot, placed at (0, 0)), out = bf16((O inv_j) gamma), else bf16(O).
+ */
+static inline void ft_iks_mix_f32(const ft_iks_config *cfg, const float *const *rows, int nr, const float *q, int nq,
+                                  int E, const float *gamma, float eps_norm, float *out)
+{
+    const float inv_e = ft_iks_h3(1.0f / (float)E), scale = ft_iks_h3(1.0f / sqrtf((float)E)), eps_mix = ft_iks_h3(1e-6f),
+                eps_n = ft_iks_h3(eps_norm);
+    static float o[3072];
+    float inv[8];
+
+    if (nr < 1 || nr > 8 || E > 3072)
+        abort();
+    for (int r = 0; r < nr; r++)
+        inv[r] = ft_iks_inv_rms(ft_ikr_dot_x(NULL, rows[r], E, r / 2, 2), inv_e, eps_mix, cfg->sfpu_rsqrt);
+    for (int j = 0; j < nq; j++) {
+        float sh[8], sm[8], sl[8], p[8], c[8], m = ft_ikr_neg_inf(), l = 0.0f;
+        float *dst = out + (size_t)j * (size_t)E;
+
+        for (int r = 0; r < nr; r++) {
+            const float d = ft_ikr_dot_x(q + (size_t)j * (size_t)E, rows[r], E, r / 2, 2);
+
+            ft_ikr_split3(ft_ikm_add(ft_ikm_mul(ft_ikm_mul(d, inv[r]), scale), 0.0f), &sh[r], &sm[r], &sl[r]);
+            m = fmaxf(m, sh[r]);
+        }
+        for (int r = 0; r < nr; r++) {
+            p[r] = ft_ikm_exp(ft_ikm_add(ft_ikm_add(ft_ikm_add(sh[r], -m), sm[r]), sl[r]));
+            l = ft_ikm_add(l, p[r]);
+        }
+        for (int r = 0; r < nr; r++)
+            c[r] = ft_ikm_mul(ft_ikm_mul(p[r], inv[r]), ft_ikm_recip(l));
+        for (int i = 0; i < E; i++) {
+            float acc = 0.0f;
+
+            for (int r = 0; r < nr; r++)
+                acc = ft_ikm_add(acc, ft_ikm_mul(c[r], rows[r][i]));
+            o[i] = acc;
+        }
+        if (!gamma) {
+            for (int i = 0; i < E; i++)
+                dst[i] = ft_ikm_bf(o[i]);
+            continue;
+        }
+        {
+            const float inv_j = ft_iks_inv_rms(ft_ikr_dot_x(NULL, o, E, 0, 2), inv_e, eps_n, cfg->sfpu_rsqrt);
+
+            for (int i = 0; i < E; i++)
+                dst[i] = ft_ikm_bf(ft_ikm_mul(ft_ikm_mul(o[i], inv_j), ft_iks_h3(gamma[i])));
+        }
+    }
+}
+
+/**
  * The mix of nr rows (rows[r], E = 32 * T values each) under nq queries (q, nq x E), as the card does it, into out
  * (nq x E, the card's bf16 output values). gamma NULL: no norm.
  */
@@ -198,6 +255,10 @@ static inline void ft_iks_mix(const ft_iks_config *cfg, const float *const *rows
     static float oh[4][2304], ol[4][2304];
     float inv[8], m[4];
 
+    if (cfg->kind == FT_IKS_KIND_F32) {
+        ft_iks_mix_f32(cfg, rows, nr, q, nq, E, gamma, eps_norm, out);
+        return;
+    }
     memset(g, 0, sizeof(g));
     memset(d, 0, sizeof(d));
     /* 1. G, D: the SFPU dots (KIND_DOT), or over the strip tiles on the FPU */

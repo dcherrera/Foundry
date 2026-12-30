@@ -59,6 +59,17 @@ int main(void)
                                             fir_shape_is_valid(&s) && fir_row(w, 0) == 9u && fir_row(w, 4) == 4u &&
                                             fir_row(w, 6) == 255u,
                          "nq %u nr %u", s.nq, s.nr);
+    c.mix32 = 1u;
+    ft_tt_test_check("MIX32 words encode", ft_tt_op_ikres_mix_words(&c, rows, 7, 3, &a, &h, &b, T * 2048u, w) == FT_TT_OK, "");
+    s = fir_decode(w);
+    ft_tt_test_check_fmt("MIX32 decodes with its flag", s.flags == (kIrFlagNorm | kIrFlagMix32) && fir_shape_is_valid(&s),
+                         "flags %u", s.flags);
+    c.mix32 = 2u;
+    ft_tt_test_check("mix32 = 2 is refused", ft_tt_op_ikres_mix_words(&c, rows, 7, 3, &a, &h, &b, T * 2048u, w) == FT_TT_EINVAL, "");
+    c.mix32 = 0u;
+    ft_tt_test_check("a CONV with the mix32 flag is invalid",
+                     (ft_tt_op_ikres_conv_words(&c, 3, 4, 1, &a, &b, &h, order, w), w[kIrMode] |= (uint32_t)kIrFlagMix32 << 8,
+                      s = fir_decode(w), !fir_shape_is_valid(&s)), "");
     ft_tt_test_check("nine rows are refused", ft_tt_op_ikres_mix_words(&c, rows, 9, 1, &a, NULL, &b, 0, w) == FT_TT_EINVAL, "");
     ft_tt_test_check("outputs closer than a strip are refused", ft_tt_op_ikres_mix_words(&c, rows, 2, 2, &a, NULL, &b, 2048u, w) == FT_TT_EINVAL, "");
     for (uint32_t i = 0; i < 2u * E; i++)
