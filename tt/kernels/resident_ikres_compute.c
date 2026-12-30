@@ -177,6 +177,23 @@ static __attribute__((noinline)) void cp(uint32_t cb, uint32_t index, uint32_t d
     FT_TENSIX_MATH(ft_tensix_math_datacopy(dst));
 }
 
+#ifdef FT_TRISC_MATH
+/* noinline: the SFPU's init once in the MATH image, however many call sites (its text slab is 12 KB) */
+static __attribute__((noinline)) void sfpu_init(void)
+{
+    ft_tensix_math_ikx_init();
+}
+#define SFPU(op)                                                                                     \
+    do {                                                                                             \
+        sfpu_init();                                                                                 \
+        op;                                                                                          \
+    } while (0)
+#else
+#define SFPU(op)                                                                                     \
+    do {                                                                                             \
+    } while (0)
+#endif
+
 /** Three tiles of `cb` (a three-piece value or constant: `first`, `first + stride`, `first + 2 stride`) into Dst 1-3,
  *  summed into Dst 1. */
 static void load3(uint32_t cb, uint32_t first, uint32_t stride)
@@ -185,8 +202,7 @@ static void load3(uint32_t cb, uint32_t first, uint32_t stride)
     cp(cb, first, 1);
     cp(cb, first + stride, 2);
     cp(cb, first + 2u * stride, 3);
-    FT_TENSIX_MATH(ft_tensix_math_ikx_init());
-    FT_TENSIX_MATH(ft_tensix_math_ikr_sum3());
+    SFPU(ft_tensix_math_ikr_sum3());
 }
 
 /** A hi / lo pair (tiles `first`, `first + stride` of `cb`, or of cb and cb2) into Dst 1-2, summed into Dst 1. */
@@ -195,15 +211,9 @@ static void load2(uint32_t cb, uint32_t first, uint32_t cb2, uint32_t second)
     copy_init(cb);
     cp(cb, first, 1);
     cp(cb2, second, 2);
-    FT_TENSIX_MATH(ft_tensix_math_ikx_init());
-    FT_TENSIX_MATH(ft_tensix_math_ikr_sum2());
+    SFPU(ft_tensix_math_ikr_sum2());
 }
 
-#define SFPU(op)                                                                                     \
-    do {                                                                                             \
-        FT_TENSIX_MATH(ft_tensix_math_ikx_init());                                                   \
-        FT_TENSIX_MATH(op);                                                                          \
-    } while (0)
 
 static void begin(void)
 {
