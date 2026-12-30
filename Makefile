@@ -885,6 +885,9 @@ cuda/tests/test_ple_q80r: cuda/tests/test_ple_q80r.c cuda/fc_cuda.c cuda/fc_cuda
 cuda/tests/test_moe_q80h: cuda/tests/test_moe_q80h.c cuda/fc_cuda.c cuda/fc_cuda.h cuda/fc_cuda_ptx.h
 	$(CC) $(CFLAGS) -o $@ cuda/tests/test_moe_q80h.c cuda/fc_cuda.c -lm -ldl
 
+cuda/tests/test_nx_eq_shapes: cuda/tests/test_nx_eq_shapes.c cuda/fc_cuda.c cuda/fc_cuda.h cuda/fc_cuda_ptx.h
+	$(CC) $(CFLAGS) -o $@ cuda/tests/test_nx_eq_shapes.c cuda/fc_cuda.c -lm -ldl
+
 test-moe-q80-dedup: cuda/tests/test_moe_q80_dedup
 	./cuda/tests/test_moe_q80_dedup
 
