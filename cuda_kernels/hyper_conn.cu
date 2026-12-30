@@ -685,6 +685,68 @@ __device__ __forceinline__ void fc_hc_down_body(const float *X, const float *y,
     }
 }
 
+/* Launch 1 split by stream (FC_HC_DOWN_S; lanes layout; NOT the fused kernel's bits: a row's
+ * sum is hc stream partials added in stream order, not one chain over the whole row). grid (row
+ * blocks x hc, n tokens): block b norms only its stream s = b % hc, with the fused kernel's
+ * per-stream sums (so Xn and X_out keep their bits), and one warp per [D;J] row sums that
+ * stream's columns into part[(tok * rows + r) * hc + s]; fc_hc_down_s_sum finishes the rows.
+ * Not in the megakernel registry. Shared: e + 4*warps + 4 floats. */
+template <int WT>
+__device__ __forceinline__ void fc_hc_down_s_body(const float *X, const float *y,
+                                                  const float *inj_prev, float *X_out,
+                                                  const float *gamma, const unsigned char *w_down,
+                                                  const unsigned char *w_inj, int row_stride,
+                                                  float *part, float *Xn, int e, int hc, int lr,
+                                                  float eps) {
+    float *xs = (float *)fc_hc_smem;
+    const int tok = blockIdx.y, s = blockIdx.x % hc, nrb = gridDim.x / hc;
+    const int rb = blockIdx.x / hc, hcd = hc * e, R = fc_hc_q8l_rounds(hcd);
+    const int slice = (e + nrb - 1) / nrb;
+    const int k0 = rb * slice, k1 = min(e, k0 + slice);
+    const int nwarps = blockDim.x >> 5, rows = lr + (w_inj ? hc : 0);
+    const int r0 = rb * nwarps + (threadIdx.x >> 5);
+    const size_t so = (size_t)s * (size_t)e, sb = (size_t)s * (size_t)(e / (128 * R)) * (136 * R);
+    uint4 pre[FC_HC_INFLIGHT];
+    #pragma unroll
+    for (int u = 0; u < FC_HC_INFLIGHT; u++)
+        pre[u] = make_uint4(0u, 0u, 0u, 0u);
+    if (r0 < rows) {   /* group 0 of this stream: codes in pre[0], scales in pre[1] */
+        uint2 sc;
+        fc_hc_q8l_group(fc_hc_down_row(w_down, w_inj, row_stride, r0, lr) + sb, R, &pre[0], &sc);
+        pre[1] = make_uint4(sc.x, sc.y, 0u, 0u);
+    }
+    fc_hc_build_xn(X + (size_t)tok * hcd + so, y ? y + (size_t)tok * e : NULL,
+                   inj_prev ? inj_prev + (size_t)tok * hc + s : NULL,
+                   X_out ? X_out + (size_t)tok * hcd + so : NULL, gamma + so,
+                   Xn + (size_t)tok * hcd + so, xs, xs + e, e, 1, eps, k0, k1);
+    for (int r = r0; r < rows; r += nrb * nwarps) {
+        float d[1] = { 0.0f };
+        fc_hc_row_partial<WT, 1>(fc_hc_down_row(w_down, w_inj, row_stride, r, lr) + sb, xs, 0, e,
+                                 1, 1, d, pre, r == r0);
+        const float sum = fc_hc_warp_sum(d[0]);
+        if ((threadIdx.x & 31) == 0)
+            part[((size_t)tok * rows + r) * hc + s] = sum;
+    }
+}
+
+/* Launch 1b of the split: each (token, row) adds its hc stream partials in stream order and
+ * stores as fc_hc_store_row. Not in the megakernel registry. */
+extern "C" __global__ void fc_hc_down_s_sum(const float *part, float *lo, float *inj, int rows,
+                                            int lr, int hc, int n) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= rows * n)
+        return;
+    const float *p = part + (size_t)i * hc;
+    float sum = p[0];
+#if FC_HC_RED == 9   /* the last stream's partial dropped */
+    for (int s = 1; s < hc - 1; s++)
+#else
+    for (int s = 1; s < hc; s++)
+#endif
+        sum += p[s];
+    fc_hc_store_row(sum, i % rows, i / rows, lr, hc, lo, inj);
+}
+
 /* Batched launch 1a: combine + groupRMS for token blockIdx.x, all of it. Shared as launch 1. */
 /* FC_MK_REG(fc_hc_norm, SYNC HEAVY, const float *X, const float *y, const float *inj_prev,
  *           float *X_out, const float *gamma, float *Xn, int e, int hc, float eps) */
@@ -1082,6 +1144,16 @@ __device__ __forceinline__ void fc_hc_up_mix_body(const float *lo, const float *
                             inj, Xn, e, hc, lr, eps, vec);                                  \
     }
 
+#define FC_HC_DOWN_S_ENTRY(NAME, WT)                                                        \
+    extern "C" __global__ void NAME(const float *X, const float *y, const float *inj_prev,  \
+                                    float *X_out, const float *gamma,                       \
+                                    const unsigned char *w_down,                            \
+                                    const unsigned char *w_inj, int row_stride, float *part,\
+                                    float *Xn, int e, int hc, int lr, float eps) {          \
+        fc_hc_down_s_body<WT>(X, y, inj_prev, X_out, gamma, w_down, w_inj, row_stride, part,\
+                              Xn, e, hc, lr, eps);                                          \
+    }
+
 #define FC_HC_DOWN_NX_ENTRY(NAME, WT)                                                       \
     extern "C" __global__ void NAME(const float *Xn, const unsigned char *w_down,           \
                                     const unsigned char *w_inj, int row_stride, float *lo,  \
@@ -1150,6 +1222,7 @@ FC_HC_UP_T_ENTRY(fc_hc_up_mix_f32_nt8, FC_HC_WT_F32)
 FC_HC_UP_T_ENTRY(fc_hc_up_mix_bf16_nt8, FC_HC_WT_BF16)
 FC_HC_UP_T_ENTRY(fc_hc_up_mix_q80_nt8, FC_HC_WT_Q80)
 FC_HC_DOWN_ENTRY(fc_hc_down_q8l, FC_HC_WT_Q8L)
+FC_HC_DOWN_S_ENTRY(fc_hc_down_s_q8l, FC_HC_WT_Q8L)
 FC_HC_DOWN_NX_ENTRY(fc_hc_down_nx_q8l, FC_HC_WT_Q8L)
 FC_HC_DOWN_NX4_ENTRY(fc_hc_down_nx4_q80, FC_HC_WT_Q80)
 FC_HC_DOWN_NX4_ENTRY(fc_hc_down_nx4_q8l, FC_HC_WT_Q8L)

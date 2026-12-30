@@ -724,6 +724,7 @@ struct fc_cuda_ctx {
     CUfunction kern_hc_combine;
     CUfunction kern_hc_norm;
     CUfunction kern_hc_norm_s;          /* the norm by stream (optional): same bits, hc blocks a token */
+    CUfunction kern_hc_down_s, kern_hc_down_s_sum;   /* launch 1 by stream (optional; not exact) */
     /* Audio encoder (audio_encoder.ptx, fc_cuda_encoder.c); NULL on an older PTX header. */
     CUfunction kern_enc_ln_bias, kern_enc_gelu, kern_enc_bias_add, kern_enc_bias_gelu;
     CUfunction kern_enc_im2col, kern_enc_attn_win;   /* attn_win: fc_attn_bidir_d64 */
@@ -752,6 +753,11 @@ struct fc_cuda_ctx {
      * largest (nslots, n, k) seen (topk_scratch_bytes); freed with ctx. */
     CUdeviceptr topk_scratch;
     size_t topk_scratch_bytes;
+    /* fc_hc_mix_ctx split by stream (fc_hc_set_down_split_ctx, FC_HC_DOWN_S): the [D;J] rows'
+     * stream partials, grown to the largest call; hc_split 0 = the env default, 1 on, -1 off. */
+    CUdeviceptr hc_part;
+    size_t hc_part_bytes;
+    int hc_split;
     /* FC_TOPK_OPT_GRAPH: captured fast paths over that scratch, round-robin
      * replaced; the pinned buffer their result copy lands in. A failed capture
      * sets topk_graph_failed and later calls use stream launches. */
@@ -1605,6 +1611,11 @@ static void fc_ctx_load_kernels(fc_cuda_ctx *ctx)
             if (p_cuModuleGetFunction(&ctx->kern_hc_norm_s, ctx->mod_hc, "fc_hc_norm_s") !=
                 CUDA_SUCCESS)
                 ctx->kern_hc_norm_s = NULL;
+            if (p_cuModuleGetFunction(&ctx->kern_hc_down_s, ctx->mod_hc, "fc_hc_down_s_q8l") !=
+                    CUDA_SUCCESS ||
+                p_cuModuleGetFunction(&ctx->kern_hc_down_s_sum, ctx->mod_hc, "fc_hc_down_s_sum") !=
+                    CUDA_SUCCESS)
+                ctx->kern_hc_down_s = ctx->kern_hc_down_s_sum = NULL;
         }
     }
 }
@@ -1767,6 +1778,8 @@ void fc_cuda_ctx_free(fc_cuda_ctx *ctx)
 
     if (ctx->topk_scratch && p_cuMemFree)
         p_cuMemFree(ctx->topk_scratch);
+    if (ctx->hc_part && p_cuMemFree)
+        p_cuMemFree(ctx->hc_part);
 
     if (ctx->cublas && p_cublasDestroy)
         p_cublasDestroy(ctx->cublas);
@@ -8882,6 +8895,54 @@ typedef struct {
     float eps;
 } fc_hc_args;
 
+/* FC_HC_DOWN_S (default off; 1 = on): a fused lanes-layout launch 1 split by stream
+ * (fc_hc_down_s_q8l, then fc_hc_down_s_sum). Not the fused kernel's bits. Process-constant;
+ * fc_hc_set_down_split_ctx overrides it per context. */
+static int fc_hc_down_split(const fc_cuda_ctx *ctx)
+{
+    static int env = -1;
+    if (env < 0) {
+        const char *e = getenv("FC_HC_DOWN_S");
+        env = e && e[0] == '1';
+    }
+    return ctx->hc_split ? ctx->hc_split > 0 : env;
+}
+
+void fc_hc_set_down_split_ctx(fc_cuda_ctx *ctx, int on)
+{
+    if (ctx)
+        ctx->hc_split = on > 0 ? 1 : on == 0 ? -1 : 0;
+}
+
+/* Launch 1 split by stream: the stream partials into ctx->hc_part (grown here: a decode key's
+ * first pass runs direct, so a growth never lands inside a capture), then their sums. */
+static int fc_hc_launch_down_s(fc_cuda_ctx *ctx, fc_hc_args *a, int rows, unsigned row_blocks)
+{
+    const size_t bytes = (size_t)a->n * (size_t)rows * (size_t)a->hc * sizeof(float);
+    if (ctx->hc_part_bytes < bytes) {
+        if (ctx->hc_part && p_cuMemFree)
+            p_cuMemFree(ctx->hc_part);
+        ctx->hc_part = 0;
+        ctx->hc_part_bytes = 0;
+        if (p_cuMemAlloc(&ctx->hc_part, bytes) != CUDA_SUCCESS) {
+            fprintf(stderr, "[fc_cuda] hc_down_s: scratch alloc failed\n");
+            return -1;
+        }
+        ctx->hc_part_bytes = bytes;
+    }
+    int nr = rows;
+    void *sargs[] = { &a->X, &a->y, &a->injp, &a->Xo, &a->gamma, &a->wd, &a->wj, &a->ds,
+                      &ctx->hc_part, &a->xn, &a->e, &a->hc, &a->lr, &a->eps };
+    void *pargs[] = { &ctx->hc_part, &a->lo, &a->inj, &nr, &a->lr, &a->hc, &a->n };
+    const size_t shared = ((size_t)a->e + FC_HC_MAX_STREAMS * (size_t)FC_HC_WARPS +
+                           FC_HC_MAX_STREAMS) * sizeof(float);
+    const unsigned sum_blocks = (unsigned)((rows * a->n + FC_HC_THREADS - 1) / FC_HC_THREADS);
+    if (fc_hc_launch(ctx, ctx->kern_hc_down_s, row_blocks * (unsigned)a->hc, (unsigned)a->n,
+                     shared, sargs, "hc_down_s") != 0)
+        return -1;
+    return fc_hc_launch(ctx, ctx->kern_hc_down_s_sum, sum_blocks, 1, 0, pargs, "hc_down_s_sum");
+}
+
 /* Launch 1 for the whole batch: fused (one token, or rows without vector loads), else the norm
  * then the token-tiled [D;J] (2-token tiles for Q8_0 / lanes n = 2..4). */
 static int fc_hc_launch_down(fc_cuda_ctx *ctx, int wt, fc_hc_args *a, size_t norm_shared)
@@ -8893,6 +8954,9 @@ static int fc_hc_launch_down(fc_cuda_ctx *ctx, int wt, fc_hc_args *a, size_t nor
     const int nx4 = wt >= 2 && ctx->kern_hc_down_nx4[wt] && a->n >= 2 && a->n <= FC_HC_NX4_MAX &&
                     a->dvec && (a->hc * a->e) % FC_HC_NX4_STAGE == 0;
     if (!nx4 && (a->n <= fc_hc_fused_max(wt) || !a->dvec || (a->hc * a->e) % FC_HC_STAGE != 0)) {
+        if (wt == 3 && a->dvec && ctx->kern_hc_down_s && fc_hc_down_split(ctx) &&
+            a->e % (128 * (int)fc_hc_q8l_rounds((size_t)a->hc * (size_t)a->e)) == 0)
+            return fc_hc_launch_down_s(ctx, a, rows, row_blocks);
         void *args[] = { &a->X, &a->y, &a->injp, &a->Xo, &a->gamma, &a->wd, &a->wj, &a->ds,
                          &a->lo, &a->inj, &a->xn, &a->e, &a->hc, &a->lr, &a->eps, &a->dvec };
         return fc_hc_launch(ctx, ctx->kern_hc_down[wt], row_blocks, (unsigned)a->n,

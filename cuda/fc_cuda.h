@@ -1966,6 +1966,17 @@ int fc_hc_mix_ctx(fc_cuda_ctx *ctx, const fc_hc_dims *dims, const fc_hc_weights 
                   const fc_hc_io *io, int n);
 
 /**
+ * Split a fused (one-token) lanes-layout mixer's first launch by stream: each [D;J] row's sum
+ * becomes hc stream partials added in stream order, so lo, inject and m are NOT the fused
+ * kernel's bits (X_out and xn are). Not exact: a model turns it on only after its quality gate.
+ * on: 1 on, 0 off, -1 back to the default (env FC_HC_DOWN_S=1; off). A PTX without the split
+ * kernels keeps the fused launch.
+ *
+ * Thread-safe: no (set it before the context's mixer calls). Reentrant: no. Signal-safe: no
+ */
+void fc_hc_set_down_split_ctx(fc_cuda_ctx *ctx, int on);
+
+/**
  * Standalone combine, one launch: X[t][s] += 2 * sigmoid(inject[t][s]) * y[t] in place.
  * For a residual that changes between a combine and the next mixer (the PLE layer).
  *
