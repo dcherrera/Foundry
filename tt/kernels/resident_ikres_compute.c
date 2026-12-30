@@ -27,6 +27,8 @@
  *   carry hi / lo, each matmul's pieces into their own Dst tiles and summed on the SFPU (exact); D's dot is q's pieces
  *   each times the fp32 row value; L the SFPU sum of the p_r; steps 8-9 are G's dot of O and a two-stage broadcast.
  *   Each MIX value is a block of 3 pages in its CB in both forms (hi / lo: the third pushed unpacked, never read).
+ *   MIX + kIrFlagPool: each output's three pieces pushed (the reader writes h to the strip, all three to the pool).
+ *   CTL (build 19): compute_mix without steps 1-6, step 7's O the loop controller's gates, then MIX32's norm.
  *   Dst: four fp32 tiles a section (half sync, 32-bit accumulation), never more.
  *
  *   Compiled three times (FT_TRISC_UNPACK / MATH / PACK); every hardware statement sits in one FT_TENSIX_<thread>(...)
@@ -490,16 +492,36 @@ static void norm_inverse(ftq_context *ctx, uint32_t dt, bool f32)
     pop(cb_t2, 3);
 }
 
+/** Dst 1 = the pool vector at `cb`'s front, dense tile d: h + m + l (three) or h + m (Dst 2 / 3 scratch). */
+static void piece_value(uint32_t cb, uint32_t d, uint32_t dt, bool three)
+{
+    if (three)
+        load3(cb, d, dt);
+    else
+        load2(cb, d, cb, d + dt);
+}
+
+/* CTL (resident_ikres_protocol.h §2) runs here too, so the norm's steps 8-10 are one copy in the MATH image (its text
+ * slab is 12 KB): no steps 1-6; step 7's O is ctl = (x - tanh(forget) x) + tanh(gain) msg per dense tile (x at cb_cur,
+ * msg at cb_h: pool vectors; forget at cb_x, gain at cb_w), then MIX32's norm. */
 static bool compute_mix(ftq_context *ctx, const fir_shape *s)
 {
-    const uint32_t dt = s->dense_tiles;
-    const bool norm = (s->flags & kIrFlagNorm) != 0u, f32 = (s->flags & kIrFlagMix32) != 0u;
-    const uint32_t n = f32 ? 3u : 2u; /* pages a value */
+    const uint32_t dt = s->dense_tiles, vt = kIrVectorTiles(dt);
+    const bool ctl = s->mode == kIrModeCtl, three = (s->flags & kIrFlagMix32) != 0u;
+    const bool norm = ctl || (s->flags & kIrFlagNorm) != 0u, f32 = ctl || three;
+    const uint32_t n = f32 ? 3u : 2u, nq = ctl ? 1u : s->nq; /* pages a value; outputs */
     /* the mask red mixes every pool row in (CB_STAGE's rows past nr are stale) */
     const uint32_t nr = (s->red & kIrRedMask) ? (uint32_t)kIrMaxRows : s->nr;
 
     IKR_MARK(ctx, 0x40);
     (void)wait_front(ctx, cb_const, kIrConstPushed);
+    if (ctl) {
+        (void)wait_front(ctx, cb_cur, vt);
+        (void)wait_front(ctx, cb_h, vt);
+        (void)wait_front(ctx, cb_x, dt);
+        (void)wait_front(ctx, cb_w, 12u * dt); /* gain in its first dt pages: CONV's block (one size a CB) */
+        goto values;
+    }
     (void)wait_front(ctx, cb_stage, 3u * dt * kIrMaxRows);
     (void)wait_front(ctx, cb_q, 3u * dt * kIrMaxQueries);
     IKR_MARK(ctx, 0x41);
@@ -660,12 +682,28 @@ static bool compute_mix(ftq_context *ctx, const fir_shape *s)
     (void)wait_front(ctx, cb_y, 3u * kIrMaxRows);
 
     /* 7-10, a query at a time. */
+values:
     IKR_MARK(ctx, 0x47);
-    for (uint32_t j = 0; j < s->nq; j++) {
+    for (uint32_t j = 0; j < nq; j++) {
         for (uint32_t d = 0; d < dt; d++) {
             begin();
             zero_tiles(0, 1);
-            for (uint32_t r = 0; r < nr; r++) {
+            if (ctl) { /* x, then x - tanh(f) x, then + msg tanh(g): each step one IEEE op after the tanh */
+                piece_value(cb_cur, d, dt, three);
+                SFPU(ft_tensix_math_ikr_add());
+                copy_init(cb_x);
+                cp(cb_x, d, 2);
+                SFPU(ft_tensix_math_ikc_tanh2());
+                SFPU(ft_tensix_math_ikc_msub());
+                if (!(s->red & kIrRedCtlGain)) {
+                    piece_value(cb_h, d, dt, three);
+                    copy_init(cb_w);
+                    cp(cb_w, d, 2);
+                    SFPU(ft_tensix_math_ikc_tanh2());
+                    SFPU(ft_tensix_math_ikr_mac());
+                }
+            }
+            for (uint32_t r = 0; r < (ctl ? 0u : nr); r++) {
                 if (f32) {
                     /* c_jr = COL_j . Y_r, a piece a tile, summed exactly into Dst 1; x into Dst 2; O += c x */
                     zero_tiles(1, 3);
@@ -692,6 +730,9 @@ static bool compute_mix(ftq_context *ctx, const fir_shape *s)
             if (norm) {
                 split_value(f32);
                 commit3(ctx, cb_o, n);
+            } else if (s->flags & kIrFlagPool) { /* the three pieces: h to the strip, all three to the pool */
+                SFPU(ft_tensix_math_ikx_split3());
+                commit_same(ctx, cb_out, 3);
             } else {
                 SFPU(ft_tensix_math_ikr_rne());
                 commit1(ctx, cb_out);
@@ -724,8 +765,15 @@ static bool compute_mix(ftq_context *ctx, const fir_shape *s)
         pop(cb_inv, 3);
         pop(cb_o, 3u * dt);
     }
-    pop(cb_y, 3u * kIrMaxRows);
-    pop(cb_stage, 3u * dt * kIrMaxRows);
+    if (ctl) {
+        pop(cb_cur, vt);
+        pop(cb_h, vt);
+        pop(cb_x, dt);
+        pop(cb_w, 12u * dt);
+    } else {
+        pop(cb_y, 3u * kIrMaxRows);
+        pop(cb_stage, 3u * dt * kIrMaxRows);
+    }
     pop(cb_const, kIrConstPushed);
     return !ctx->aborting;
 }
@@ -778,7 +826,7 @@ void kernel_main(void)
             ftq_status_set(&ctx, kStateCbWaitFront);
             if (!fir_shape_is_valid(&s))
                 ftq_abort(&ctx, kErrBadParameters);
-            else if (s.mode == kIrModeMix)
+            else if (s.mode == kIrModeMix || s.mode == kIrModeCtl)
                 (void)compute_mix(&ctx, &s);
             else
                 (void)compute_stream(&ctx, &s);

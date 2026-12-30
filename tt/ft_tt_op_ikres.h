@@ -80,6 +80,24 @@ int ft_tt_op_ikres_mix_words(const ft_tt_op_ikres_common *c, const uint32_t *row
                              const ft_tt_op_operand *queries, const ft_tt_op_operand *gamma,
                              const ft_tt_op_operand *outputs, uint32_t stride, uint32_t out_words[FT_TT_OP_IKRES_WORDS]);
 
+/**
+ * MIX without a norm, each output also as a stream vector: output j's three pieces at pool vector pool_out + j
+ * (resident_ikres_protocol.h kIrFlagPool); the strips as ft_tt_op_ikres_mix_words' (the same bytes). The rows must
+ * not be among the outputs' vectors.
+ */
+int ft_tt_op_ikres_mix_pool_words(const ft_tt_op_ikres_common *c, const uint32_t *rows, uint32_t nr, uint32_t nq,
+                                  const ft_tt_op_operand *queries, const ft_tt_op_operand *outputs, uint32_t stride,
+                                  uint32_t pool_out, uint32_t out_words[FT_TT_OP_IKRES_WORDS]);
+
+/**
+ * CTL: a loop visit's FFN controller gates and the FFN norm (resident_ikres_protocol.h kIrModeCtl): pool vectors x
+ * and msg, `gates` two bf16 row-0 strips (forget, then gain at + strip_tiles tiles), `gamma`
+ * (ft_tt_op_ikres_build_gamma()), into row 0 of `output`. c->mix32: x and msg at three pieces, else h + m.
+ */
+int ft_tt_op_ikres_ctl_words(const ft_tt_op_ikres_common *c, uint32_t x, uint32_t msg, const ft_tt_op_operand *gates,
+                             const ft_tt_op_operand *gamma, const ft_tt_op_operand *output,
+                             uint32_t out_words[FT_TT_OP_IKRES_WORDS]);
+
 /** The constants operand: ft_tt_op_ikres_const_tiles() tiles (resident_ikres_protocol.h §4). */
 void ft_tt_op_ikres_build_constants(uint32_t strip_tiles, float eps_mix, float eps_norm, float conv_scale,
                                     uint16_t *out);

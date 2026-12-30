@@ -9,7 +9,9 @@
  *   D and O), the queries'
  *   dense three pieces, gamma one dense tile at a time (norm), and each output's dense tiles scattered to row 0 of its
  *   strip (dense row p of tile d is strip tile 32 d + p), and of each of the strip's mirrors the host's replica table
- *   names (resident_output_replicas.h; the MoE's input, so its 48 readers spread over the banks).
+ *   names (resident_output_replicas.h; the MoE's input, so its 48 readers spread over the banks); with kIrFlagPool also
+ *   each output's three pieces to its pool vector. CTL: the constants, x and msg, forget and gain gathered dense,
+ *   gamma a dense tile at a time, the output scattered as MIX's.
  * @status New 2026-12-24 (Inkling p150: the residual stream on the card).
  * @issues None
  * @todo None
@@ -238,11 +240,39 @@ static bool read_queries(ftq_context *ctx, volatile FTQ_L1_PTR uint32_t *w, cons
     return true;
 }
 
+/** gamma's three pieces of dense tile d (word 10 / 11) into CB_G. */
+static bool read_gamma(ftq_context *ctx, volatile FTQ_L1_PTR uint32_t *w, const fir_shape *s, uint32_t d)
+{
+    if (!ftq_cb_reserve_back_stoppable(ctx, (int32_t)CB_G, 3, WAIT_MODE))
+        return false;
+    for (uint32_t p = 0; p < 3u; p++)
+        ft_tensix_noc_read(at(w[kIrBCoord], w[kIrBBase] + (p * s->dense_tiles + d) * TILE_BYTES),
+                           ft_tensix_cb_write_pointer(CB_G) + p * TILE_BYTES, TILE_BYTES);
+    ft_tensix_noc_read_barrier();
+    ft_tensix_cb_push_back(CB_G, 3);
+    return true;
+}
+
+/** CB_OUT's front page (dense tile d of an output) scattered to row 0 of strip tiles 32 d + p < T at each copy's base
+ *  + `offset` (dense row p of tile d is strip tile 32 d + p). */
+static void scatter_strip(uint32_t T, uint32_t d, uint32_t copies, const uint32_t *dx, const uint32_t *dy,
+                          const uint32_t *dbase, uint32_t offset)
+{
+    for (uint32_t c = 0; c < copies; c++)
+        for (uint32_t p = 0; p < 32u && 32u * d + p < T; p++)
+            for (uint32_t half = 0; half < 2u; half++)
+                ft_tensix_noc_write(ft_tensix_cb_read_pointer(CB_OUT) + fir_row_offset(p, half),
+                                    ft_tensix_noc_address(dx[c], dy[c],
+                                                          dbase[c] + offset + (32u * d + p) * TILE_BYTES +
+                                                              fir_row_offset(0u, half)),
+                                    HALF_ROW);
+}
+
 /** MIX (resident_ikres_protocol.h §2). */
 static bool read_mix(ftq_context *ctx, volatile FTQ_L1_PTR uint32_t *w, const fir_shape *s)
 {
     const uint32_t T = s->strip_tiles;
-    const bool norm = (s->flags & kIrFlagNorm) != 0u;
+    const bool norm = (s->flags & kIrFlagNorm) != 0u, pool = (s->flags & kIrFlagPool) != 0u;
     uint32_t dx[FT_TT_REPLICA_MAX_DESTINATIONS], dy[FT_TT_REPLICA_MAX_DESTINATIONS];
     uint32_t dbase[FT_TT_REPLICA_MAX_DESTINATIONS];
     /* The output strip's mirrors (resident_output_replicas.h, keyed on its primary): once a descriptor; no table or
@@ -262,29 +292,59 @@ static bool read_mix(ftq_context *ctx, volatile FTQ_L1_PTR uint32_t *w, const fi
     for (uint32_t j = 0; j < s->nq; j++)
         for (uint32_t d = 0; d < s->dense_tiles; d++) {
             IKR_MARK(ctx, 0x100u + 4u * j + d);
-            if (norm) {
-                if (!ftq_cb_reserve_back_stoppable(ctx, (int32_t)CB_G, 3, WAIT_MODE))
-                    return false;
-                for (uint32_t p = 0; p < 3u; p++)
-                    ft_tensix_noc_read(at(w[kIrBCoord], w[kIrBBase] + (p * s->dense_tiles + d) * TILE_BYTES),
-                                       ft_tensix_cb_write_pointer(CB_G) + p * TILE_BYTES, TILE_BYTES);
-                ft_tensix_noc_read_barrier();
-                ft_tensix_cb_push_back(CB_G, 3);
-            }
-            if (!ftq_cb_wait_front_stoppable(ctx, (int32_t)CB_OUT, 1, WAIT_MODE))
+            if (norm && !read_gamma(ctx, w, s, d))
                 return false;
-            for (uint32_t c = 0; c < copies; c++)
-                for (uint32_t p = 0; p < 32u && 32u * d + p < T; p++)
-                    for (uint32_t half = 0; half < 2u; half++)
-                        ft_tensix_noc_write(ft_tensix_cb_read_pointer(CB_OUT) + fir_row_offset(p, half),
-                                            ft_tensix_noc_address(dx[c], dy[c],
-                                                                  dbase[c] + j * w[kIrOrder] +
-                                                                      (32u * d + p) * TILE_BYTES +
-                                                                      fir_row_offset(0u, half)),
-                                            HALF_ROW);
+            if (!ftq_cb_wait_front_stoppable(ctx, (int32_t)CB_OUT, pool ? 3 : 1, WAIT_MODE))
+                return false;
+            scatter_strip(T, d, copies, dx, dy, dbase, j * w[kIrOrder]);
+            if (pool) /* the three pieces into pool vector P + j, tiles p * dense + d */
+                for (uint32_t p = 0; p < 3u; p++)
+                    ft_tensix_noc_write(ft_tensix_cb_read_pointer(CB_OUT) + p * TILE_BYTES,
+                                        at(w[kIrPoolCoord], pool_vector(w, s, s->pool_out + j) +
+                                                                (p * s->dense_tiles + d) * TILE_BYTES),
+                                        TILE_BYTES);
             ft_tensix_noc_write_barrier();
-            ft_tensix_cb_pop_front(CB_OUT, 1);
+            ft_tensix_cb_pop_front(CB_OUT, pool ? 3 : 1);
         }
+    return true;
+}
+
+/** CTL (resident_ikres_protocol.h §2): the constants, x and msg (pool vectors), forget and gain gathered from their
+ *  row-0 strips into the dense layout, then per dense tile gamma's pieces and the output tile scattered to row 0 of
+ *  the strip and its mirrors. */
+static bool read_ctl(ftq_context *ctx, volatile FTQ_L1_PTR uint32_t *w, const fir_shape *s)
+{
+    const uint32_t vt = kIrVectorTiles(s->dense_tiles), dt = s->dense_tiles;
+    uint32_t dx[FT_TT_REPLICA_MAX_DESTINATIONS], dy[FT_TT_REPLICA_MAX_DESTINATIONS];
+    uint32_t dbase[FT_TT_REPLICA_MAX_DESTINATIONS];
+    const uint32_t copies =
+        ftr_resolve_destinations((const volatile uint32_t *)(uintptr_t)FT_TT_REPLICA_TABLE_ADDRESS,
+                                 fta_coord_x(w[kIrCCoord]), fta_coord_y(w[kIrCCoord]), w[kIrCBase], dx, dy, dbase);
+
+    IKR_MARK(ctx, 0x40);
+    if (!read_consts(ctx, w, 1u) ||
+        !read_pages(ctx, CB_CUR, w[kIrPoolCoord], pool_vector(w, s, w[kIrRows] & 0xFFu), vt) ||
+        !read_pages(ctx, CB_H, w[kIrPoolCoord], pool_vector(w, s, (w[kIrRows] >> 8) & 0xFFu), vt))
+        return false;
+    IKR_MARK(ctx, 0x41);
+    /* forget into CB_X (CONV's block, dt), gain into the first dt pages of CB_W pushed as CONV's block (12 dt): one
+     * block size a CB, so CONV's next block never straddles CB_W's end */
+    for (uint32_t k = 0; k < 2u; k++) {
+        const uint32_t cb = k == 0u ? CB_X : CB_W, pages = k == 0u ? dt : 12u * dt;
+
+        if (!ftq_cb_reserve_back_stoppable(ctx, (int32_t)cb, (int32_t)pages, WAIT_MODE))
+            return false;
+        gather_dense(s, w[kIrACoord], w[kIrABase] + k * s->strip_tiles * TILE_BYTES, ft_tensix_cb_write_pointer(cb));
+        ft_tensix_cb_push_back(cb, (int32_t)pages);
+    }
+    for (uint32_t d = 0; d < dt; d++) {
+        IKR_MARK(ctx, 0x48u + d);
+        if (!read_gamma(ctx, w, s, d) || !ftq_cb_wait_front_stoppable(ctx, (int32_t)CB_OUT, 1, WAIT_MODE))
+            return false;
+        scatter_strip(s->strip_tiles, d, copies, dx, dy, dbase, 0u);
+        ft_tensix_noc_write_barrier();
+        ft_tensix_cb_pop_front(CB_OUT, 1);
+    }
     return true;
 }
 
@@ -296,7 +356,7 @@ static bool read_one(ftq_context *ctx, volatile FTQ_L1_PTR uint32_t *w)
         ftq_abort(ctx, kErrBadParameters);
         return false;
     }
-    if (s.mode == kIrModeMix ? !read_mix(ctx, w, &s) : !read_stream(ctx, w, &s))
+    if (s.mode == kIrModeMix ? !read_mix(ctx, w, &s) : s.mode == kIrModeCtl ? !read_ctl(ctx, w, &s) : !read_stream(ctx, w, &s))
         return false;
     return !ctx->aborting;
 }

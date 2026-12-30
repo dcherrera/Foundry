@@ -45,6 +45,16 @@
 //       one IEEE multiply), L = sum_r p_r as SFPU adds, and the norm's O . O as G's dot (the SFPU reduce, placed at
 //       (0, 0)) broadcast to every element by two one-term matmuls a piece. tests/ft_tt_ikres_steps_model.h
 //       FT_IKS_KIND_F32 is its order.
+// MIX + kIrFlagPool (no norm): output j also as a stream vector, its three pieces at pool vector P + j (P: word 15
+//       bits 8-15); the strip gets the h piece (bf16 nearest-even of O: the same bytes as without the flag).
+// CTL   a loop visit's FFN controller gates and the FFN norm (build 19, plan 5.3e/f-6d): x = pool vector of word 6
+//       byte 0 (the FFN mix's output, kIrFlagPool), msg = pool vector of word 6 byte 1 (the message), forget and gain
+//       two bf16 row-0 strips at word 8 / 9 (forget, then gain at + strip_tiles tiles; gain in CB_W as CONV's 12 dt
+//       block, the one block size a CB keeps), gamma (word 10 / 11) dense
+//       h3: ctl = (x - tanh(forget) x) + tanh(gain) msg per element in fp32 (each step one IEEE op; the tanh is
+//       ft_tensix_sfpu_inkling_ctrl.h's, cap 1), x and msg at three pieces (kIrFlagMix32) or h + m;
+//       out = bf16((ctl inv) gamma), inv = rsqrt(ctl . ctl / E + eps_norm) as MIX32's norm, in row 0 of the strip at
+//       word 12 / 13 (and its mirrors). tests/ft_tt_ikres_steps_model.h ft_iks_ctl is its order.
 //
 // ===========================================================================
 // 3. THE WORDS
@@ -56,31 +66,34 @@
 
 /** byte 0 the mode, byte 1 flags, byte 2 nq (MIX, 1..kIrMaxQueries), byte 3 nr (MIX, 1..kIrMaxRows). */
 enum { kIrMode = 0 };
-enum { kIrModeConv = 1, kIrModeAdd = 2, kIrModeMix = 3 };
-enum { kIrFlagResidual = 1, kIrFlagNorm = 2, kIrFlagMix32 = 4 };
+enum { kIrModeConv = 1, kIrModeAdd = 2, kIrModeMix = 3, kIrModeCtl = 4 };
+enum { kIrFlagResidual = 1, kIrFlagNorm = 2, kIrFlagMix32 = 4, kIrFlagPool = 8 };
 /** byte 0 strip_tiles, byte 1 dense_tiles. */
 enum { kIrTiles = 1 };
 /** The constants operand (part 4 below). */
 enum { kIrConstCoord = 2, kIrConstBase = 3 };
 /** The pool of stream vectors. */
 enum { kIrPoolCoord = 4, kIrPoolBase = 5 };
-/** CONV / ADD: byte 0 cur, byte 1 out (pool vectors). MIX: the rows' pool vectors, bytes of words 6 then 7. */
+/** CONV / ADD: byte 0 cur, byte 1 out (pool vectors). MIX: the rows' pool vectors, bytes of words 6 then 7. CTL:
+ *  byte 0 x, byte 1 msg. */
 enum { kIrRows = 6, kIrRows2 = 7 };
-/** CONV: x (row-0 strip); ADD: v (dense h3); MIX: the queries (dense h3 vectors). */
+/** CONV: x (row-0 strip); ADD: v (dense h3); MIX: the queries (dense h3 vectors); CTL: forget then gain (row-0). */
 enum { kIrACoord = 8, kIrABase = 9 };
-/** CONV: the taps; MIX + norm: gamma. */
+/** CONV: the taps; MIX + norm, CTL: gamma. */
 enum { kIrBCoord = 10, kIrBBase = 11 };
-/** CONV: the history; MIX: output 0's strip. */
+/** CONV: the history; MIX, CTL: output 0's strip. */
 enum { kIrCCoord = 12, kIrCBase = 13 };
 /** CONV: the history rows oldest first (bytes 0-2); MIX: the output strips' stride in bytes. */
 enum { kIrOrder = 14 };
-/** Bits 0-7: test-only reds (kIrRed*); bits 16-31 this core's own NoC coordinate (x | y << 8): MIX copies the rows'
- *  dense lines L1 to L1 over it (DRAM reads stay 64-byte aligned). */
+/** Bits 0-7: test-only reds (kIrRed*); bits 8-15 MIX + kIrFlagPool: output 0's pool vector; bits 16-31 this core's
+ *  own NoC coordinate (x | y << 8): MIX copies the rows' dense lines L1 to L1 over it (DRAM reads stay 64-byte
+ *  aligned). */
 enum { kIrRed = 15 };
 enum { kIrRedNoLo = 1 };   /* MIX: the rows' pieces past h read as zero (A at bf16) */
 enum { kIrRedNoTap3 = 2 }; /* CONV: x's tap dropped */
 enum { kIrRedMask = 4 };   /* MIX: the mask of kIrMaxRows rows whatever nr (the stale rows past nr mixed in) */
 enum { kIrRedNoL = 8 };    /* MIX + kIrFlagMix32: the rows' l pieces read as zero (A at hi / lo) */
+enum { kIrRedCtlGain = 16 }; /* CTL: the gain gate dropped (ctl = x - tanh(forget) x) */
 enum { kIrWords = 16 };
 
 enum { kIrMaxRows = 8, kIrMaxQueries = 4 };
@@ -113,7 +126,7 @@ enum { kIrConstPushed = kIrCbCols + kIrMaxQueries };
 static inline uint32_t kIrCbScalar(uint32_t scalar) { return (uint32_t)kIrCbScalars + 3u * scalar; }
 
 typedef struct {
-    uint32_t mode, flags, nq, nr, strip_tiles, dense_tiles, red, self_x, self_y;
+    uint32_t mode, flags, nq, nr, strip_tiles, dense_tiles, red, pool_out, self_x, self_y;
 } fir_shape;
 
 static inline fir_shape fir_decode(volatile const uint32_t *w)
@@ -127,6 +140,7 @@ static inline fir_shape fir_decode(volatile const uint32_t *w)
     s.strip_tiles = w[kIrTiles] & 0xFFu;
     s.dense_tiles = (w[kIrTiles] >> 8) & 0xFFu;
     s.red = w[kIrRed] & 0xFFu;
+    s.pool_out = (w[kIrRed] >> 8) & 0xFFu;
     s.self_x = (w[kIrRed] >> 16) & 0xFFu;
     s.self_y = (w[kIrRed] >> 24) & 0xFFu;
     return s;
@@ -139,7 +153,11 @@ static inline int fir_shape_is_valid(const fir_shape *s)
         return 0;
     if (s->mode == kIrModeMix)
         return s->nq >= 1u && s->nq <= kIrMaxQueries && s->nr >= 1u && s->nr <= kIrMaxRows &&
-               (s->flags & ~(uint32_t)(kIrFlagNorm | kIrFlagMix32)) == 0u && (s->nq * s->dense_tiles) % 3u == 0u;
+               (s->flags & ~(uint32_t)(kIrFlagNorm | kIrFlagMix32 | kIrFlagPool)) == 0u &&
+               (s->flags & (kIrFlagNorm | kIrFlagPool)) != (uint32_t)(kIrFlagNorm | kIrFlagPool) &&
+               (s->nq * s->dense_tiles) % 3u == 0u;
+    if (s->mode == kIrModeCtl)
+        return (s->flags & ~(uint32_t)kIrFlagMix32) == 0u;
     if (s->mode == kIrModeConv)
         return (s->flags & ~(uint32_t)kIrFlagResidual) == 0u;
     return s->mode == kIrModeAdd && s->flags == 0u;
