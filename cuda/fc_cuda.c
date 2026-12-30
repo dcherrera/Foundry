@@ -453,8 +453,11 @@ struct fc_cuda_ctx {
 
     CUdevice   device;
     CUcontext  context;
-    CUstream   stream;
+    CUstream   stream;      /* the selected lane's stream (lane 0 without fc_cuda_lane_init) */
     CUevent    sync_ev;     /* fc_sync_ctx's completion point under FC_CUDA_WAIT; NULL = none */
+    CUstream   lane_stream[2];   /* fc_cuda_lane_init: lane 0 (the context's stream) and lane 1 */
+    CUevent    lane_ev[2];       /* each lane's fork / join point */
+    int        lane;             /* the selected lane */
 
     cublasHandle_t cublas;  /* NULL if cuBLAS unavailable */
 
@@ -1731,6 +1734,19 @@ void fc_cuda_ctx_free(fc_cuda_ctx *ctx)
     /* Make the context current so module/stream/cuBLAS teardown targets it. */
     bool entered = (ctx->context && p_cuCtxPushCurrent &&
                     fc_ctx_enter(ctx) == 0);
+
+    if (ctx->lane_stream[1]) {   /* lane 1: drained and gone; lane 0 is the stream again */
+        if (p_cuStreamSynchronize)
+            fcw_cuStreamSynchronize(ctx->lane_stream[1]);
+        if (p_cuStreamDestroy)
+            p_cuStreamDestroy(ctx->lane_stream[1]);
+        for (int i = 0; i < 2; i++)
+            if (ctx->lane_ev[i] && p_cuEventDestroy)
+                p_cuEventDestroy(ctx->lane_ev[i]);
+        ctx->stream = ctx->lane_stream[0];
+        if (ctx->cublas && p_cublasSetStream)
+            p_cublasSetStream(ctx->cublas, ctx->stream);
+    }
 
     if (ctx->stream && p_cuStreamSynchronize)
         fcw_cuStreamSynchronize(ctx->stream);
@@ -8347,6 +8363,87 @@ void fc_event_free(fc_event *ev)
 }
 
 /* ================================================================
+ * Lanes (two streams of one context)
+ * ================================================================ */
+
+int fc_cuda_lane_init(fc_cuda_ctx *ctx)
+{
+    if (!fc_cuda_ctx_available(ctx) || !ctx->stream)
+        return -1;
+    if (ctx->lane_stream[1])
+        return 0;
+    if (!p_cuStreamCreate || !p_cuStreamDestroy || !p_cuEventCreate || !p_cuEventDestroy ||
+        !p_cuEventRecord || !p_cuStreamWaitEvent)
+        return -1;
+    if (fc_ctx_enter(ctx) != 0)
+        return -1;
+    CUstream s = NULL;
+    CUevent ev[2] = { NULL, NULL };
+    CUresult err = p_cuStreamCreate(&s, 0);
+    for (int i = 0; i < 2 && err == CUDA_SUCCESS; i++)
+        err = p_cuEventCreate(&ev[i], CU_EVENT_DISABLE_TIMING);
+    if (err != CUDA_SUCCESS) {
+        for (int i = 0; i < 2; i++)
+            if (ev[i])
+                p_cuEventDestroy(ev[i]);
+        if (s)
+            p_cuStreamDestroy(s);
+        fc_ctx_leave();
+        fprintf(stderr, "[fc_cuda] lane 1 (dev %d) failed: %d\n", ctx->device_id, (int)err);
+        return -1;
+    }
+    fc_ctx_leave();
+    ctx->lane_stream[0] = ctx->stream;
+    ctx->lane_stream[1] = s;
+    ctx->lane_ev[0] = ev[0];
+    ctx->lane_ev[1] = ev[1];
+    ctx->lane = 0;
+    return 0;
+}
+
+int fc_cuda_lane_select(fc_cuda_ctx *ctx, int lane)
+{
+    if (!fc_cuda_ctx_available(ctx) || lane < 0 || lane > 1 || (lane == 1 && !ctx->lane_stream[1]))
+        return -1;
+    if (!ctx->lane_stream[1] || lane == ctx->lane)
+        return 0;
+    ctx->lane = lane;
+    ctx->stream = ctx->lane_stream[lane];
+    if (ctx->cublas && p_cublasSetStream)
+        p_cublasSetStream(ctx->cublas, ctx->stream);
+    return 0;
+}
+
+int fc_cuda_lane_current(const fc_cuda_ctx *ctx)
+{
+    return ctx && ctx->lane_stream[1] ? ctx->lane : 0;
+}
+
+/* `waiter` lane waits for everything queued on lane `from` */
+static int fc_lane_wait(fc_cuda_ctx *ctx, int from, int waiter)
+{
+    if (!fc_cuda_ctx_available(ctx) || !ctx->lane_stream[1])
+        return -1;
+    if (fc_ctx_enter(ctx) != 0)
+        return -1;
+    CUresult err = p_cuEventRecord(ctx->lane_ev[from], ctx->lane_stream[from]);
+    if (err == CUDA_SUCCESS)
+        err = p_cuStreamWaitEvent(ctx->lane_stream[waiter], ctx->lane_ev[from], 0);
+    fc_ctx_leave();
+    return err == CUDA_SUCCESS ? 0 : -1;
+}
+
+int fc_cuda_lane_fork(fc_cuda_ctx *ctx)
+{
+    return fc_lane_wait(ctx, 0, 1);
+}
+
+int fc_cuda_lane_join(fc_cuda_ctx *ctx)
+{
+    return fc_lane_wait(ctx, 1, 0);
+}
+
+/* ================================================================
  * Timing events
  *
  * Same handle as fc_event but created WITH timing. Recorded inside a stream
@@ -8425,6 +8522,14 @@ void fc_sync_ctx(fc_cuda_ctx *ctx)
     if (fc_ctx_enter(ctx) != 0)
         return;
     CUresult err;
+    if (ctx->lane_stream[1]) {   /* the selected lane waits for the other: one wait drains both */
+        const int o = !ctx->lane;
+        err = p_cuEventRecord(ctx->lane_ev[o], ctx->lane_stream[o]);
+        if (err == CUDA_SUCCESS)
+            err = p_cuStreamWaitEvent(ctx->stream, ctx->lane_ev[o], 0);
+        if (err != CUDA_SUCCESS)
+            fcw_cuStreamSynchronize(ctx->lane_stream[o]);
+    }
     if (m.kind != FC_WAIT_DRIVER && ctx->stream && ctx->sync_ev) {
         FC_CENSUS_ADD(syncs, 1);
         err = p_cuEventRecord(ctx->sync_ev, ctx->stream);
