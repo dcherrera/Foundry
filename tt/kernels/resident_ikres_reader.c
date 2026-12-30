@@ -327,13 +327,15 @@ static bool read_ctl(ftq_context *ctx, volatile FTQ_L1_PTR uint32_t *w, const fi
         !read_pages(ctx, CB_H, w[kIrPoolCoord], pool_vector(w, s, (w[kIrRows] >> 8) & 0xFFu), vt))
         return false;
     IKR_MARK(ctx, 0x41);
-    for (uint32_t k = 0; k < 2u; k++) { /* forget into CB_X, gain into CB_W */
-        const uint32_t cb = k == 0u ? CB_X : CB_W;
+    /* forget into CB_X (CONV's block, dt), gain into the first dt pages of CB_W pushed as CONV's block (12 dt): one
+     * block size a CB, so CONV's next block never straddles CB_W's end */
+    for (uint32_t k = 0; k < 2u; k++) {
+        const uint32_t cb = k == 0u ? CB_X : CB_W, pages = k == 0u ? dt : 12u * dt;
 
-        if (!ftq_cb_reserve_back_stoppable(ctx, (int32_t)cb, (int32_t)dt, WAIT_MODE))
+        if (!ftq_cb_reserve_back_stoppable(ctx, (int32_t)cb, (int32_t)pages, WAIT_MODE))
             return false;
         gather_dense(s, w[kIrACoord], w[kIrABase] + k * s->strip_tiles * TILE_BYTES, ft_tensix_cb_write_pointer(cb));
-        ft_tensix_cb_push_back(cb, (int32_t)dt);
+        ft_tensix_cb_push_back(cb, (int32_t)pages);
     }
     for (uint32_t d = 0; d < dt; d++) {
         IKR_MARK(ctx, 0x48u + d);

@@ -49,7 +49,8 @@
 //       bits 8-15); the strip gets the h piece (bf16 nearest-even of O: the same bytes as without the flag).
 // CTL   a loop visit's FFN controller gates and the FFN norm (build 19, plan 5.3e/f-6d): x = pool vector of word 6
 //       byte 0 (the FFN mix's output, kIrFlagPool), msg = pool vector of word 6 byte 1 (the message), forget and gain
-//       two bf16 row-0 strips at word 8 / 9 (forget, then gain at + strip_tiles tiles), gamma (word 10 / 11) dense
+//       two bf16 row-0 strips at word 8 / 9 (forget, then gain at + strip_tiles tiles; gain in CB_W as CONV's 12 dt
+//       block, the one block size a CB keeps), gamma (word 10 / 11) dense
 //       h3: ctl = (x - tanh(forget) x) + tanh(gain) msg per element in fp32 (each step one IEEE op; the tanh is
 //       ft_tensix_sfpu_inkling_ctrl.h's, cap 1), x and msg at three pieces (kIrFlagMix32) or h + m;
 //       out = bf16((ctl inv) gamma), inv = rsqrt(ctl . ctl / E + eps_norm) as MIX32's norm, in row 0 of the strip at

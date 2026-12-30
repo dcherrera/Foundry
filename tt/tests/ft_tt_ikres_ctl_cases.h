@@ -154,6 +154,8 @@ static void ctl_cases(const ft_tt_hardware_session *s)
             ctl_case(s, g_mix32 ? "CTL32 red: the gain gate dropped" : "CTL red: the gain gate dropped",
                      kIrRedCtlGain);
     }
+    if (!g_model_only) /* CTL's CB blocks are CONV's (j-20261230-11566: a CONV after CTL hung on CB_W's end) */
+        conv_case(s, "CONV after CTL (one block size a CB)", 1, 0u);
     g_mix32 = 0u;
 }
 

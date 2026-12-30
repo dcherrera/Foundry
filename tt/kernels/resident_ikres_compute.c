@@ -519,7 +519,7 @@ static bool compute_mix(ftq_context *ctx, const fir_shape *s)
         (void)wait_front(ctx, cb_cur, vt);
         (void)wait_front(ctx, cb_h, vt);
         (void)wait_front(ctx, cb_x, dt);
-        (void)wait_front(ctx, cb_w, dt);
+        (void)wait_front(ctx, cb_w, 12u * dt); /* gain in its first dt pages: CONV's block (one size a CB) */
         goto values;
     }
     (void)wait_front(ctx, cb_stage, 3u * dt * kIrMaxRows);
@@ -769,7 +769,7 @@ values:
         pop(cb_cur, vt);
         pop(cb_h, vt);
         pop(cb_x, dt);
-        pop(cb_w, dt);
+        pop(cb_w, 12u * dt);
     } else {
         pop(cb_y, 3u * kIrMaxRows);
         pop(cb_stage, 3u * dt * kIrMaxRows);
