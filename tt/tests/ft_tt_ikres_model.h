@@ -24,6 +24,10 @@
  *   with a norm: out_j = (O_j inv_j) gamma, inv_j = 1 / sqrt(O_j . O_j / E + eps) with O_j and gamma at hi / lo and h3. That is the CPU's sum_r softmax_r(rms(x_r) . q_j / sqrt(E)) rms(x_r)
  *   reassociated (rms(x_r) = x_r inv_r): the card never forms the normed rows. The output is fp32; the card packs it
  *   bf16 nearest-even (ft_ikm_bf), where its consumers round it now.
+ *
+ * ft_ikr_mix_x carries any of the mix's hi / lo points in fp32 instead (FT_IKR_X_*): the rows in G and D (each element
+ * x = h + m + l, then one fp32 multiply by q's sum and one add), the rows in O, c, and O into the norm. FT_IKR_X_ALL is
+ * the mix with every value exact fp32 and every step one IEEE op (an fp32 order of the CPU's mix).
  */
 #ifndef FT_TT_IKRES_MODEL_H
 #define FT_TT_IKRES_MODEL_H
@@ -76,7 +80,9 @@ static inline float ft_ikr_conv(float x, const float hist[3], const float w[4], 
  * eight lanes u = t + ror1(t), u + ror2(u), u + ror4(u) (lane c takes lane c - k mod 8); lane `c` (the target
  * column / 2) is the total, placed as (u 2^-5) 32 added to +0.
  */
-static inline float ft_ikr_dot_card(const float *q, const float *x, int E, int c)
+enum { FT_IKR_X_DOT = 1u, FT_IKR_X_SUM = 2u, FT_IKR_X_C = 4u, FT_IKR_X_NORM = 8u, FT_IKR_X_ALL = 15u };
+
+static inline float ft_ikr_dot_x(const float *q, const float *x, int E, int c, int x32)
 {
     float acc[32][32]; /* 4 KB: callers may run it on several threads */
     float s[32], t[8], u[8], w[8];
@@ -89,10 +95,12 @@ static inline float ft_ikr_dot_card(const float *q, const float *x, int E, int c
         for (int row = 0; row < 32; row++)
             for (int col = 0; col < 32; col++) {
                 const int e = d * 1024 + row * 32 + col;
-                const float xv = e < E ? ft_ikm_add(ft_ikm_bf(x[e]), ft_ikm_lo(x[e])) : 0.0f;
+                const float xv = e < E ? (x32 ? x[e] : ft_ikm_add(ft_ikm_bf(x[e]), ft_ikm_lo(x[e]))) : 0.0f;
 
                 if (!q) {
                     acc[row][col] = ft_ikm_add(acc[row][col], ft_ikm_mul(xv, xv));
+                } else if (x32) {
+                    acc[row][col] = ft_ikm_add(acc[row][col], ft_ikm_mul(e < E ? q[e] : 0.0f, xv));
                 } else {
                     float h, m, l;
 
@@ -120,26 +128,33 @@ static inline float ft_ikr_dot_card(const float *q, const float *x, int E, int c
     return ft_ikm_add(0.0f, ft_ikm_mul(ft_ikm_mul(u[c], 0.03125f), 32.0f));
 }
 
+/** The card's dot as the kernel forms it: x at hi / lo (h + m), q's three pieces each times it. */
+static inline float ft_ikr_dot_card(const float *q, const float *x, int E, int c)
+{
+    return ft_ikr_dot_x(q, x, E, c, 0);
+}
+
 /**
  * The mix of `nr` rows (rows[r], E values each) under nq queries (q, nq x E): out (nq x E). gamma NULL: no norm. The
  * card's row set is any subset of its pool; here the given rows, all selected.
  */
-static inline void ft_ikr_mix(const float *const *rows, int nr, const float *q, int nq, int E, const float *gamma,
-                              float eps, float *out)
+static inline void ft_ikr_mix_x(const float *const *rows, int nr, const float *q, int nq, int E, const float *gamma,
+                                float eps, unsigned x32, float *out)
 {
     float inv[32], c[32];
+    const int xd = (x32 & FT_IKR_X_DOT) != 0;
     const float scale = 1.0f / sqrtf((float)E);
 
     if (nr < 1 || nr > 32)
         abort();
     for (int r = 0; r < nr; r++)
-        inv[r] = 1.0f / sqrtf(ft_ikr_dot_card(NULL, rows[r], E, r / 2) / (float)E + 1e-6f);
+        inv[r] = 1.0f / sqrtf(ft_ikr_dot_x(NULL, rows[r], E, r / 2, xd) / (float)E + 1e-6f);
     for (int j = 0; j < nq; j++) {
         float s[32], mx = ft_ikr_neg_inf(), l = 0.0f;
         float *o = out + (size_t)j * (size_t)E;
 
         for (int r = 0; r < nr; r++) {
-            s[r] = ft_ikm_mul(ft_ikm_mul(ft_ikr_dot_card(q + (size_t)j * (size_t)E, rows[r], E, r / 2), inv[r]), scale);
+            s[r] = ft_ikm_mul(ft_ikm_mul(ft_ikr_dot_x(q + (size_t)j * (size_t)E, rows[r], E, r / 2, xd), inv[r]), scale);
             mx = fmaxf(mx, ft_ikm_bf(s[r]));
         }
         for (int r = 0; r < nr; r++) {
@@ -152,8 +167,12 @@ static inline void ft_ikr_mix(const float *const *rows, int nr, const float *q, 
             float t = 0.0f;
 
             for (int r = 0; r < nr; r++) {
-                const float cf = ft_ikm_add(ft_ikm_bf(c[r]), ft_ikm_lo(c[r]));
+                const float cf = (x32 & FT_IKR_X_C) ? c[r] : ft_ikm_add(ft_ikm_bf(c[r]), ft_ikm_lo(c[r]));
 
+                if (x32 & FT_IKR_X_SUM) {
+                    t = ft_ikm_add(t, ft_ikm_mul(cf, rows[r][i]));
+                    continue;
+                }
                 t = ft_ikm_add(t, ft_ikm_mul(cf, ft_ikm_bf(rows[r][i])));
                 t = ft_ikm_add(t, ft_ikm_mul(cf, ft_ikm_lo(rows[r][i])));
             }
@@ -164,15 +183,25 @@ static inline void ft_ikr_mix(const float *const *rows, int nr, const float *q, 
             float io;
 
             for (int i = 0; i < E; i++) {
-                const float v = ft_ikm_add(ft_ikm_bf(o[i]), ft_ikm_lo(o[i]));
+                const float v = (x32 & FT_IKR_X_NORM) ? o[i] : ft_ikm_add(ft_ikm_bf(o[i]), ft_ikm_lo(o[i]));
 
                 ss += (double)ft_ikm_mul(v, v);
             }
             io = 1.0f / sqrtf((float)ss / (float)E + eps);
-            for (int i = 0; i < E; i++)
-                o[i] = ft_ikm_mul(ft_ikm_mul(ft_ikm_add(ft_ikm_bf(o[i]), ft_ikm_lo(o[i])), io), gamma[i]);
+            for (int i = 0; i < E; i++) {
+                const float v = (x32 & FT_IKR_X_NORM) ? o[i] : ft_ikm_add(ft_ikm_bf(o[i]), ft_ikm_lo(o[i]));
+
+                o[i] = ft_ikm_mul(ft_ikm_mul(v, io), gamma[i]);
+            }
         }
     }
+}
+
+/** The card's mix as the kernel computes it (every hi / lo point at hi / lo). */
+static inline void ft_ikr_mix(const float *const *rows, int nr, const float *q, int nq, int E, const float *gamma,
+                              float eps, float *out)
+{
+    ft_ikr_mix_x(rows, nr, q, nq, E, gamma, eps, 0u, out);
 }
 
 #endif /* FT_TT_IKRES_MODEL_H */
