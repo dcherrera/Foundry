@@ -490,9 +490,9 @@ static void norm_inverse(ftq_context *ctx, uint32_t dt, bool f32)
     pop(cb_t2, 3);
 }
 
-/** 9-10. the norm of the output at cb_o's front (3 pages a dense tile): out_d = bf16((O_d inv) gamma_d), gamma's
+/** (noinline: one copy in each image, MIX's and CTL's; the MATH text slab is 12 KB) 9-10. the norm of the output at cb_o's front (3 pages a dense tile): out_d = bf16((O_d inv) gamma_d), gamma's
  *  three pieces a dense tile at cb_g; cb_o and cb_inv popped. */
-static void norm_out(ftq_context *ctx, uint32_t dt, bool f32)
+static __attribute__((noinline)) void norm_out(ftq_context *ctx, uint32_t dt, bool f32)
 {
     norm_inverse(ctx, dt, f32);
     for (uint32_t d = 0; d < dt; d++) {
@@ -742,7 +742,7 @@ static bool compute_mix(ftq_context *ctx, const fir_shape *s)
 /* ===== CTL ============================================================================== */
 
 /** Dst 1 = the pool vector at `cb`'s front, dense tile d: h + m + l (f32) or h + m (Dst 2 / 3 scratch). */
-static void piece_value(uint32_t cb, uint32_t d, uint32_t dt, bool f32)
+static __attribute__((noinline)) void piece_value(uint32_t cb, uint32_t d, uint32_t dt, bool f32)
 {
     if (f32)
         load3(cb, d, dt);
