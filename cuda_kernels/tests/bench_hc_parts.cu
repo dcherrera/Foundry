@@ -14,6 +14,8 @@
  *   nx     fc_hc_down_nx_* (a batch's launch 1b, 8-token tiles)
  *   up1    fc_hc_up_mix_* (one token per tile, grid (column blocks, n))
  *   up4    fc_hc_up_mix_*_nt4 (4-token tiles)
+ * Then, lanes only, the full grid beside a half grid (the first half of the [D;J] row blocks and of
+ * the U column blocks): what one die runs when a mixer's rows are split over two.
  *
  * Build (bank, CUDA 11.4):
  *   nvcc -O3 -arch=sm_37 -ccbin gcc-11 -isystem cuda_kernels/nvcc_shim \
@@ -177,6 +179,27 @@ int main(void) {
         printf("n=%d  down %6.1f | %6.1f  norm %6.1f  nx %6.1f | %6.1f  up1 %6.1f | %6.1f  "
                "up4 %6.1f | %6.1f\n", n, t[0][0], t[1][0], t[0][1], t[0][2], t[1][2], t[0][3],
                t[1][3], t[0][4], t[1][4]);
+    }
+    /* One rank of a mixer split by rows over two dies: the first half of the [D;J] row blocks
+     * and of the U column blocks (a prefix grid computes the same rows as the full one) */
+    printf("half grid (one rank of a 2-die row split), lanes, timed beside the full grid: [D;J] %d of %d row blocks, U %d of %d\n",
+           (row_blocks + 1) / 2, row_blocks, cols / 2, cols);
+    for (int n = 1; n <= NMAX; n++) {
+        double h[3], f[3];
+        TIME(f[0], (fc_hc_down_q8l<<<dim3(row_blocks, n), THREADS, norm_sh>>>(
+                       X, y, injp, Xo, gamma, l_dj, wj_l, dsi, lo, inj, xn, E, HC, LR, eps, 1)));
+        TIME(f[1], (fc_hc_up_mix_q8l<<<dim3(cols, n), THREADS, LR * 4>>>(
+                       lo, xn, l_u, usi, m, E, HC, LR, n, 1)));
+        TIME(f[2], (fc_hc_up_mix_q8l_nt4<<<dim3(cols, 1), THREADS, 4 * LR * 4>>>(
+                       lo, xn, l_u, usi, m, E, HC, LR, n, 1)));
+        TIME(h[0], (fc_hc_down_q8l<<<dim3((row_blocks + 1) / 2, n), THREADS, norm_sh>>>(
+                       X, y, injp, Xo, gamma, l_dj, wj_l, dsi, lo, inj, xn, E, HC, LR, eps, 1)));
+        TIME(h[1], (fc_hc_up_mix_q8l<<<dim3(cols / 2, n), THREADS, LR * 4>>>(
+                       lo, xn, l_u, usi, m, E, HC, LR, n, 1)));
+        TIME(h[2], (fc_hc_up_mix_q8l_nt4<<<dim3(cols / 2, 1), THREADS, 4 * LR * 4>>>(
+                       lo, xn, l_u, usi, m, E, HC, LR, n, 1)));
+        printf("n=%d  down %6.1f / %6.1f  up1 %6.1f / %6.1f  up4 %6.1f / %6.1f  (full / half)\n", n,
+               f[0], h[0], f[1], h[1], f[2], h[2]);
     }
     return 0;
 }
