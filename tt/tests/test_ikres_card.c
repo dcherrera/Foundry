@@ -8,7 +8,8 @@
  *   are unchanged; the depth mix (1-7 rows, 1-4 queries, with and without its norm) against the fp64 definition and
  *   the model; the reds (x's tap dropped; the rows' lo pieces zeroed) must fail; the ms a descriptor. Then the same
  *   mixes at three pieces throughout (kIrFlagMix32, U7): against the fp32 mix (ft_ikr_mix_x FT_IKR_X_ALL) and the
- *   kernel's own order (ft_tt_ikres_steps_model.h FT_IKS_KIND_F32).
+ *   kernel's own order (ft_tt_ikres_steps_model.h FT_IKS_KIND_F32). Then U8 (ft_tt_ikres_ctl_cases.h): the MIX outputs
+ *   to the pool and the loop controller's gates with the FFN norm (CTL).
  *
  * Environment: FT_TT_TENSIX_INDEX (the core), FT_TT_FIRMWARE_DIR (the program directory's fw_*.elf).
  * Usage: FT_TT_FIRMWARE_DIR=<prog>/ikres FT_TT_TENSIX_INDEX=76 ./build-ikres-card/test_ikres_card <prog>/ikres
@@ -666,6 +667,8 @@ static void timing(const ft_tt_hardware_session *s)
     ft_tt_test_check_fmt("timing runs", rc == FT_TT_OK, "rc=%d", rc);
 }
 
+#include "ft_tt_ikres_ctl_cases.h"
+
 static void run_all(const ft_tt_hardware_session *s)
 {
     if (!g_model_only) {
@@ -706,6 +709,8 @@ static void run_all(const ft_tt_hardware_session *s)
             break; /* a rank dump holds the hi / lo kernel's cases */
     }
     g_mix32 = 0u;
+    if (!g_rank)
+        ctl_cases(s);
 }
 
 int main(int argc, char **argv)
@@ -775,6 +780,7 @@ int main(int argc, char **argv)
 
     run_all(&session);
     timing(&session);
+    ctl_timing(&session);
 
     rc = ft_tt_watchdog_shutdown(&session.noc, &g_group, RUN_TIMEOUT_MS, &unstopped);
     ft_tt_test_check_fmt("every processor retires by ASKING, and none is parked", rc == FT_TT_OK && unstopped == 0u,

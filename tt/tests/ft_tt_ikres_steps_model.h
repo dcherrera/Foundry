@@ -453,4 +453,48 @@ static inline void ft_iks_mix(const ft_iks_config *cfg, const float *const *rows
     }
 }
 
+/** The card's loop-controller tanh (kernels/ft_tensix_sfpu_ikres.h FT_IKC_TANH: cap 1). */
+static inline float ft_iks_ctl_tanh(float x)
+{
+    return ft_inksw_model_float(ft_inksw_model_capped_tanh(ft_inksw_model_bits(x), FT_INKSW_K_ONE, FT_INKSW_K_ONE,
+                                                           0xC0000000u));
+}
+
+/** v at the CTL op's pieces: three (exact fp32) or h + m. */
+static inline float ft_iks_ctl_piece(float v, int pieces)
+{
+    float h, m, l;
+
+    ft_ikr_split3(v, &h, &m, &l);
+    return pieces == 3 ? ft_ikm_add(ft_ikm_add(h, m), l) : ft_ikm_add(h, m);
+}
+
+/**
+ * CTL (resident_ikres_compute.c compute_ctl), in the kernel's order: x and msg at `pieces` (3 or 2), forget and gain
+ * their bf16 values; ctl = (x - p) + tanh(gain) msg with p = tanh(forget) x (each step one IEEE op); the norm as
+ * KIND_F32's (ctl . ctl as G's dot, the card's rsqrt): out = bf16((ctl inv) gamma). red_gain drops the gain gate.
+ */
+static inline void ft_iks_ctl(const ft_iks_config *cfg, const float *x, const float *msg, const float *forget,
+                              const float *gain, int E, int pieces, const float *gamma, float eps_norm, int red_gain,
+                              float *out)
+{
+    const float inv_e = ft_iks_h3(1.0f / (float)E), eps_n = ft_iks_h3(eps_norm);
+    static float o[3072];
+    float inv;
+
+    if (E > 3072)
+        abort();
+    for (int i = 0; i < E; i++) {
+        const float xv = ft_iks_ctl_piece(x[i], pieces), fv = ft_ikm_bf(forget[i]), gv = ft_ikm_bf(gain[i]);
+        float c = ft_ikm_add(xv, -ft_ikm_mul(ft_iks_ctl_tanh(fv), xv));
+
+        if (!red_gain)
+            c = ft_ikm_add(c, ft_ikm_mul(ft_iks_ctl_tanh(gv), ft_iks_ctl_piece(msg[i], pieces)));
+        o[i] = c;
+    }
+    inv = ft_iks_inv_rms(ft_ikr_dot_x(NULL, o, E, 0, 2), inv_e, eps_n, cfg->sfpu_rsqrt);
+    for (int i = 0; i < E; i++)
+        out[i] = ft_ikm_bf(ft_ikm_mul(ft_ikm_mul(o[i], inv), ft_iks_h3(gamma[i])));
+}
+
 #endif /* FT_TT_IKRES_STEPS_MODEL_H */

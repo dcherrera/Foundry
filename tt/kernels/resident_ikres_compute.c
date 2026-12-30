@@ -490,6 +490,35 @@ static void norm_inverse(ftq_context *ctx, uint32_t dt, bool f32)
     pop(cb_t2, 3);
 }
 
+/** 9-10. the norm of the output at cb_o's front (3 pages a dense tile): out_d = bf16((O_d inv) gamma_d), gamma's
+ *  three pieces a dense tile at cb_g; cb_o and cb_inv popped. */
+static void norm_out(ftq_context *ctx, uint32_t dt, bool f32)
+{
+    norm_inverse(ctx, dt, f32);
+    for (uint32_t d = 0; d < dt; d++) {
+        (void)wait_front(ctx, cb_g, 3);
+        begin();
+        copy_init(cb_o);
+        cp(cb_o, 3u * d, 0);
+        cp(cb_o, 3u * d + 1u, 1);
+        if (f32) {
+            cp(cb_o, 3u * d + 2u, 2);
+            SFPU(ft_tensix_math_ikx_sum3());
+        } else {
+            SFPU(ft_tensix_math_ikr_add());
+        }
+        load_inv(f32);
+        SFPU(ft_tensix_math_ikr_mul());
+        load3(cb_g, 0, 1u);
+        SFPU(ft_tensix_math_ikr_mul());
+        SFPU(ft_tensix_math_ikr_rne());
+        commit1(ctx, cb_out);
+        pop(cb_g, 3);
+    }
+    pop(cb_inv, 3);
+    pop(cb_o, 3u * dt);
+}
+
 static bool compute_mix(ftq_context *ctx, const fir_shape *s)
 {
     const uint32_t dt = s->dense_tiles;
@@ -692,6 +721,9 @@ static bool compute_mix(ftq_context *ctx, const fir_shape *s)
             if (norm) {
                 split_value(f32);
                 commit3(ctx, cb_o, n);
+            } else if (s->flags & kIrFlagPool) { /* the three pieces: h to the strip, all three to the pool */
+                SFPU(ft_tensix_math_ikx_split3());
+                commit_same(ctx, cb_out, 3);
             } else {
                 SFPU(ft_tensix_math_ikr_rne());
                 commit1(ctx, cb_out);
@@ -699,33 +731,62 @@ static bool compute_mix(ftq_context *ctx, const fir_shape *s)
         }
         if (!norm)
             continue;
-        norm_inverse(ctx, dt, f32);
-        /* 10. out_d = bf16((O_d inv) gamma_d). */
-        for (uint32_t d = 0; d < dt; d++) {
-            (void)wait_front(ctx, cb_g, 3);
-            begin();
-            copy_init(cb_o);
-            cp(cb_o, 3u * d, 0);
-            cp(cb_o, 3u * d + 1u, 1);
-            if (f32) {
-                cp(cb_o, 3u * d + 2u, 2);
-                SFPU(ft_tensix_math_ikx_sum3());
-            } else {
-                SFPU(ft_tensix_math_ikr_add());
-            }
-            load_inv(f32);
-            SFPU(ft_tensix_math_ikr_mul());
-            load3(cb_g, 0, 1u);
-            SFPU(ft_tensix_math_ikr_mul());
-            SFPU(ft_tensix_math_ikr_rne());
-            commit1(ctx, cb_out);
-            pop(cb_g, 3);
-        }
-        pop(cb_inv, 3);
-        pop(cb_o, 3u * dt);
+        norm_out(ctx, dt, f32);
     }
     pop(cb_y, 3u * kIrMaxRows);
     pop(cb_stage, 3u * dt * kIrMaxRows);
+    pop(cb_const, kIrConstPushed);
+    return !ctx->aborting;
+}
+
+/* ===== CTL ============================================================================== */
+
+/** Dst 1 = the pool vector at `cb`'s front, dense tile d: h + m + l (f32) or h + m (Dst 2 / 3 scratch). */
+static void piece_value(uint32_t cb, uint32_t d, uint32_t dt, bool f32)
+{
+    if (f32)
+        load3(cb, d, dt);
+    else
+        load2(cb, d, cb, d + dt);
+}
+
+/** CTL (resident_ikres_protocol.h §2): per dense tile ctl = (x - tanh(forget) x) + tanh(gain) msg, as h3 to cb_o;
+ *  then the FFN norm (MIX32's steps 8-10). x at cb_cur, msg at cb_h (pool vectors), forget at cb_x, gain at cb_w. */
+static bool compute_ctl(ftq_context *ctx, const fir_shape *s)
+{
+    const uint32_t dt = s->dense_tiles, vt = kIrVectorTiles(dt);
+    const bool f32 = (s->flags & kIrFlagMix32) != 0u;
+
+    IKR_MARK(ctx, 0x60);
+    (void)wait_front(ctx, cb_const, kIrConstPushed);
+    (void)wait_front(ctx, cb_cur, vt);
+    (void)wait_front(ctx, cb_h, vt);
+    (void)wait_front(ctx, cb_x, dt);
+    (void)wait_front(ctx, cb_w, dt);
+    for (uint32_t d = 0; d < dt; d++) {
+        IKR_MARK(ctx, 0x61u + d);
+        begin();
+        zero_tiles(0, 1);
+        piece_value(cb_cur, d, dt, f32);
+        SFPU(ft_tensix_math_ikr_add());
+        copy_init(cb_x);
+        cp(cb_x, d, 2);
+        SFPU(ft_tensix_math_ikc_forget());
+        if (!(s->red & kIrRedCtlGain)) {
+            piece_value(cb_h, d, dt, f32);
+            copy_init(cb_w);
+            cp(cb_w, d, 2);
+            SFPU(ft_tensix_math_ikc_gain());
+        }
+        SFPU(ft_tensix_math_ikx_split3());
+        commit3(ctx, cb_o, 3);
+    }
+    IKR_MARK(ctx, 0x68);
+    norm_out(ctx, dt, true);
+    pop(cb_cur, vt);
+    pop(cb_h, vt);
+    pop(cb_x, dt);
+    pop(cb_w, dt);
     pop(cb_const, kIrConstPushed);
     return !ctx->aborting;
 }
@@ -780,6 +841,8 @@ void kernel_main(void)
                 ftq_abort(&ctx, kErrBadParameters);
             else if (s.mode == kIrModeMix)
                 (void)compute_mix(&ctx, &s);
+            else if (s.mode == kIrModeCtl)
+                (void)compute_ctl(&ctx, &s);
             else
                 (void)compute_stream(&ctx, &s);
             ftq_status_set(&ctx, kStateExec);

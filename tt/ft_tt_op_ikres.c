@@ -183,6 +183,39 @@ int ft_tt_op_ikres_mix_words(const ft_tt_op_ikres_common *c, const uint32_t *row
     return FT_TT_OK;
 }
 
+int ft_tt_op_ikres_mix_pool_words(const ft_tt_op_ikres_common *c, const uint32_t *rows, uint32_t nr, uint32_t nq,
+                                  const ft_tt_op_operand *queries, const ft_tt_op_operand *outputs, uint32_t stride,
+                                  uint32_t pool_out, uint32_t out_words[FT_TT_OP_IKRES_WORDS])
+{
+    if (pool_out + nq - 1u > 0xFFu ||
+        ft_tt_op_ikres_mix_words(c, rows, nr, nq, queries, NULL, outputs, stride, out_words) != FT_TT_OK)
+        return FT_TT_EINVAL;
+    for (uint32_t r = 0; r < nr; r++)
+        if (rows[r] >= pool_out && rows[r] < pool_out + nq) /* the rows are staged first, but never alias the outputs */
+            return FT_TT_EINVAL;
+    out_words[kIrMode] |= (uint32_t)kIrFlagPool << 8;
+    out_words[kIrRed] |= pool_out << 8;
+    return FT_TT_OK;
+}
+
+int ft_tt_op_ikres_ctl_words(const ft_tt_op_ikres_common *c, uint32_t x, uint32_t msg, const ft_tt_op_operand *gates,
+                             const ft_tt_op_operand *gamma, const ft_tt_op_operand *output,
+                             uint32_t out_words[FT_TT_OP_IKRES_WORDS])
+{
+    if (x > 0xFFu || msg > 0xFFu || !operand_ok(gates) || !operand_ok(gamma) || !operand_ok(output) ||
+        (c && c->mix32 > 1u) ||
+        common_words(c, kIrModeCtl, c && c->mix32 ? (uint32_t)kIrFlagMix32 : 0u, 0u, 0u, out_words) != FT_TT_OK)
+        return FT_TT_EINVAL;
+    out_words[kIrRows] = x | (msg << 8);
+    out_words[kIrACoord] = coord(gates);
+    out_words[kIrABase] = gates->address;
+    out_words[kIrBCoord] = coord(gamma);
+    out_words[kIrBBase] = gamma->address;
+    out_words[kIrCCoord] = coord(output);
+    out_words[kIrCBase] = output->address;
+    return FT_TT_OK;
+}
+
 /* ---- the builders ---- */
 
 static float bf_value(float x)
