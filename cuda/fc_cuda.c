@@ -65,6 +65,7 @@ typedef unsigned long long CUdeviceptr;
 #define CUDA_ERROR_STREAM_CAPTURE_UNSUPPORTED 900
 #define CU_EVENT_DISABLE_TIMING 0x2
 #define FC_CU_MEMHOSTALLOC_PORTABLE 0x01u   /* CU_MEMHOSTALLOC_PORTABLE */
+#define FC_CU_MEMHOSTALLOC_DEVICEMAP 0x02u  /* CU_MEMHOSTALLOC_DEVICEMAP */
 
 /* CUstreamCaptureMode — see fc_graph_begin_ctx for why we do not use GLOBAL. */
 #define CU_STREAM_CAPTURE_MODE_GLOBAL       0
@@ -103,6 +104,7 @@ typedef CUresult (*pfn_cuMemAlloc)(CUdeviceptr *, size_t);
 typedef CUresult (*pfn_cuMemFree)(CUdeviceptr);
 typedef CUresult (*pfn_cuMemHostAlloc)(void **, size_t, unsigned int);
 typedef CUresult (*pfn_cuMemFreeHost)(void *);
+typedef CUresult (*pfn_cuMemHostGetDevicePointer)(CUdeviceptr *, void *, unsigned int);
 typedef CUresult (*pfn_cuMemGetInfo)(size_t *, size_t *);
 typedef CUresult (*pfn_cuMemcpyHtoD)(CUdeviceptr, const void *, size_t);
 typedef CUresult (*pfn_cuMemcpyDtoH)(void *, CUdeviceptr, size_t);
@@ -228,6 +230,7 @@ static pfn_cuMemAlloc          p_cuMemAlloc          = NULL;
 static pfn_cuMemFree           p_cuMemFree           = NULL;
 static pfn_cuMemHostAlloc      p_cuMemHostAlloc      = NULL;   /* optional: pinned host memory */
 static pfn_cuMemFreeHost       p_cuMemFreeHost       = NULL;
+static pfn_cuMemHostGetDevicePointer p_cuMemHostGetDevicePointer = NULL;   /* optional: mapped host memory */
 static pfn_cuMemGetInfo        p_cuMemGetInfo        = NULL;
 static pfn_cuMemcpyHtoD        p_cuMemcpyHtoD        = NULL;
 static pfn_cuMemcpyDtoH        p_cuMemcpyDtoH        = NULL;
@@ -479,6 +482,7 @@ struct fc_cuda_ctx {
     CUmodule   mod_voc;     /* vocoder_ops.ptx (fc_cuda_vocoder.c) */
     CUmodule   mod_rife;    /* rife_ops.ptx (fc_cuda_rife.c) */
     CUmodule   mod_rows;    /* matvec_rows.ptx (fc_cuda_rows.c) */
+    CUmodule   mod_xboard;  /* xboard.ptx (fc_xboard.c) */
 
     /* Kernel function handles (resolved from this context's modules) */
     CUfunction kern_add;
@@ -739,6 +743,8 @@ struct fc_cuda_ctx {
     CUfunction kern_rife_from_rgb8, kern_rife_to_rgb8;
     /* Warp-per-row dense matvecs (matvec_rows.ptx, fc_cuda_rows.c); NULL on an older PTX header. */
     CUfunction kern_matvec_f32_wr, kern_matvec_f16_wr, kern_matvec_bf16_wr;
+    /* Cross-board row gathers (xboard.ptx, fc_xboard.c); NULL on an older PTX header. */
+    CUfunction kern_xb_gather;
 
     /* Lazily-allocated device scratch for fc_topk_logits_slots_ctx: the
      * fast path's chunk maxima and candidates, the fallback tree's two
@@ -887,6 +893,8 @@ static int fc_load_cuda_symbols(void)
     /* Optional pinned host memory — absent symbols make fc_host_alloc return NULL. */
     p_cuMemHostAlloc = (pfn_cuMemHostAlloc)dlsym(_fc_libcuda, "cuMemHostAlloc");
     p_cuMemFreeHost = (pfn_cuMemFreeHost)dlsym(_fc_libcuda, "cuMemFreeHost");
+    p_cuMemHostGetDevicePointer =
+        (pfn_cuMemHostGetDevicePointer)dlsym(_fc_libcuda, "cuMemHostGetDevicePointer_v2");
     LOAD(cuModuleUnload);
     LOAD(cuModuleGetFunction);
     LOAD(cuLaunchKernel);
@@ -1069,6 +1077,7 @@ static void fc_dit_audio_load_kernels(fc_cuda_ctx *ctx);   /* fc_cuda_dit_audio.
 static void fc_vocoder_load_kernels(fc_cuda_ctx *ctx);   /* fc_cuda_vocoder.c */
 static void fc_rife_load_kernels(fc_cuda_ctx *ctx);      /* fc_cuda_rife.c */
 static void fc_rows_load_kernels(fc_cuda_ctx *ctx);      /* fc_cuda_rows.c */
+static void fc_xb_load_kernels(fc_cuda_ctx *ctx);        /* fc_xboard.c */
 
 static void fc_ctx_load_kernels(fc_cuda_ctx *ctx)
 {
@@ -1078,6 +1087,7 @@ static void fc_ctx_load_kernels(fc_cuda_ctx *ctx)
     fc_vocoder_load_kernels(ctx);
     fc_rife_load_kernels(ctx);
     fc_rows_load_kernels(ctx);
+    fc_xb_load_kernels(ctx);
     {
         const char *elem_names[] = { "fc_add", "fc_mul", "fc_silu" };
         CUfunction *elem_funcs[] = {
@@ -1753,6 +1763,7 @@ void fc_cuda_ctx_free(fc_cuda_ctx *ctx)
     if (ctx->mod_voc  && p_cuModuleUnload) p_cuModuleUnload(ctx->mod_voc);
     if (ctx->mod_rife && p_cuModuleUnload) p_cuModuleUnload(ctx->mod_rife);
     if (ctx->mod_rows && p_cuModuleUnload) p_cuModuleUnload(ctx->mod_rows);
+    if (ctx->mod_xboard && p_cuModuleUnload) p_cuModuleUnload(ctx->mod_xboard);
 
     if (ctx->topk_scratch && p_cuMemFree)
         p_cuMemFree(ctx->topk_scratch);
@@ -9336,3 +9347,4 @@ int fc_qsa_attn_decode_kvt_ctx(fc_cuda_ctx *ctx, fc_buffer *q, fc_buffer *z,
 #include "cuda/fc_cuda_vocoder.c"
 #include "cuda/fc_cuda_rife.c"
 #include "cuda/fc_cuda_rows.c"
+#include "cuda/fc_xboard.c"
