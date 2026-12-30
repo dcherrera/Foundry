@@ -65,6 +65,7 @@
 #include "resident_output_replicas.h"
 #include "resident_queue_protocol.h"
 #include "resident_vector_protocol.h"
+#include "resident_busy_clock.h"
 
 #define CB_OUT ft_tensix_compile_time_arg(0)
 #define OUT_TILE_BYTES ft_tensix_compile_time_arg(1)
@@ -175,6 +176,7 @@ void kernel_main(void)
 
         ctx.aborting = false;
         ftq_status_set(&ctx, kStateExec);
+        const uint32_t busy_started = ftq_busy_pickup(&ctx);
 
         volatile FTQ_L1_PTR uint32_t *descriptor = ftq_descriptor(&ctx);
         const uint32_t opcode = descriptor[kDescOpcode];
@@ -225,6 +227,7 @@ void kernel_main(void)
         }
         // The done-sequence a member 0 pull reads (control word 56), before the count.
         ctx.control[kFieldGroupDone] = group_sequence;
+        ftq_busy_publish(&ctx, busy_started); /* control words 12-15 (resident_busy_clock.h) */
         // Token before count: a host that sees the count is entitled to trust the token it
         // reads next. Both are plain stores from ONE in-order RISC-V, which is the only
         // ordering argument this protocol makes and the only one it needs — every other
