@@ -1843,6 +1843,37 @@ int fc_event_wait_ctx(fc_cuda_ctx *waiter, fc_event *ev);
 
 void fc_event_free(fc_event *ev);
 
+/* ================================================================
+ * Lanes — two streams of one context
+ *
+ * Kepler runs kernels of two contexts on one die one context at a time, so
+ * two queues of work that should run side by side on a die (one's
+ * cross-die waits under the other's kernels) need two streams of ONE
+ * context. A ctx has lane 0 (its stream) and, after fc_cuda_lane_init, lane
+ * 1. Every call that queues work on ctx, or on a buffer ctx owns, queues on
+ * the selected lane; the modules, kernels, cuBLAS handle and buffers are the
+ * same on both. ctx's own scratch (top-k) is shared: don't run it on both
+ * lanes at once. Graph capture begins and ends on lane 0 with lane 1 joined;
+ * fork / join captured into a graph become its dependencies.
+ * ================================================================ */
+
+/* Create lane 1 (a second stream and the fork / join events). Lane 0 stays
+ * selected. 0, or -1 (no context, a driver without events). Idempotent. */
+int fc_cuda_lane_init(fc_cuda_ctx *ctx);
+
+/* Select the lane later calls on ctx queue on: 0, or 1 after
+ * fc_cuda_lane_init. 0, or -1 (nothing changes). */
+int fc_cuda_lane_select(fc_cuda_ctx *ctx, int lane);
+
+/* The selected lane (0 without lane 1). */
+int fc_cuda_lane_current(const fc_cuda_ctx *ctx);
+
+/* fork: lane 1 waits for everything queued on lane 0 so far; join: lane 0
+ * waits for everything queued on lane 1. Neither blocks the host. 0, or -1
+ * (no lane 1). */
+int fc_cuda_lane_fork(fc_cuda_ctx *ctx);
+int fc_cuda_lane_join(fc_cuda_ctx *ctx);
+
 /* Timing events: a timing-enabled fc_event, for measuring GPU time between two points
  * of one stream (free with fc_event_free; fc_event_sync works on it). Recorded while
  * ctx's stream is being captured, it becomes an event-record node that every replay of
@@ -1985,7 +2016,7 @@ int fc_hc_combine_ctx(fc_cuda_ctx *ctx, const fc_hc_dims *dims, fc_buffer *X, fc
  * is mainly for explicit fence points.
  * ================================================================ */
 
-/* Wait for all pending GPU operations on ctx's stream to complete. How the
+/* Wait for all pending GPU operations on ctx's stream (both lanes) to complete. How the
  * thread waits (here and in fc_event_sync) follows FC_CUDA_WAIT, read once:
  * unset or "driver" = the driver's wait (the context's scheduling flag);
  * "spin" = poll the completion point; "yield" = poll with sched_yield;

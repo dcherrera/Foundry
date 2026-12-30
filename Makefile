@@ -864,6 +864,13 @@ test-xboard: cuda/tests/test_xboard
 
 cuda/tests/test_xboard: cuda/tests/test_xboard.c cuda/fc_cuda.c cuda/fc_cuda.h cuda/fc_cuda_ptx.h cuda/fc_xboard.c cuda/fc_xboard.h
 	$(CC) $(CFLAGS) -o $@ cuda/tests/test_xboard.c cuda/fc_cuda.c -lm -ldl
+
+# Two streams of one context (lanes): side by side, fork / join, sync, crossed exchanges, graphs. Two dies.
+test-lanes: cuda/tests/test_lanes
+	./cuda/tests/test_lanes
+
+cuda/tests/test_lanes: cuda/tests/test_lanes.c cuda/fc_cuda.c cuda/fc_cuda.h cuda/fc_cuda_ptx.h cuda/fc_xboard.c cuda/fc_xboard.h
+	$(CC) $(CFLAGS) -o $@ cuda/tests/test_lanes.c cuda/fc_cuda.c -lm -ldl
 # Grouped MoE Q8_0 gate+up / down split by output rows bit-exact vs the full launch (tensor-parallel MoE).
 test-moe-q80-rowsplit: cuda/tests/test_moe_q80_rowsplit
 	./cuda/tests/test_moe_q80_rowsplit
