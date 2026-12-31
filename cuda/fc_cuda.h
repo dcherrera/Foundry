@@ -1997,6 +1997,38 @@ int fc_hc_mix_ctx(fc_cuda_ctx *ctx, const fc_hc_dims *dims, const fc_hc_weights 
                   const fc_hc_io *io, int n);
 
 /**
+ * One rank's half of a mixer split by U's output columns over the two dies of a board
+ * (tensor-parallel pair): launch 1 whole as fc_hc_mix_ctx, then launch 2 on m's columns
+ * [rank * n_embd / 2, ...) only, whose last block posts to the partner (a peer write), waits on
+ * its own sync word for the partner's post and pulls the partner's columns of m from peer_m.
+ * At the end of the launch the whole of m is on this die,
+ * bit-identical to fc_hc_mix_ctx's. Both dies call it once per slot use, in the same slot
+ * order, each with its own sync buffer and the partner's (FC_XCHG_SYNC_BYTES per slot, zeroed
+ * together before first use and after a failed step; fc_cuda_enable_peer for the pair).
+ * Lanes-layout Q8_0 weights, n <= 4, n_embd a multiple of 16, so a token's columns split into
+ * whole warps and 16-byte runs.
+ *
+ * @param rank       0 or 1: this die's half
+ * @param peer_m     the partner's io->m (same shape)
+ * @param sync       this die's sync words; peer_sync the partner's
+ * @return 0 when launched; -1 (stderr) on a shape, weight type, buffer or kernel it does not
+ *         take (nothing queued: the caller runs fc_hc_mix_ctx on both dies), or a launch error
+ *
+ * Thread-safe: no (ctx's stream). Reentrant: no. Signal-safe: no
+ */
+int fc_hc_mix_pair_ctx(fc_cuda_ctx *ctx, const fc_hc_dims *dims, const fc_hc_weights *w,
+                       const fc_hc_io *io, int n, int rank, fc_buffer *peer_m, fc_buffer *sync,
+                       fc_buffer *peer_sync, int slot);
+
+/**
+ * Does fc_hc_mix_pair_ctx take this mixer (kernels loaded, lanes weights, the shape)? Both dies
+ * of a pair give the same answer for the same weights' shape.
+ *
+ * Thread-safe: yes. Reentrant: yes. Signal-safe: no
+ */
+int fc_hc_pair_ok_ctx(fc_cuda_ctx *ctx, const fc_hc_dims *dims, const fc_hc_weights *w, int n);
+
+/**
  * Standalone combine, one launch: X[t][s] += 2 * sigmoid(inject[t][s]) * y[t] in place.
  * For a residual that changes between a combine and the next mixer (the PLE layer).
  *
