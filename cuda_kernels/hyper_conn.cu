@@ -1171,3 +1171,8 @@ extern "C" __global__ void fc_hc_combine(float *X, const float *y, const float *
     const float wc = fc_hc_combine_weight(inj[(size_t)t * hc + s]);
     X[k] = __fadd_rn(X[k], __fmul_rn(wc, y[(size_t)t * e + i]));
 }
+
+/* Launch 2 split by columns over a board pair (fc_hc_up_pair_*); not a megakernel op. */
+#ifndef FC_MEGAK_PRELUDE_CUH
+#include "hyper_conn_pair.cuh"
+#endif

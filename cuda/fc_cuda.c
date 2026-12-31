@@ -728,6 +728,7 @@ struct fc_cuda_ctx {
     CUfunction kern_hc_combine;
     CUfunction kern_hc_norm;
     CUfunction kern_hc_norm_s;          /* the norm by stream (optional): same bits, hc blocks a token */
+    CUfunction kern_hc_up_pair[2];      /* lanes U split over a board pair [1 token, 4 tokens] (optional) */
     /* Audio encoder (audio_encoder.ptx, fc_cuda_encoder.c); NULL on an older PTX header. */
     CUfunction kern_enc_ln_bias, kern_enc_gelu, kern_enc_bias_add, kern_enc_bias_gelu;
     CUfunction kern_enc_im2col, kern_enc_attn_win;   /* attn_win: fc_attn_bidir_d64 */
@@ -1612,6 +1613,11 @@ static void fc_ctx_load_kernels(fc_cuda_ctx *ctx)
             if (p_cuModuleGetFunction(&ctx->kern_hc_norm_s, ctx->mod_hc, "fc_hc_norm_s") !=
                 CUDA_SUCCESS)
                 ctx->kern_hc_norm_s = NULL;
+            if (p_cuModuleGetFunction(&ctx->kern_hc_up_pair[0], ctx->mod_hc, "fc_hc_up_pair_q8l") !=
+                    CUDA_SUCCESS ||
+                p_cuModuleGetFunction(&ctx->kern_hc_up_pair[1], ctx->mod_hc,
+                                      "fc_hc_up_pair_q8l_nt4") != CUDA_SUCCESS)
+                ctx->kern_hc_up_pair[0] = ctx->kern_hc_up_pair[1] = NULL;
         }
     }
 }
@@ -9119,6 +9125,62 @@ int fc_hc_mix_ctx(fc_cuda_ctx *ctx, const fc_hc_dims *dims, const fc_hc_weights 
     else if (rc == 0)
         rc = fc_hc_launch(ctx, ctx->kern_hc_up_mix[wt][tile > 1], cols, tiles, up_shared,
                           up_args, "hc_up_mix");
+    fc_ctx_leave();
+    return rc;
+}
+
+#define FC_HC_PAIR_MAX_N 4
+
+int fc_hc_pair_ok_ctx(fc_cuda_ctx *ctx, const fc_hc_dims *dims, const fc_hc_weights *w, int n)
+{
+    return fc_hc_q8l_available_ctx(ctx) && ctx->kern_hc_up_pair[0] && ctx->kern_hc_up_pair[1] &&
+           w && w->wtype == FC_HC_WTYPE_Q8_0_LANES && fc_hc_dims_ok(dims, n) &&
+           n <= FC_HC_PAIR_MAX_N && !fc_hc_large_batch(n) &&
+           dims->n_embd % (2 * FC_HC_WARPS) == 0 && dims->n_embd % 16 == 0;
+}
+
+int fc_hc_mix_pair_ctx(fc_cuda_ctx *ctx, const fc_hc_dims *dims, const fc_hc_weights *w,
+                       const fc_hc_io *io, int n, int rank, fc_buffer *peer_m, fc_buffer *sync,
+                       fc_buffer *peer_sync, int slot)
+{
+    if (!fc_hc_pair_ok_ctx(ctx, dims, w, n) || !io || (rank != 0 && rank != 1) || !peer_m ||
+        !sync || !peer_sync || slot < 0) {
+        fprintf(stderr, "[fc_cuda] hc_mix_pair: kernels unavailable or shape refused\n");
+        return -1;
+    }
+    const int wt = fc_hc_check(dims, w, io, n);
+    const int e = dims->n_embd, hc = dims->hc, lr = dims->low_rank, hcd = hc * e;
+    const size_t norm_shared = ((size_t)hcd + FC_HC_MAX_STREAMS * (size_t)FC_HC_WARPS +
+                                FC_HC_MAX_STREAMS) * sizeof(float);
+    const int tile = n >= fc_hc_tile_min(wt) ? FC_HC_TILE_TOKENS : 1;
+    const size_t up_shared = (size_t)tile * (size_t)lr * sizeof(float);
+    const size_t sb = (size_t)(slot + 1) * FC_XCHG_SYNC_BYTES, mb = (size_t)n * (size_t)e * sizeof(float);
+    if (wt != 3 || norm_shared > FC_HC_SHARED_MAX || up_shared > FC_HC_SHARED_MAX ||
+        !fc_hc_vec_ok(3, hcd, w->down_stride, w->down, w->inject) ||
+        !fc_hc_vec_ok(3, lr, w->up_stride, w->up, NULL) || io->m->owner != ctx ||
+        sync->owner != ctx || !fc_cuda_ctx_available(peer_m->owner) || peer_m->owner == ctx ||
+        peer_sync->owner != peer_m->owner || sb > sync->size || sb > peer_sync->size ||
+        peer_m->size < mb || ((io->m->dptr | peer_m->dptr) & 15)) {
+        fprintf(stderr, "[fc_cuda] hc_mix_pair: weight type, buffer or shared size refused\n");
+        return -1;
+    }
+    fc_hc_args a = {
+        io->X->dptr, fc_hc_ptr(io->y), fc_hc_ptr(io->inject_prev),
+        io->y ? fc_hc_ptr(io->X_out) : 0, w->gamma->dptr, w->down->dptr, fc_hc_ptr(w->inject),
+        w->up->dptr, io->lo->dptr, fc_hc_ptr(io->inject), io->xn->dptr, io->m->dptr,
+        e, hc, lr, n, w->down_stride, w->up_stride, 1, 1, dims->eps
+    };
+    int half = e / 2, c0 = rank * half, pc0 = (1 - rank) * half;
+    CUdeviceptr pm = peer_m->dptr, sy = sync->dptr + (size_t)slot * FC_XCHG_SYNC_BYTES;
+    CUdeviceptr ps = peer_sync->dptr + (size_t)slot * FC_XCHG_SYNC_BYTES;
+    void *up_args[] = { &a.lo, &a.xn, &a.wu, &a.us, &a.m, &a.e, &a.hc, &a.lr, &a.n, &a.uvec,
+                        &c0, &half, &pm, &pc0, &sy, &ps };
+    if (fc_ctx_enter(ctx) != 0)
+        return -1;
+    int rc = fc_hc_launch_down(ctx, wt, &a, norm_shared);
+    if (rc == 0)
+        rc = fc_hc_launch(ctx, ctx->kern_hc_up_pair[tile > 1], (unsigned)(half / FC_HC_WARPS),
+                          (unsigned)((n + tile - 1) / tile), up_shared, up_args, "hc_up_pair");
     fc_ctx_leave();
     return rc;
 }
