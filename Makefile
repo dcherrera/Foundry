@@ -233,6 +233,7 @@ build/ingot_test/%.o: %.c $(wildcard $(INGOT_DIR)/*/*.h) | submodule-check
 PLE_Q80R_CFLAGS = $(INGOT_INC) $(CFLAGS)
 
 include cuda/ingot_fc.mk
+include tools/gpu_health/gpu_health.mk
 
 # Q2_0 activation-scale binary16 rounding (cuda_kernels/matvec_kquants.cu), exhaustive.
 # Own flags: -ffast-math would fold the (v + 0.5f) - 0.5f subnormal rounding.
