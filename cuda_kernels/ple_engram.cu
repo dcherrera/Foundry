@@ -13,6 +13,10 @@
  *                      _rows: a thread per row, for batches), then dequantized as
  *                      fc_ple_gather_q80 does
  *   fc_q80r_check      rows of a row access shard decoded and compared with their raw bytes
+ *   fc_q80r_ckpt_build every group of a row access shard decoded once, its decoder state kept
+ *                      at every `every`-th row (checkpoints): fc_ple_gather_q80r then starts a
+ *                      row's decode at the checkpoint before it, not at its group's first row
+ *                      (the same chain from the same state: the same bytes)
  *   fc_ple_combine     owner select across shards (exactly one owner per head, else *err)
  *   fc_ple_mix         per (stream, token): K/X group RMS, gate sigmoid(signed-sqrt(K.Q)),
  *                      Gv = gate * V, N = groupRMS(Gv) * gamma; with fuse = 1 (n == 1)
@@ -49,6 +53,9 @@
 
 #ifndef FC_PLE_POISON
 #define FC_PLE_POISON 0
+#endif
+#ifndef FC_Q80R_CK_RED   /* test-only red: 1 the checkpoints drop the amax reference */
+#define FC_Q80R_CK_RED 0
 #endif
 
 #define FC_PLE_MAX_SHARDS 8
@@ -136,6 +143,62 @@ __device__ __forceinline__ void fc_q80r_load_tables(unsigned int *tab, const uns
     __syncthreads();
 }
 
+/* Rows first..last of a group as q80r_row decodes them, from the state it carries between rows
+ * (the stream s, the amax / fp16 references); row `target` (-1: none) written to out as nblk
+ * Q8_0 blocks, d16 scratch for nblk scales. Returns the corrupt flag of these rows (reads past
+ * the stream's end are in s->bad). q80r_row is this from row 0 and the stream's first state. */
+__device__ __forceinline__ int fc_q80r_rows(const unsigned char *tab, const unsigned short *scale_of,
+                                            q80r_stream *s, int *ref_amax, int *ref_fp16,
+                                            int first, int last, int target, int nblk,
+                                            unsigned int *d16, unsigned char *out) {
+    int bad = 0;
+    for (int i = first; i <= last; i++) {
+        for (int b = 0; b < nblk; b++) {
+            unsigned int sym = q80r_sym(s, tab, b != 0);
+            if (sym == Q80R_ESCAPE) {
+                unsigned int s2 = q80r_sym(s, tab, 2);
+                int ord = *ref_fp16 + q80r_join(s2, q80r_raw(s, q80r_raw_bits(s2)));
+                bad |= ord < -32768 || ord > 32767;
+                *ref_fp16 = ord;
+                d16[b] = q80r_from_ordered(ord) & 0xFFFFu;
+            } else {
+                int a = *ref_amax + q80r_join(sym, q80r_raw(s, q80r_raw_bits(sym)));
+                bad |= a < 0 || a >= Q80R_SCALES;
+                a = a < 0 || a >= Q80R_SCALES ? 0 : a;
+                *ref_amax = a;
+                d16[b] = __ldg(scale_of + a);
+                *ref_fp16 = q80r_ordered(d16[b]);
+            }
+        }
+        unsigned int median = q80r_median(d16, nblk);
+        for (int b = 0; b < nblk; b++) {
+            unsigned int ctx = 4 + q80r_code_context(d16[b], median);
+            unsigned int pos = q80r_sym(s, tab, 3);
+            unsigned int neg = pos < 32 ? q80r_raw(s, 1) : 0;
+            unsigned char *blk = out + b * 34;
+            if (i == target) {
+                blk[0] = (unsigned char)d16[b];
+                blk[1] = (unsigned char)(d16[b] >> 8);
+            }
+            for (unsigned int j = 0; j < 32; j++) {
+                int code = j == pos ? (neg ? -127 : 127) : (int)q80r_sym(s, tab, ctx) - 128;
+                if (i == target)
+                    blk[2 + j] = (unsigned char)(signed char)code;
+            }
+        }
+    }
+    return bad;
+}
+
+/* A group's first decoder state: its stream [w, end), the state words first. */
+__device__ __forceinline__ void fc_q80r_open(q80r_stream *s, const unsigned short *w,
+                                             const unsigned short *end) {
+    s->bad = end - w < 2;
+    s->x = s->bad ? 65536u : (unsigned int)w[0] | (unsigned int)w[1] << 16;
+    s->w = w + 2;
+    s->end = end;
+}
+
 /*
  * fc_ple_gather_q80 from an Ingot row access shard: area = the shard's block area (u64
  * offsets[blocks + 1] relative to the first block, then the blocks; the shard starts at a coded
@@ -144,7 +207,9 @@ __device__ __forceinline__ void fc_q80r_load_tables(unsigned int *tab, const uns
  * (token, head). Its lanes copy the row's group stream to shared memory (a longer one is read
  * where it is), lane 0 decodes the group up to the row (rANS is one serial chain: a warp of its
  * own keeps rows from serializing each other), then each lane writes d * code for its value of
- * every 32-block, as fc_ple_gather_q80. A corrupt stream sets *err (if err).
+ * every 32-block, as fc_ple_gather_q80. A corrupt stream sets *err (if err). With checkpoints
+ * (ckpt, every > 0: fc_q80r_ckpt_build) the decode starts at row (target / every) * every from
+ * its kept state and only the stream from there on is copied: at most every rows decode.
  */
 #define FC_Q80R_WARPS 4
 #define FC_Q80R_STREAM_WORDS 2048   /* 4 KB per warp; a 16-row group is ~1,000 words */
@@ -154,7 +219,8 @@ __global__ void fc_ple_gather_q80r(const unsigned char *area, unsigned long long
                                    float *out, unsigned long long *mask, int *err, int n,
                                    int n_heads, int head_dim, unsigned long long row_begin,
                                    unsigned long long row_end,
-                                   unsigned long long rows_per_block, unsigned int group_rows) {
+                                   unsigned long long rows_per_block, unsigned int group_rows,
+                                   const uint4 *ckpt, unsigned int every) {
     __shared__ unsigned int tab[Q80R_TABLES / 4];
     __shared__ unsigned short stream[FC_Q80R_WARPS][FC_Q80R_STREAM_WORDS];
     __shared__ unsigned int d16[FC_Q80R_WARPS][Q80R_MAX_BLK];
@@ -165,11 +231,20 @@ __global__ void fc_ple_gather_q80r(const unsigned char *area, unsigned long long
     const bool live = i < n * n_heads;
     const unsigned long long row = live ? rows[i] : 0;
     const bool own = live && row >= row_begin && row < row_end;
-    int target = 0;
+    int target = 0, first = 0;
     long long len = 0;
+    uint4 ck = make_uint4(0u, 0u, 0u, 0u);
     const unsigned short *w = 0, *end = 0;
     if (own) {
-        w = q80r_locate(area, blocks, row - row_begin, rows_per_block, group_rows, &target, &end);
+        const unsigned long long r = row - row_begin;
+        w = q80r_locate(area, blocks, r, rows_per_block, group_rows, &target, &end);
+        const unsigned int per = every ? (group_rows - 1) / every : 0;
+        const unsigned int c = every ? (unsigned int)target / every : 0;
+        if (c > 0) {   /* the checkpoint before the row: its state, and the stream from there */
+            ck = __ldg(ckpt + (r / group_rows) * per + (c - 1));
+            first = (int)(c * every);
+            w += ck.y;
+        }
         len = end - w;
         if (len <= FC_Q80R_STREAM_WORDS)
             for (int k = lane; k < len; k += 32)
@@ -178,11 +253,23 @@ __global__ void fc_ple_gather_q80r(const unsigned char *area, unsigned long long
     __syncthreads();
     if (own && lane == 0) {
         const unsigned short *scale_of = (const unsigned short *)(image + Q80R_TABLES);
-        const int bad = len <= FC_Q80R_STREAM_WORDS
-                            ? q80r_row((const unsigned char *)tab, scale_of, stream[wp],
-                                       stream[wp] + len, target, nblk, d16[wp], row_out[wp])
-                            : q80r_row((const unsigned char *)tab, scale_of, w, end, target, nblk,
-                                       d16[wp], row_out[wp]);
+        const unsigned short *p = len <= FC_Q80R_STREAM_WORDS ? stream[wp] : w;
+        q80r_stream s;
+        int ref_amax = 0, ref_fp16 = 0;
+        if (first) {
+            s.x = ck.x;
+            s.w = p;
+            s.end = p + len;
+            s.bad = 0;
+            ref_amax = (int)ck.z;
+            ref_fp16 = (int)ck.w;
+        } else {
+            fc_q80r_open(&s, p, p + len);
+        }
+        const int bad = fc_q80r_rows((const unsigned char *)tab, scale_of, &s, &ref_amax,
+                                     &ref_fp16, first, target, target, nblk, d16[wp],
+                                     row_out[wp]) |
+                        s.bad;
         if (bad && err)
             atomicExch(err, 1);
     }
@@ -297,6 +384,49 @@ __global__ void fc_q80r_check(const unsigned char *area, unsigned long long bloc
         atomicAdd(bad, 1ull);
         atomicMin(first_bad, r0 + k);
     }
+}
+
+/*
+ * Checkpoints of a row access shard of n_rows local rows (rows_per_block a multiple of
+ * group_rows): group g's decoder state before its rows every, 2 every, .. (per = (group_rows - 1)
+ * / every of them) as ckpt[g * per + c - 1] = (x, words from the group's start, amax reference,
+ * fp16 reference); rows a short last group lacks stay zero (never read). A thread per group
+ * (grid ceil(groups / 128), block 128); a corrupt stream sets *err (if err).
+ */
+__global__ void fc_q80r_ckpt_build(const unsigned char *area, unsigned long long blocks,
+                                   const unsigned char *image, unsigned long long n_rows,
+                                   unsigned long long rows_per_block, unsigned int group_rows,
+                                   unsigned int every, int nblk, uint4 *ckpt, int *err) {
+    __shared__ unsigned int tab[Q80R_TABLES / 4];
+    __shared__ unsigned int d16[128][Q80R_MAX_BLK];
+    fc_q80r_load_tables(tab, (const unsigned int *)image);
+    const unsigned long long g = (unsigned long long)blockIdx.x * blockDim.x + threadIdx.x;
+    const unsigned long long r0 = g * group_rows;
+    if (r0 >= n_rows)
+        return;
+    const unsigned int per = (group_rows - 1) / every;
+    const unsigned long long left = n_rows - r0;
+    const unsigned int here = left < group_rows ? (unsigned int)left : group_rows;
+    int target = 0;
+    const unsigned short *end = 0;
+    const unsigned short *w = q80r_locate(area, blocks, r0, rows_per_block, group_rows, &target,
+                                          &end);
+    const unsigned short *scale_of = (const unsigned short *)(image + Q80R_TABLES);
+    q80r_stream s;
+    fc_q80r_open(&s, w, end);
+    int ref_amax = 0, ref_fp16 = 0, bad = 0;
+    for (unsigned int c = 1; c <= per; c++) {
+        const unsigned int at = c * every;
+        if (at >= here)
+            break;
+        bad |= fc_q80r_rows((const unsigned char *)tab, scale_of, &s, &ref_amax, &ref_fp16,
+                            (int)(at - every), (int)at - 1, -1, nblk, d16[threadIdx.x], 0);
+        ckpt[g * per + c - 1] = make_uint4(s.x, (unsigned int)(s.w - w),
+                                           FC_Q80R_CK_RED ? 0u : (unsigned int)ref_amax,
+                                           (unsigned int)ref_fp16);
+    }
+    if ((bad | s.bad) && err)
+        atomicExch(err, 1);
 }
 
 /*

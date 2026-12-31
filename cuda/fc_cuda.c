@@ -614,6 +614,7 @@ struct fc_cuda_ctx {
     CUfunction kern_ple_gather_q80r;    /* optional: Ingot row access tables */
     CUfunction kern_ple_gather_q80r_rows;   /* the same, a thread per row (batches) */
     CUfunction kern_q80r_check;
+    CUfunction kern_q80r_ckpt_build;    /* optional: row access checkpoints */
     CUfunction kern_ple_combine;
     CUfunction kern_ple_mix;
     CUfunction kern_ple_mix_dpos;       /* optional: the ring slot from a device position */
@@ -1512,6 +1513,9 @@ static void fc_ctx_load_kernels(fc_cuda_ctx *ctx)
             ctx->kern_ple_gather_q80r_rows = NULL;
             ctx->kern_q80r_check = NULL;
         }
+        if (ctx->mod_ple && p_cuModuleGetFunction(&ctx->kern_q80r_ckpt_build, ctx->mod_ple,
+                                                  "fc_q80r_ckpt_build") != CUDA_SUCCESS)
+            ctx->kern_q80r_ckpt_build = NULL;
     }
     {
         const char *qsa_names[] = { "fc_qsa_idx_key_append", "fc_qsa_idx_score",
@@ -8607,9 +8611,12 @@ int fc_ple_gather_q80r_ctx(fc_cuda_ctx *ctx, const fc_q80r_shard *s, fc_buffer *
     CUdeviceptr errp = err ? err->dptr : 0;
     unsigned long long blocks = s->blocks, rpb = s->rows_per_block;
     unsigned int group = s->group_rows;
+    const int ck = s->ckpt && s->ckpt_every > 0 && s->ckpt_every < s->group_rows;
+    CUdeviceptr ckp = ck ? s->ckpt->dptr : 0;
+    unsigned int every = ck ? s->ckpt_every : 0;
     void *args[] = { &s->area->dptr, &blocks, &s->image->dptr, &rows->dptr, &partial->dptr,
                      &mask->dptr, &errp, &n, &n_heads, &head_dim, &row_begin, &row_end,
-                     &rpb, &group };
+                     &rpb, &group, &ckp, &every };
     /* few rows (a decode step): a warp per row, 4 per block (ple_engram.cu FC_Q80R_WARPS), the
      * shortest chain; a batch: a thread per row, every lane busy */
     const int many = n * n_heads >= FC_Q80R_ROWS_MIN;
@@ -8644,6 +8651,45 @@ int fc_q80r_check_ctx(fc_cuda_ctx *ctx, const fc_q80r_shard *s, fc_buffer *raw,
     fc_ctx_leave();
     if (rc != CUDA_SUCCESS) {
         fprintf(stderr, "[fc_cuda] q80r_check launch failed: %d\n", rc);
+        return -1;
+    }
+    return 0;
+}
+
+int fc_q80r_ckpt_available_ctx(fc_cuda_ctx *ctx)
+{
+    return fc_ple_q80r_available_ctx(ctx) && ctx->kern_q80r_ckpt_build;
+}
+
+size_t fc_q80r_ckpt_bytes(const fc_q80r_shard *s, unsigned long long n_rows, unsigned int every)
+{
+    if (!s || !s->group_rows || !s->rows_per_block || s->rows_per_block % s->group_rows ||
+        every < 1 || every >= s->group_rows || !n_rows)
+        return 0;
+    const unsigned long long groups = (n_rows + s->group_rows - 1) / s->group_rows;
+    return (size_t)(groups * ((s->group_rows - 1) / every) * 16ull);
+}
+
+int fc_q80r_ckpt_build_ctx(fc_cuda_ctx *ctx, const fc_q80r_shard *s, unsigned long long n_rows,
+                           unsigned int every, int nblk, fc_buffer *ckpt, fc_buffer *err)
+{
+    const size_t need = fc_q80r_ckpt_bytes(s, n_rows, every);
+    if (!fc_q80r_ckpt_available_ctx(ctx) || !need || !s->area || !s->image || !ckpt ||
+        ckpt->size < need || nblk <= 0 || nblk > 8)
+        return -1;
+    if (fc_ctx_enter(ctx) != 0)
+        return -1;
+    CUdeviceptr errp = err ? err->dptr : 0;
+    unsigned long long blocks = s->blocks, rpb = s->rows_per_block;
+    unsigned int group = s->group_rows;
+    const unsigned long long groups = (n_rows + group - 1) / group;
+    void *args[] = { &s->area->dptr, &blocks, &s->image->dptr, &n_rows, &rpb, &group, &every,
+                     &nblk, &ckpt->dptr, &errp };
+    CUresult rc = fcw_cuLaunchKernel(ctx->kern_q80r_ckpt_build, (unsigned int)((groups + 127) / 128),
+                                     1, 1, 128, 1, 1, 0, ctx->stream, args, NULL);
+    fc_ctx_leave();
+    if (rc != CUDA_SUCCESS) {
+        fprintf(stderr, "[fc_cuda] q80r_ckpt_build launch failed: %d\n", rc);
         return -1;
     }
     return 0;
