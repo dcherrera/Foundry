@@ -67,9 +67,12 @@ static int fc_gemm_wide(int M, int N, int wtype, int w_stride)
     int fits = w_stride % 16 == 0;
     if (f && (f[0] == 'w' || f[0] == 'b'))
         return fits ? (f[0] == 'b' ? 2 : 1) : 0;
-    if (fits && M >= 384)   /* stacked rounds: the big tile (bench_gemm_tiles: 512 rows) */
+    /* The fastest at the measured decoder shapes (test-gemm-rows, one K80 die, 8-byte banks): the big tile for the
+     * 6144-wide gate / up past 64 rows, the 2048-wide q / o / down past 160, everything at 384+; the wide one for the
+     * 6144-wide rows at 33-64 (the LM head's batches); else the small one. */
+    if (fits && (M >= 384 || (N >= 6144 && M > 64) || (N >= 2048 && M > 160)))
         return 2;
-    return fits && ((N >= 6144 && M > 32) || (N >= 2048 && M > 160));   /* the faster one at the measured shapes */
+    return fits && N >= 6144 && M > 32;
 }
 
 int fc_gemm_nt_ctx(fc_cuda_ctx *ctx, fc_buffer *A, fc_buffer *W, fc_buffer *C, int M, int N, int K, int w_stride,
