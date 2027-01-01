@@ -36,7 +36,7 @@ ARCH = sm_37
 # Dense F32/F16/BF16 matvecs with one warp per row (short rows) live in matvec_rows.cu.
 # Tensor-parallel row gathers over dies on several boards (through mapped host memory) live in xboard.cu.
 # The decode megakernel (megak_interp.cu) includes the kernel files whose bodies it runs.
-KERNELS = elementwise normalization matvec_q8 matvec_q3k matvec_kquants rope moe_routing moe_expert_group ssm_gated_delta fused_layer topk_logits attention ple_engram qsa_decode qsa_prefill hyper_conn moe_q80h ingot_decode megak_interp audio_encoder dit_audio vocoder_ops dit_ops rife_ops matvec_rows xboard
+KERNELS = elementwise normalization matvec_q8 matvec_q3k matvec_kquants rope moe_routing moe_expert_group ssm_gated_delta fused_layer topk_logits attention ple_engram qsa_decode qsa_prefill hyper_conn moe_q80h ingot_decode megak_interp audio_encoder dit_audio vocoder_ops dit_ops rife_ops matvec_rows xboard gemm_rows
 PTX_FILES = $(KERNELS:=.ptx)
 PTX_HEADER = ../cuda/fc_cuda_ptx.h
 
