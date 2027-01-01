@@ -534,6 +534,7 @@ struct fc_cuda_ctx {
     CUfunction kern_matvec_f32_nx8;
     CUfunction kern_matvec_q80_r4c8; /* Q8_0 prefill tile: 4 rows x 8 cols a thread */
     CUfunction kern_matvec_q80_multi; /* parts of one x in one launch (optional) */
+    CUfunction kern_matvec_q80_multi_nx2; /* the same on 2 rows (optional) */
     CUfunction kern_matvec_q80_r4c3; /* exact-width tiles for 3 / 4 / 5 columns */
     CUfunction kern_matvec_q80_r4c4;
     CUfunction kern_matvec_q80_r4c5;
@@ -1214,6 +1215,7 @@ static void fc_ctx_load_kernels(fc_cuda_ctx *ctx)
                 { "fc_matvec_f32_nx8", &ctx->kern_matvec_f32_nx8 },
                 { "fc_matvec_q80_r4c8", &ctx->kern_matvec_q80_r4c8 },
                 { "fc_matvec_q80_multi", &ctx->kern_matvec_q80_multi },
+                { "fc_matvec_q80_multi_nx2", &ctx->kern_matvec_q80_multi_nx2 },
                 { "fc_matvec_q80_r4c3", &ctx->kern_matvec_q80_r4c3 },
                 { "fc_matvec_q80_r4c4", &ctx->kern_matvec_q80_r4c4 },
                 { "fc_matvec_q80_r4c5", &ctx->kern_matvec_q80_r4c5 },
@@ -3990,6 +3992,41 @@ void fc_matvec_q80_nx_ctx(fc_cuda_ctx *ctx, fc_buffer *w, fc_buffer *x,
                         ctx ? ctx->kern_matvec_q80 : NULL,
                         "matvec_q80_nx", w, x, out, rows, cols, row_stride,
                         n, FC_Q80_ROWS_PER_BLOCK_HOST, 0, 0);
+}
+
+int fc_matvec_q80_multi_nx_ctx(fc_cuda_ctx *ctx, int n_parts, fc_buffer *const *w,
+                               fc_buffer *const *out, const int *rows, const int *row_stride,
+                               fc_buffer *x, int cols, int n)
+{
+    /* fc_matvec_q80_nx_ctx at n = 2 runs fc_matvec_q80_nx2 (no row tile below 3 columns, the
+     * 2-wide tile with FC_NX1_DIRECT on): only that kernel's shape is mirrored here */
+    if (!fc_cuda_ctx_available(ctx) || !ctx->kern_matvec_q80_multi_nx2 || !ctx->kern_matvec_q80_nx2 ||
+        !fc_nx1_direct() || n != 2 || !x || cols <= 0 || n_parts < 1 || n_parts > FC_MATVEC_Q80_MULTI)
+        return -1;
+    fc_q80_multi_args m;
+    memset(&m, 0, sizeof(m));
+    int blocks = 0;
+    for (int p = 0; p < n_parts; p++) {
+        if (!w[p] || !out[p] || rows[p] <= 0)
+            return -1;
+        m.w[p] = w[p]->dptr;
+        m.out[p] = out[p]->dptr;
+        m.rows[p] = rows[p];
+        m.stride[p] = row_stride[p];
+        blocks += (rows[p] + FC_Q80_ROWS_PER_BLOCK_HOST - 1) / FC_Q80_ROWS_PER_BLOCK_HOST;
+        m.end[p] = blocks;
+    }
+    const int sh_floats = FC_NX2_COLS_HOST * FC_NX_CHUNK_HOST;   /* fc_matvec_nx_launch's 2-wide tile */
+    if (fc_ctx_enter(ctx) != 0)
+        return 0;
+    void *args[] = { &m, &n_parts, &x->dptr, &cols, &n };
+    CUresult err = fcw_cuLaunchKernel(ctx->kern_matvec_q80_multi_nx2, (unsigned int)blocks, 1, 1,
+                                      256, 1, 1, (unsigned int)(sh_floats * sizeof(float)),
+                                      ctx->stream, args, NULL);
+    fc_ctx_leave();
+    if (err != CUDA_SUCCESS)
+        fprintf(stderr, "[fc_cuda] matvec_q80_multi_nx2 launch failed: %d\n", err);
+    return 0;
 }
 
 /* The shipped parity tile for batch width n (bench_q80_ksplit on sm_37, FFN down):

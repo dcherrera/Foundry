@@ -1172,6 +1172,17 @@ extern "C" __global__ void fc_matvec_q80_multi(fc_q80_multi_parts m, int n_parts
                                           bx);
 }
 
+/* The same parts on 2 token-major rows of x: each part's rows run fc_matvec_q80_nx2's code (the
+ * 2-wide tile, columns 0 and 1 of grid.y 0) on its own block index, so every output has the bits
+ * of fc_matvec_q80_nx2 on its part. Not a megakernel body. */
+extern "C" __global__ void fc_matvec_q80_multi_nx2(fc_q80_multi_parts m, int n_parts, const float *x,
+                                                   int cols, int n) {
+    int bx = (int)blockIdx.x;
+    const int p = fc_q80_multi_part(m, n_parts, &bx);
+    fc_q80_body_at<2, FC_NX_CHUNK>(m.w[p], x, m.out[p], m.rows[p], cols, m.stride[p], 0, min(2, n),
+                                   bx);
+}
+
 /* FC_MK_REG(fc_matvec_f32, SYNC, const unsigned char *w, const float *x, float *out, int rows,
  *           int cols, int row_stride)
  * FC_MK_REG(fc_matvec_f32_nx2, SYNC, const unsigned char *w, const float *x, float *out,
