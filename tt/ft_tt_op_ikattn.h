@@ -112,6 +112,13 @@ int ft_tt_op_ikattn_place_cbs(const ft_tt_op_ikattn_residency *residency,
                               ft_tt_launch_cb_entry out_entries[FT_TT_OP_IKATTN_CB_COUNT],
                               void *buffer, size_t buffer_bytes, uint64_t *out_mask);
 
+/**
+ * The `ikattn_pre` program's two sync words (resident_ikattn_protocol.h §4b): the last 8 bytes of CB_BSTAGE in a
+ * placement ft_tt_op_ikattn_place_cbs() made. The host writes them zero before the residency boots (L1 outlives a
+ * process: a value left from the last one would pass the first wait). 0 when the placement has no CB_BSTAGE.
+ */
+uint32_t ft_tt_op_ikattn_pre_sync_address(const ft_tt_launch_cb_entry entries[FT_TT_OP_IKATTN_CB_COUNT]);
+
 typedef struct ft_tt_op_ikattn_request {
     uint32_t q_rows;         /**< Q heads in the group */
     uint32_t q_first;        /**< the group's first Q head (its index in the aux operand) */

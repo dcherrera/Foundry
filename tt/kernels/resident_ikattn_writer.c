@@ -6,10 +6,11 @@
  *   publishing, over the ikattn parameter words (q_rows, query_row from word 0, dim_tiles from
  *   word 1's byte 0, the output at words 14 / 15).
  *
- * Compile-time args: 0 CB_OUT index  1 tile size in bytes  2 wait mode
+ * Compile-time args: 0 CB_OUT index  1 tile size in bytes  2 wait mode; the `ikattn_pre` program (-DIKATTN_PRE)
+ *   also 3 CB_QSTAGE  4 CB_BSTAGE (the reader's staging, where its V path reads, resident_ikattn_protocol.h §4b)
  * Runtime args: the ten of resident_queue_protocol.h, identical on all five processors
  *
- * Build (NCRISC, NoC 1): as resident_attention_writer.c.
+ * Build (NCRISC, NoC 1): as resident_attention_writer.c; `ikattn_pre`: WRITER_CTARGS=16,2048,1,13,15.
  *
  * @status New 2026-12-18 (Inkling p150 attention on the card).
  * @issues None
@@ -28,6 +29,41 @@
 #define CB_OUT ft_tensix_compile_time_arg(0)
 #define TILE_BYTES ft_tensix_compile_time_arg(1)
 #define WAIT_MODE ft_tensix_compile_time_arg(2)
+
+#ifdef IKATTN_PRE
+#define CB_QSTAGE ft_tensix_compile_time_arg(3)
+#define CB_BSTAGE ft_tensix_compile_time_arg(4)
+/* EXACT IEEE ORDER, as the reader's pre-ops (the data-movement build is -ffast-math). */
+#pragma GCC push_options
+#pragma GCC optimize("no-fast-math")
+#include "ft_tt_inkling_preop.h"
+#include "resident_ikattn_pre.h"
+
+/**
+ * The V path of this PRE descriptor (§4b), beside the reader's K / Q / R: wait for the reader's staged inputs, run it
+ * (unless the reader aborted the descriptor first), post V-done with its writes acked. false: the wait was stopped
+ * or ran out of its bound (the descriptor is aborted).
+ */
+static bool pre_v(ftq_context *ctx, volatile FTQ_L1_PTR uint32_t *parameters)
+{
+    const fik_shape shape = fik_decode(parameters);
+    const uint32_t qst = ft_tensix_cb_write_pointer(CB_QSTAGE), bst = ft_tensix_cb_write_pointer(CB_BSTAGE);
+    const fik_pre_layout l = fik_pre_layout_of(&shape, qst, ft_tensix_cb(CB_QSTAGE)->fifo_num_pages * TILE_BYTES, bst,
+                                               ft_tensix_cb(CB_BSTAGE)->fifo_num_pages * TILE_BYTES, TILE_BYTES);
+    const uint32_t seq = ctx->cursor + 1u;
+    uint32_t seen = 0u;
+
+    if (!fik_pre_wait(ctx, &l, 0u, seq, &seen))
+        return false;
+    if ((seen & kIkPreSyncAbort) == 0u && fik_pre_layout_fits(&l, qst, TILE_BYTES)) {
+        ft_bh_l1_cache_invalidate(); /* the reader's NoC reads landed in L1 after any line this processor holds */
+        fik_pre_v(&l, &shape, parameters, TILE_BYTES);
+    }
+    fik_pre_post(&l, 1u, seq);
+    return true;
+}
+#pragma GCC pop_options
+#endif
 /**
  * Scatter one output tile: row h of the tile becomes the query row of destination tile
  * `h * dim_tiles + dim_tile`.
@@ -135,7 +171,11 @@ void kernel_main(void)
         ftq_status_opcode(&ctx, opcode);
         if (opcode == kOpAttention) {
             ftq_status_set(&ctx, kStateCbWaitFront);
+#ifdef IKATTN_PRE
+            done = pre_v(&ctx, ftq_parameters(descriptor)) && write_one_attention(&ctx, ftq_parameters(descriptor));
+#else
             done = write_one_attention(&ctx, ftq_parameters(descriptor));
+#endif
             ftq_status_set(&ctx, kStateExec);
         } else if (opcode == kOpStop) {
             running = false;

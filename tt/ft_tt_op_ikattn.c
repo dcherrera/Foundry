@@ -125,6 +125,16 @@ int ft_tt_op_ikattn_place_cbs(const ft_tt_op_ikattn_residency *residency,
                              out_mask);
 }
 
+uint32_t ft_tt_op_ikattn_pre_sync_address(const ft_tt_launch_cb_entry entries[FT_TT_OP_IKATTN_CB_COUNT])
+{
+    if (!entries)
+        return 0u;
+    for (unsigned i = 0; i < FT_TT_OP_IKATTN_CB_COUNT; i++)
+        if (entries[i].index == FT_TT_OP_IKATTN_CB_BSTAGE && entries[i].size_bytes >= 8u)
+            return entries[i].address + entries[i].size_bytes - 8u;
+    return 0u;
+}
+
 int ft_tt_op_ikattn_parameters(const ft_tt_op_ikattn_request *request,
                                uint32_t out_words[FT_TT_OP_IKATTN_WORDS])
 {
