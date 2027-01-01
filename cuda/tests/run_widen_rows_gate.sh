@@ -5,8 +5,8 @@
 # run_widen_rows_gate.sh — the row-per-block BF16 widen (fc_widen_bf16_rows, elementwise.cu) added to the committed
 # ELEMENTWISE block, on a box with nvcc 11.4, ONE die (CUDA_VISIBLE_DEVICES from the caller):
 # 1. builds elementwise.ptx twice (identical with nvcc's tmpxft ids masked), splices it over the committed
-#    ELEMENTWISE block (every other block unchanged), and the block without the new entry is the committed one
-#    line for line (every other elementwise kernel unchanged); ptxas -v on it;
+#    ELEMENTWISE block (every other block unchanged), and the block without the new entry (the last one) is the committed one
+#    line for line, blank lines aside (every other elementwise kernel unchanged); ptxas -v on it;
 # 2. test-widen-bf16 FAILS under the committed header (no fc_widen_bf16_rows: the red), FAILS with the block built
 #    with -DFC_WIDEN_RED=1 (the halves swapped), and PASSES with the real block;
 # 3. test-cuda passes under the new header.
@@ -26,6 +26,7 @@ cp cuda/fc_cuda_ptx.h "$OUT/committed.h"
 note "foundry $(git rev-parse --short HEAD 2>/dev/null)"
 
 mask() { sed -E 's/tmpxft_[0-9a-f]{8}_[0-9a-f]{8}/tmpxft_X/g'; }
+noblank() { grep -v '^    "\\n"$'; }   # blank PTX lines dropped (the entry removed leaves one)
 # Header block file $1 without entry $NEW (its .globl line and its body through the closing brace), masked.
 without_new() {
     awk -v g="// .globl\t$NEW" -v e=".entry $NEW(" 'index($0, g) { next } index($0, e) { on = 1 }
@@ -57,7 +58,7 @@ block "$OUT/block.run2.h" "" || fail "nvcc run 2"
 cmp -s <(mask < "$OUT/block.run1.h") <(mask < "$OUT/block.run2.h") || fail "nvcc runs 1 and 2 differ with tmpxft masked"
 note "nvcc run 1 vs run 2: identical with tmpxft masked"
 grep -q "$NEW" "$OUT/block.run1.h" || fail "the rebuilt block has no $NEW"
-cmp -s <(mask < "$OUT/block.committed.h") <(without_new "$OUT/block.run1.h") ||
+cmp -s <(mask < "$OUT/block.committed.h" | noblank) <(without_new "$OUT/block.run1.h" | noblank) ||
     fail "the rebuilt block without $NEW is not the committed one (another kernel changed)"
 note "without $NEW the rebuilt block is the committed one line for line"
 block "$OUT/block.red.h" "-DFC_WIDEN_RED=1" || fail "nvcc red build"
