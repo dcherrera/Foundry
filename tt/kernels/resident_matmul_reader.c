@@ -1093,6 +1093,12 @@ static bool read_matmul_nvfp4(ftq_context *ctx, volatile FTQ_L1_PTR uint32_t *pa
     const bool list_mode = (a1 & FT_TT_MOE_A1_LIST) != 0u;
     const uint32_t a_pages = depth * row_block;
     const uint32_t b_pages = depth * column_block;
+    /* ROW 0 (FT_TT_MOE_A_ROW0, one tile row): each A tile's row 0 only, its two 32 B face rows (face 0 then face 1,
+     * bytes 0 and 512); the rest of every CB_IN0 page is ftnv_preset()'s zeros, so the compute multiplies the
+     * same tile a zero-row A in DRAM gives, and a row's outputs depend on that row alone. RED (FT_TT_MOE_A_ROW0_RED):
+     * the face-1 row never lands; must DIFFER. */
+    const bool a_row0 = (parameters[kMatmulBNMajor] & FT_TT_MOE_A_ROW0) != 0u && tile_rows == 1u;
+    const bool a_row0_red = (parameters[kMatmulBNMajor] & FT_TT_MOE_A_ROW0_RED) != 0u;
     uint32_t b_base = parameters[kMatmulBBase];
     bool no_read = (parameters[kMatmulBNMajor] & kMatmulProbeNoRead) != 0u;
     bool refused = false, oversize = false;
@@ -1200,7 +1206,20 @@ static bool read_matmul_nvfp4(ftq_context *ctx, volatile FTQ_L1_PTR uint32_t *pa
                 if (!ftq_cb_reserve_back_stoppable(ctx, (int32_t)CB_IN0, (int32_t)a_pages, WAIT_MODE))
                     return false;
                 a_write = ft_tensix_cb_write_pointer(CB_IN0);
-                if (!ctx->aborting && !no_read) {
+                if (!ctx->aborting && !no_read && a_row0) {
+                    const uint32_t chunk = IN0_TILE_BYTES / 64u; /* a face row: 16 bf16 */
+
+                    for (uint32_t t = 0u; t < depth; t++) {
+                        const uint32_t src = a_base + (mt * tile_inner + kt + t) * IN0_TILE_BYTES;
+                        const uint32_t dst = a_write + t * IN0_TILE_BYTES;
+
+                        ft_tensix_noc_read(ft_tensix_noc_address(a_x, a_y, src), dst, chunk);
+                        if (!a_row0_red)
+                            ft_tensix_noc_read(ft_tensix_noc_address(a_x, a_y, src + IN0_TILE_BYTES / 4u),
+                                               dst + IN0_TILE_BYTES / 4u, chunk);
+                    }
+                    ft_tensix_noc_read_barrier();
+                } else if (!ctx->aborting && !no_read) {
                     for (uint32_t row = 0u; row < rows; row++)
                         ft_tensix_noc_read(
                             ft_tensix_noc_address(a_x, a_y, a_base + ((mt + row) * tile_inner + kt) * IN0_TILE_BYTES),
@@ -1233,9 +1252,11 @@ static void ftnv_preset_ring(uint32_t cb, uint32_t offset, uint32_t bytes, uint3
 }
 
 /** The constant halves of every codes page (exponent 127) and scale page (datums 1.0), once a residency;
- *  the MXFP8 rings' too when the residency placed them (a nonzero kArgMoeMxfp8Stride). */
+ *  the MXFP8 rings' too when the residency placed them (a nonzero kArgMoeMxfp8Stride); every A page zero (the
+ *  rows a ROW 0 read leaves). */
 static void ftnv_preset(void)
 {
+    ftnv_preset_ring(CB_IN0, 0u, ft_tensix_cb(CB_IN0)->fifo_page_size, 0u);
     ftnv_preset_ring(CB_IN1, 0u, FT_TT_NVFP4_SCALE_BYTES, FT_TT_NVFP4_EXPONENT_127_WORD);
     ftnv_preset_ring(FT_TT_NVFP4_CB_SCALES, FT_TT_NVFP4_SCALE_BYTES, FT_TT_NVFP4_CODE_BYTES,
                      FT_TT_NVFP4_DATUM_ONE_WORD);

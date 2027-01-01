@@ -70,6 +70,14 @@
  * FT_TT_MOE_K_EXPERTS_MAX blocks; every index is bound-checked before any B read.
  */
 #define FT_TT_MOE_FLAG_K_EXPERTS (1u << 28)
+/**
+ * A ROW 0 (the NVFP4 / MXFP8 readers, `rtriad_nvfp4`; kMatmulRow0's bit): one tile row of A, and each A tile's row
+ * 0 only is read (two 32 B face rows instead of 2 KB); every CB_IN0 page is zeroed at boot, so the compute sees the
+ * tile a zero-row A would give. A row's outputs depend on that row alone, so row 0 is bit for bit. The RED bit:
+ * the face-1 half (columns 16-31) never lands; must DIFFER.
+ */
+#define FT_TT_MOE_A_ROW0 (1u << 10)
+#define FT_TT_MOE_A_ROW0_RED (1u << 11)
 /** K-blocks one descriptor may concatenate: 16 through the rank field, 256 in LIST mode. */
 #define FT_TT_MOE_K_EXPERTS_MAX 16u
 
