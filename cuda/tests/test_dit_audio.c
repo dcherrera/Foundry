@@ -16,7 +16,8 @@
  * that bound is printed per shape, with the time of one call.
  *
  * Red proof: build the PTX with NVCCFLAGS_EXTRA=-DFC_DA_RED=N (cuda_kernels/dit_audio.cu,
- * N = 1..6); each must fail at least one case here.
+ * N = 1..7); each must fail at least one case here. The channel-first conv (fc_im2col_1d_cf + fc_sgemm_nn_ctx into
+ * y [C_out][T]) must equal the time-major one (transposed x, fc_im2col_1d + fc_sgemm_nt_ctx) bit for bit.
  *
  * Build: make USE_CUDA=1 test-dit-audio (compiled -fno-fast-math -ffp-contract=off).
  */
@@ -131,6 +132,93 @@ static void test_im2col_1d(void)
     ASSERT_TRUE(im2col_case("blk4 k1", 737280, 128, 1, 1, 0, 1, 1000, CHUNK) == 0);
     ASSERT_TRUE(im2col_case("patchify odd", 6001, 192, 2, 2, 0, 1, 0, 3001) == 0);
     ASSERT_TRUE(im2col_case("patchify 10min", 15000, 192, 2, 2, 0, 1, 0, 7500) == 0);
+}
+
+/* ---- im2col_1d_cf: a channel-first x ---- */
+
+static size_t im2col_cf_case(const char *name, int T_in, int C, int K, int stride, int pad, int dil,
+                             int t0, int n_cols)
+{
+    fc_conv1d_shape s = { T_in, C, K, stride, pad, dil, T_in };
+    size_t n = (size_t)C * K * n_cols;
+    float *x = rnd_array((size_t)T_in * C, 2.0f), *ref = malloc(n * 4);
+    fc_ref_im2col_1d_cf(x, ref, T_in, T_in, C, K, stride, pad, dil, t0, n_cols);
+    fc_buffer *dx = upload(x, (size_t)T_in * C * 4), *dc = upload(NULL, n * 4);
+    size_t bad = 1;
+    if (dx && dc && fc_im2col_1d_cf_ctx(g_ctx, dx, dc, &s, t0, n_cols) == 0) {
+        float *got = download(dc, n);
+        bad = mismatches(name, got, ref, n, 0);
+        free(got);
+    }
+    fc_buffer_free(dx); fc_buffer_free(dc);
+    free(x); free(ref);
+    return bad;
+}
+
+static void test_im2col_1d_cf(void)
+{
+    ASSERT_TRUE(fc_im2col_1d_cf_available_ctx(g_ctx));
+    ASSERT_TRUE(im2col_cf_case("cf vae conv1", 384, 64, 7, 1, 3, 1, 0, 384) == 0);
+    ASSERT_TRUE(im2col_cf_case("cf blk0 d9", 3840, 1024, 7, 1, 27, 9, 0, 1024) == 0);
+    ASSERT_TRUE(im2col_cf_case("cf blk0 d9 end", 3840, 1024, 7, 1, 27, 9, 3840 - 1024, 1024) == 0);
+    ASSERT_TRUE(im2col_cf_case("cf blk4 d3 start", 737280, 128, 7, 1, 9, 3, 0, CHUNK) == 0);
+    ASSERT_TRUE(im2col_cf_case("cf blk4 d9 end", 737280, 128, 7, 1, 27, 9, 737280 - CHUNK, CHUNK) == 0);
+    ASSERT_TRUE(im2col_cf_case("cf blk4 k1", 737280, 128, 1, 1, 0, 1, 1000, CHUNK) == 0);
+    ASSERT_TRUE(im2col_cf_case("cf patchify odd", 6001, 192, 2, 2, 0, 1, 0, 3001) == 0);
+}
+
+/* A stride-1 Conv1d both ways, in chunks of n output columns: time-major (x transposed, fc_im2col_1d, fc_sgemm_nt_ctx
+ * into y [T][C_out]) and channel-first (fc_im2col_1d_cf, fc_sgemm_nn_ctx straight into y [C_out][T], ldc T). The
+ * same dot products in the same order: bit for bit, or the count that differ. */
+static size_t conv_cf_case(const char *name, int T, int C, int Co, int K, int dil, int n)
+{
+    const int pad = (K - 1) / 2 * dil;
+    const size_t ck = (size_t)C * K;
+    float *x = rnd_array((size_t)C * T, 1.0f), *w = rnd_array((size_t)Co * ck, 0.05f);
+    float *xt = malloc((size_t)T * C * 4);
+    for (int c = 0; c < C; c++)
+        for (int t = 0; t < T; t++)
+            xt[(size_t)t * C + c] = x[(size_t)c * T + t];
+    fc_conv1d_shape sr = { T, C, K, 1, pad, dil, C }, sc = { T, C, K, 1, pad, dil, T };
+    fc_buffer *dx = upload(x, (size_t)C * T * 4), *dxt = upload(xt, (size_t)T * C * 4);
+    fc_buffer *dw = upload(w, (size_t)Co * ck * 4), *dcol = upload(NULL, (size_t)n * ck * 4);
+    fc_buffer *dyr = upload(NULL, (size_t)T * Co * 4), *dyc = upload(NULL, (size_t)Co * T * 4);
+    int rc = dx && dxt && dw && dcol && dyr && dyc ? 0 : -1;
+    for (int t0 = 0; rc == 0 && t0 < T; t0 += n) {
+        const int m = T - t0 < n ? T - t0 : n;
+        fc_buffer *vr = fc_buffer_offset_view(dyr, (size_t)t0 * Co * 4);
+        fc_buffer *vc = fc_buffer_offset_view(dyc, (size_t)t0 * 4);
+        rc = !vr || !vc || fc_im2col_1d_ctx(g_ctx, dxt, dcol, &sr, t0, m) != 0 ||
+             fc_sgemm_nt_ctx(g_ctx, dcol, dw, vr, m, Co, (int)ck) != 0 ||
+             fc_im2col_1d_cf_ctx(g_ctx, dx, dcol, &sc, t0, m) != 0 ||
+             fc_sgemm_nn_ctx(g_ctx, dw, (int)ck, dcol, m, vc, T, Co, m, (int)ck) != 0;
+        fc_buffer_free_view(vr);
+        fc_buffer_free_view(vc);
+    }
+    size_t bad = (size_t)Co * T;
+    if (rc == 0) {
+        float *yr = download(dyr, (size_t)T * Co), *yc = download(dyc, (size_t)Co * T);
+        float *yrc = malloc((size_t)Co * T * 4);   /* the time-major result, channel-first */
+        for (int t = 0; t < T; t++)
+            for (int co = 0; co < Co; co++)
+                yrc[(size_t)co * T + t] = yr[(size_t)t * Co + co];
+        bad = mismatches(name, yc, yrc, (size_t)Co * T, 0);
+        free(yr); free(yc); free(yrc);
+    }
+    fc_buffer_free(dx); fc_buffer_free(dxt); fc_buffer_free(dw); fc_buffer_free(dcol);
+    fc_buffer_free(dyr); fc_buffer_free(dyc);
+    free(x); free(w); free(xt);
+    return bad;
+}
+
+static void test_conv_cf_same_bits(void)
+{
+    ASSERT_TRUE(conv_cf_case("conv latent 64 -> 2048 k7", 384, 64, 2048, 7, 1, 384) == 0);
+    ASSERT_TRUE(conv_cf_case("conv blk0 1024 k7 d9", 3840, 1024, 1024, 7, 9, 2340) == 0);
+    ASSERT_TRUE(conv_cf_case("conv blk3 256 k7 d3", 61440, 256, 256, 7, 3, 9362) == 0);
+    ASSERT_TRUE(conv_cf_case("conv blk4 128 k7 d1", 65536, 128, 128, 7, 1, CHUNK) == 0);
+    ASSERT_TRUE(conv_cf_case("conv blk4 128 k1", 65536, 128, 128, 1, 1, CHUNK) == 0);
+    ASSERT_TRUE(conv_cf_case("conv out 128 -> 2 k7", 65536, 128, 2, 7, 1, CHUNK) == 0);
 }
 
 /* ---- col2im_1d ---- */
@@ -394,6 +482,21 @@ static void test_time_vae_chunk(void)
     printf("    blk4 k7 conv over a 384-frame tile (%d samples, %d chunks): %.1f ms, %.0f GFLOP/s\n",
            T, T / CHUNK, ms, 2e-6 * T * (double)C * C * K / ms);
     ASSERT_TRUE(rc == 0);
+    fc_conv1d_shape sc = { T, C, K, 1, 9, 3, T };   /* the same conv channel-first, into y [C][T] */
+    fc_buffer *dyc = upload(NULL, (size_t)T * C * 4);
+    t = now_s();
+    for (int t0 = 0; dyc && t0 < T; t0 += CHUNK) {
+        fc_buffer *v = fc_buffer_offset_view(dyc, (size_t)t0 * 4);
+        rc |= fc_im2col_1d_cf_ctx(g_ctx, dx, dcol, &sc, t0, CHUNK);
+        rc |= fc_sgemm_nn_ctx(g_ctx, dw, C * K, dcol, CHUNK, v, T, C, CHUNK, C * K);
+        fc_buffer_free_view(v);
+    }
+    fc_sync_ctx(g_ctx);
+    ms = 1e3 * (now_s() - t);
+    printf("    the same channel-first (im2col_1d_cf, sgemm_nn into y [C][T]): %.1f ms, %.0f GFLOP/s\n", ms,
+           2e-6 * T * (double)C * C * K / ms);
+    ASSERT_TRUE(dyc && rc == 0);
+    fc_buffer_free(dyc);
     fc_buffer_free(dx); fc_buffer_free(dw); fc_buffer_free(dcol); fc_buffer_free(dy);
     free(x); free(w);
 }
@@ -407,6 +510,7 @@ static void test_refusals(void)
     ASSERT_TRUE(fc_im2col_1d_ctx(g_ctx, a, b, &cs, 0, 8) == -1);
     cs.dil = 1;
     ASSERT_TRUE(fc_im2col_1d_ctx(g_ctx, a, b, &cs, 0, 100) == -1);   /* col too small */
+    ASSERT_TRUE(fc_im2col_1d_cf_ctx(g_ctx, a, b, &cs, 0, 8) == -1);   /* ld_x 8 < T_in 64 */
     fc_convt1d_shape ts = { 16, 8, 4, 2, 1, 32, 8 };
     /* window rows 0..9 need input frames 0..5; Y holds 1..5 */
     ASSERT_TRUE(fc_col2im_1d_ctx(g_ctx, a, NULL, b, &ts, 0, 10, 1, 5) == -1);
@@ -429,6 +533,8 @@ int main(void)
     }
     printf("test_dit_audio: kernels vs C references, bit for bit\n");
     RUN_TEST(im2col_1d);
+    RUN_TEST(im2col_1d_cf);
+    RUN_TEST(conv_cf_same_bits);
     RUN_TEST(col2im_1d);
     RUN_TEST(fsq_dequant);
     RUN_TEST(f16_to_f32);

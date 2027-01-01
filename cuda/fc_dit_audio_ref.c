@@ -43,6 +43,17 @@ void fc_ref_im2col_1d(const float *x, float *col, int ld_x, int T_in, int C, int
     }
 }
 
+void fc_ref_im2col_1d_cf(const float *x, float *col, int ld_x, int T_in, int C, int K, int stride,
+                         int pad, int dil, int t0, int n_cols)
+{
+    for (int c = 0; c < C; c++)
+        for (int kk = 0; kk < K; kk++)
+            for (int j = 0; j < n_cols; j++) {
+                long long t = (long long)(t0 + j) * stride - pad + (long long)kk * dil;
+                col[((size_t)c * K + kk) * n_cols + j] = (t >= 0 && t < T_in) ? x[(size_t)c * ld_x + t] : 0.0f;
+            }
+}
+
 void fc_ref_col2im_1d(const float *y, const float *bias, float *out, int ld_y, int ld_out,
                       int T_in, int C_out, int K, int stride, int pad, int t0, int n_rows,
                       int y_t0)

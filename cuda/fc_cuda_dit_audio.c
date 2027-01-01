@@ -34,6 +34,8 @@ static void fc_dit_audio_load_kernels(fc_cuda_ctx *ctx)
         for (int i = 0; i < n; i++)
             *funcs[i] = NULL;
     }
+    if (!ctx->mod_da || p_cuModuleGetFunction(&ctx->kern_da_im2col_cf, ctx->mod_da, "fc_im2col_1d_cf") != CUDA_SUCCESS)
+        ctx->kern_da_im2col_cf = NULL;   /* fc_im2col_1d_cf_ctx refuses */
 #else
     (void)ctx;
 #endif
@@ -62,6 +64,29 @@ int fc_im2col_1d_ctx(fc_cuda_ctx *ctx, fc_buffer *x, fc_buffer *col, const fc_co
     void *args[] = { &x->dptr, &col->dptr, &ld_x, &T_in, &C, &K, &stride, &pad, &dil, &t0 };
     return fc_encoder_launch(ctx, ctx->kern_da_im2col, "im2col_1d", (unsigned)n_rows, 1,
                              FC_DA_LAUNCH_THREADS, args);
+}
+
+int fc_im2col_1d_cf_available_ctx(fc_cuda_ctx *ctx)
+{
+    return fc_dit_audio_available_ctx(ctx) && ctx->kern_da_im2col_cf;
+}
+
+int fc_im2col_1d_cf_ctx(fc_cuda_ctx *ctx, fc_buffer *x, fc_buffer *col, const fc_conv1d_shape *s,
+                        int t0, int n_cols)
+{
+    if (!fc_im2col_1d_cf_available_ctx(ctx) || !x || !col || !s || s->T_in <= 0 || s->C <= 0 ||
+        s->K <= 0 || s->stride <= 0 || s->pad < 0 || s->dil <= 0 || s->ld_x < s->T_in || t0 < 0 ||
+        n_cols <= 0 || (long long)s->C * s->K > 65535)
+        return fc_encoder_refuse("im2col_1d_cf");
+    size_t x_need = ((size_t)(s->C - 1) * s->ld_x + s->T_in) * 4;
+    if (x->size < x_need || col->size < (size_t)s->C * s->K * n_cols * 4 ||
+        (long long)(t0 + n_cols - 1) * s->stride > 0x7FFFFFFFll)
+        return fc_encoder_refuse("im2col_1d_cf");
+    int ld_x = s->ld_x, T_in = s->T_in, K = s->K, stride = s->stride, pad = s->pad, dil = s->dil;
+    void *args[] = { &x->dptr, &col->dptr, &ld_x, &T_in, &K, &stride, &pad, &dil, &t0, &n_cols };
+    return fc_encoder_launch(ctx, ctx->kern_da_im2col_cf, "im2col_1d_cf",
+                             (unsigned)((n_cols + FC_DA_LAUNCH_THREADS - 1) / FC_DA_LAUNCH_THREADS),
+                             (unsigned)(s->C * s->K), FC_DA_LAUNCH_THREADS, args);
 }
 
 int fc_col2im_1d_ctx(fc_cuda_ctx *ctx, fc_buffer *y, fc_buffer *bias, fc_buffer *out,

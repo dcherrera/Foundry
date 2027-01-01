@@ -101,7 +101,7 @@ ple_engram.ptx: $(INGOT_CUDA)/ingot_q80r.h
 qsa_decode.ptx moe_routing.ptx attention.ptx: megak_shared.cuh
 matvec_kquants.ptx matvec_q3k.ptx: matvec_nx_staging.cuh
 audio_encoder.ptx: encoder_math.h encoder_layer_norm.cuh encoder_gelu_bias.cuh encoder_im2col.cuh fc_udiv.h encoder_attn_window.cuh
-dit_audio.ptx: dit_audio_conv1d.cuh dit_audio_fsq.cuh dit_audio_f16.cuh
+dit_audio.ptx: dit_audio_conv1d.cuh dit_audio_fsq.cuh dit_audio_f16.cuh dit_audio_im2col_cf.cuh
 vocoder_ops.ptx: encoder_math.h vocoder_math.h vocoder_shapes.h vocoder_conv1d.cuh vocoder_instance_norm.cuh vocoder_elementwise.cuh vocoder_lstm.cuh vocoder_sinegen.cuh vocoder_stft.cuh vocoder_attn_relpos.cuh vocoder_aux.cuh
 dit_ops.ptx: encoder_math.h dit_math.h dit_elementwise.cuh dit_rope3.cuh dit_group_norm.cuh
 rife_ops.ptx: encoder_math.h rife_math.h rife_resample.cuh rife_elementwise.cuh

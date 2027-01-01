@@ -26,6 +26,9 @@
 /* dit_audio_conv1d.cuh: col [n_rows][C * K] for output rows [t0, t0 + n_rows). */
 void fc_ref_im2col_1d(const float *x, float *col, int ld_x, int T_in, int C, int K, int stride,
                       int pad, int dil, int t0, int n_rows);
+/* dit_audio_im2col_cf.cuh: the same values for a channel-first x (channel c at x + c * ld_x), col [C * K][n_cols]. */
+void fc_ref_im2col_1d_cf(const float *x, float *col, int ld_x, int T_in, int C, int K, int stride,
+                         int pad, int dil, int t0, int n_cols);
 
 /* dit_audio_conv1d.cuh: out rows [t0, t0 + n_rows) of a ConvTranspose1d from Y (input frames
  * [y_t0, y_t0 + y_rows), rows of ld_y floats). bias may be NULL. */

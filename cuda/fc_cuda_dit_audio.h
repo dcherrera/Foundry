@@ -36,6 +36,15 @@ typedef struct {
 int fc_im2col_1d_ctx(fc_cuda_ctx *ctx, fc_buffer *x, fc_buffer *col, const fc_conv1d_shape *s,
                      int t0, int n_rows);
 
+/* The same values transposed, for a channel-first x: col [C * K][n_cols] for output columns [t0, t0 + n_cols),
+ * col[(c * K + kk) * n_cols + j] = x[c][(t0 + j) * stride - pad + kk * dil], 0 outside [0, T_in); x channel c at
+ * x + c * ld_x (ld_x >= T_in), C * K <= 65535. fc_sgemm_nn_ctx(weight, C * K, col, n_cols, out + t0, T_out, C_out,
+ * n_cols, C * K) then writes a channel-first out [C_out][T_out] directly. OPTIONAL PTX symbol: probe
+ * fc_im2col_1d_cf_available_ctx. */
+int fc_im2col_1d_cf_available_ctx(fc_cuda_ctx *ctx);
+int fc_im2col_1d_cf_ctx(fc_cuda_ctx *ctx, fc_buffer *x, fc_buffer *col, const fc_conv1d_shape *s,
+                        int t0, int n_cols);
+
 /* ConvTranspose1d output rows [t0, t0 + n_rows) of out (rows ld_out) from Y (input frames
  * [y_t0, y_t0 + y_rows), rows ld_y >= C_out * K); bias [C_out] or NULL. Y must hold every
  * input frame fc_col2im_1d_rows names for the window (refused otherwise). */

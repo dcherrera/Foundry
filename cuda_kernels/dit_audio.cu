@@ -19,7 +19,8 @@
  * Red proof (cuda/tests/test_dit_audio.c): build the PTX with NVCCFLAGS_EXTRA=-DFC_DA_RED=N,
  * N = 1 (im2col ignores dilation), 2 (im2col replicates the edge instead of zero padding),
  * 3 (col2im drops the last tap), 4 (FSQ always the symmetric map), 5 (f16 subnormals
- * flushed), 6 (col2im adds the bias first); each must fail the test.
+ * flushed), 6 (col2im adds the bias first), 7 (the channel-first im2col ignores dilation); each must fail
+ * the test.
  */
 
 #ifndef FC_DA_RED
@@ -31,5 +32,6 @@ extern "C" {
 #include "dit_audio_conv1d.cuh"
 #include "dit_audio_fsq.cuh"
 #include "dit_audio_f16.cuh"
+#include "dit_audio_im2col_cf.cuh"   /* last: an optional kernel after the others */
 
 } /* extern "C" */

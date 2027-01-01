@@ -740,6 +740,7 @@ struct fc_cuda_ctx {
     CUfunction kern_dit_gn_apply;
     /* Audio DiT / 1-D VAE (dit_audio.ptx, fc_cuda_dit_audio.c); NULL on an older PTX header. */
     CUfunction kern_da_im2col, kern_da_col2im, kern_da_fsq, kern_da_f16;
+    CUfunction kern_da_im2col_cf;   /* optional: absent from older PTX headers */
     /* Vocoder (vocoder_ops.ptx, fc_cuda_vocoder.c FC_VK_*); NULL on an older PTX header. */
 #define FC_VOC_N_KERNELS 32
     CUfunction kern_voc[FC_VOC_N_KERNELS];
