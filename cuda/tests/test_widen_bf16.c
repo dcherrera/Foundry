@@ -3,14 +3,16 @@
 /**
  * @file test_widen_bf16.c
  * @brief fc_widen_bf16_ctx: BF16 rows -> dense f32, bit-exact against the C reference (the 16 bits
- *        shifted into the high half) for every one of the 65,536 patterns, NaN payloads included.
+ *        shifted into the high half) for every one of the 65,536 patterns, NaN payloads included, through the
+ *        row-per-block kernel (fc_widen_bf16_rows) and the one-value one.
  * @status complete
  * @issues none
  * @todo none
  *
  * Gates:
  *   - every BF16 pattern in a 256 x 256 block read with a padded row stride (the padding holds a
- *     marker that must not reach the output), compared as bits;
+ *     marker that must not reach the output), compared as bits; again with 255 columns (the one-value
+ *     kernel); the row-per-block kernel must be loaded (red: FC_WIDEN_RED=1 in its PTX, halves swapped);
  *   - the comparison can fail: the reference with one bit flipped differs;
  *   - refusals (stride under cols * 2, odd stride, short buffers) queue nothing;
  *   - the widen of a 6144 x 2048 weight (the largest decoder projection) is timed.
@@ -55,7 +57,9 @@ static fc_buffer *upload(const void *p, size_t bytes)
     return b;
 }
 
-static void test_every_pattern(void)
+/* Every pattern through fc_widen_bf16_ctx with `cols` columns: 256 takes the row-per-block kernel, 255 the
+ * one-value one (a row that is not whole groups of four). */
+static void every_pattern(int cols)
 {
     uint16_t *w = malloc((size_t)ROWS * STRIDE * 2);
     uint32_t *want = malloc((size_t)ROWS * COLS * 4), *got = calloc((size_t)ROWS * COLS, 4);
@@ -64,28 +68,36 @@ static void test_every_pattern(void)
         goto out;
     for (int r = 0; r < ROWS; r++)
         for (int c = 0; c < STRIDE; c++)
-            w[(size_t)r * STRIDE + c] = c < COLS ? (uint16_t)(r * COLS + c) : PAD;
+            w[(size_t)r * STRIDE + c] = c < cols ? (uint16_t)(r * COLS + c) : PAD;
     for (int r = 0; r < ROWS; r++)
-        for (int c = 0; c < COLS; c++)
-            want[(size_t)r * COLS + c] = (uint32_t)w[(size_t)r * STRIDE + c] << 16;
+        for (int c = 0; c < cols; c++)
+            want[(size_t)r * cols + c] = (uint32_t)w[(size_t)r * STRIDE + c] << 16;
     fc_buffer *dw = upload(w, (size_t)ROWS * STRIDE * 2), *dout = upload(NULL, (size_t)ROWS * COLS * 4);
     ASSERT_TRUE(dw && dout);
     ASSERT_TRUE(fc_widen_bf16_available_ctx(fc_default_ctx()));
-    int rc = dw && dout ? fc_widen_bf16_ctx(fc_default_ctx(), dw, dout, ROWS, COLS, STRIDE * 2) : -1;
+    int rc = dw && dout ? fc_widen_bf16_ctx(fc_default_ctx(), dw, dout, ROWS, cols, STRIDE * 2) : -1;
     ASSERT_INT_EQ(0, rc);
     if (rc == 0) {
         fc_sync_ctx(fc_default_ctx());
         fc_buffer_to_cpu(dout, got);
-        size_t bad = mismatches(got, want, (size_t)ROWS * COLS);
-        printf("    65536 patterns: %zu differ\n", bad);
+        size_t bad = mismatches(got, want, (size_t)ROWS * cols);
+        printf("    %d patterns (%d columns, the %s kernel): %zu differ\n", ROWS * cols, cols,
+               cols % 4 ? "one-value" : "row-per-block", bad);
         ASSERT_TRUE(bad == 0);
         want[4097] ^= 1u << 16;   /* the comparison can fail */
-        ASSERT_TRUE(mismatches(got, want, (size_t)ROWS * COLS) == 1);
+        ASSERT_TRUE(mismatches(got, want, (size_t)ROWS * cols) == 1);
     }
     fc_buffer_free(dw);
     fc_buffer_free(dout);
 out:
     free(w); free(want); free(got);
+}
+
+static void test_every_pattern(void)
+{
+    ASSERT_TRUE(fc_widen_bf16_rows_available_ctx(fc_default_ctx()));
+    every_pattern(COLS);
+    every_pattern(COLS - 1);
 }
 
 static void test_refusals(void)

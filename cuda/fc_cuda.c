@@ -492,6 +492,7 @@ struct fc_cuda_ctx {
     CUfunction kern_copy_2d;   /* optional: absent from older PTX headers */
     CUfunction kern_xchg_2d;   /* optional, as kern_copy_2d */
     CUfunction kern_widen_bf16;   /* optional, as kern_copy_2d */
+    CUfunction kern_widen_bf16_rows;   /* optional: a row per block (fc_widen_bf16_ctx, when the shape fits) */
     CUfunction kern_mul;
     CUfunction kern_silu;
     CUfunction kern_rms_norm;
@@ -1112,6 +1113,9 @@ static void fc_ctx_load_kernels(fc_cuda_ctx *ctx)
         if (ctx->mod_elem && p_cuModuleGetFunction(&ctx->kern_widen_bf16, ctx->mod_elem,
                                                    "fc_widen_bf16") != CUDA_SUCCESS)
             ctx->kern_widen_bf16 = NULL;   /* fc_widen_bf16_ctx refuses */
+        if (ctx->mod_elem && p_cuModuleGetFunction(&ctx->kern_widen_bf16_rows, ctx->mod_elem,
+                                                   "fc_widen_bf16_rows") != CUDA_SUCCESS)
+            ctx->kern_widen_bf16_rows = NULL;   /* fc_widen_bf16_ctx uses the one-value kernel */
     }
     {
         const char *norm_names[] = { "fc_rms_norm", "fc_softmax",
@@ -3234,6 +3238,11 @@ int fc_widen_bf16_available_ctx(fc_cuda_ctx *ctx)
     return fc_cuda_ctx_available(ctx) && ctx->kern_widen_bf16;
 }
 
+int fc_widen_bf16_rows_available_ctx(fc_cuda_ctx *ctx)
+{
+    return fc_widen_bf16_available_ctx(ctx) && ctx->kern_widen_bf16_rows;
+}
+
 int fc_widen_bf16_ctx(fc_cuda_ctx *ctx, fc_buffer *w, fc_buffer *out, int rows, int cols,
                       int row_stride)
 {
@@ -3244,6 +3253,20 @@ int fc_widen_bf16_ctx(fc_cuda_ctx *ctx, fc_buffer *w, fc_buffer *out, int rows, 
         return -1;
     if (fc_ctx_enter(ctx) != 0)
         return -1;
+    if (ctx->kern_widen_bf16_rows && cols % 4 == 0 && row_stride % 8 == 0 && !(w->dptr & 7) &&
+        !(out->dptr & 15) && rows <= 65535) {   /* a row per block, four values a thread */
+        int groups = cols / 4, stride8 = row_stride / 8;
+        unsigned int bx = (unsigned int)((groups + 255) / 256);
+        void *rargs[] = { &w->dptr, &out->dptr, &groups, &stride8 };
+        CUresult rerr = fcw_cuLaunchKernel(ctx->kern_widen_bf16_rows, bx, (unsigned int)rows, 1, 256, 1, 1, 0,
+                                           ctx->stream, rargs, NULL);
+        fc_ctx_leave();
+        if (rerr != CUDA_SUCCESS) {
+            fprintf(stderr, "[fc_cuda] widen_bf16_rows: cuLaunchKernel failed: %d\n", rerr);
+            return -1;
+        }
+        return 0;
+    }
     int stride = row_stride / 2;
     long long n = (long long)rows * cols;
     unsigned int blocks = (unsigned int)((n + 255) / 256);

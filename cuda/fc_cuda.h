@@ -499,6 +499,9 @@ void fc_mul(fc_buffer *a, fc_buffer *b, fc_buffer *out, int n);
  * OPTIONAL PTX symbol (fc_widen_bf16 in elementwise): probe fc_widen_bf16_available_ctx. 0, or
  * -1 (kernel absent, bad sizes, launch failed). */
 int fc_widen_bf16_available_ctx(fc_cuda_ctx *ctx);
+/* Is the row-per-block widen (fc_widen_bf16_rows: four values a thread, no division) loaded? fc_widen_bf16_ctx
+ * takes it for cols % 4 == 0, row_stride % 8 == 0, w 8- and out 16-byte aligned, rows <= 65535 (the same bits). */
+int fc_widen_bf16_rows_available_ctx(fc_cuda_ctx *ctx);
 int fc_widen_bf16_ctx(fc_cuda_ctx *ctx, fc_buffer *w, fc_buffer *out, int rows, int cols,
                       int row_stride);
 

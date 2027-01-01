@@ -59,6 +59,23 @@ __global__ void fc_widen_bf16(const unsigned short *w, unsigned int *out, int ro
     }
 }
 
+/* The same, a row per blockIdx.y and four values a thread: w's rows stride8 uint2 apart, out's groups (cols / 4) uint4
+ * a row. No division per value (fc_widen_bf16's 64-bit one runs slow on sm_37). The launcher takes it when the
+ * shapes allow (cols % 4, stride % 8 bytes, w 8- and out 16-byte aligned, rows <= 65535). FC_WIDEN_RED (build flag,
+ * gate only): 1 = the two halves of each word swapped. */
+__global__ void fc_widen_bf16_rows(const uint2 *w, uint4 *out, int groups, int stride8) {
+    const uint2 *src = w + (size_t)blockIdx.y * (size_t)stride8;
+    uint4 *dst = out + (size_t)blockIdx.y * (size_t)groups;
+    for (int g = blockIdx.x * blockDim.x + threadIdx.x; g < groups; g += gridDim.x * blockDim.x) {
+        const uint2 v = src[g];
+#if defined(FC_WIDEN_RED) && FC_WIDEN_RED == 1
+        dst[g] = make_uint4(v.x & 0xffff0000u, v.x << 16, v.y & 0xffff0000u, v.y << 16);
+#else
+        dst[g] = make_uint4(v.x << 16, v.x & 0xffff0000u, v.y << 16, v.y & 0xffff0000u);
+#endif
+    }
+}
+
 /* Strided 2-D copy in 16-byte units: row r's width16 units from src + r * src_pitch16
  * to dst + r * dst_pitch16 (grid.y = rows). Runs on the die that owns dst; src may be
  * a peer die's memory (unified addressing, peer access enabled), so a cross-die copy
