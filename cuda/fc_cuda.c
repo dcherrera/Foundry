@@ -141,6 +141,7 @@ typedef CUresult (*pfn_cuCtxEnablePeerAccess)(CUcontext, unsigned int);
 typedef CUresult (*pfn_cuModuleLoadData)(CUmodule *, const void *);
 typedef CUresult (*pfn_cuModuleUnload)(CUmodule);
 typedef CUresult (*pfn_cuModuleGetFunction)(CUfunction *, CUmodule, const char *);
+typedef CUresult (*pfn_cuFuncSetSharedMemConfig)(CUfunction, int);   /* CUsharedconfig: 2 = eight-byte banks */
 typedef CUresult (*pfn_cuLaunchKernel)(CUfunction,
     unsigned int, unsigned int, unsigned int,   /* grid  */
     unsigned int, unsigned int, unsigned int,   /* block */
@@ -246,6 +247,7 @@ static pfn_cuDeviceCanAccessPeer p_cuDeviceCanAccessPeer = NULL;
 static pfn_cuCtxEnablePeerAccess p_cuCtxEnablePeerAccess = NULL;
 static pfn_cuModuleUnload      p_cuModuleUnload      = NULL;
 static pfn_cuModuleGetFunction p_cuModuleGetFunction = NULL;
+static pfn_cuFuncSetSharedMemConfig p_cuFuncSetSharedMemConfig = NULL;   /* optional (fc_cuda_gemm.c) */
 static pfn_cuLaunchKernel      p_cuLaunchKernel      = NULL;
 static pfn_cuStreamCreate      p_cuStreamCreate      = NULL;
 static pfn_cuStreamDestroy     p_cuStreamDestroy     = NULL;
@@ -498,6 +500,7 @@ struct fc_cuda_ctx {
     CUfunction kern_attn_prefill_qt;
     CUfunction kern_gemm_nt_f32_w;
     CUfunction kern_gemm_nt_bf16_w;
+    CUfunction kern_gemm_nt_f32_b, kern_gemm_nt_bf16_b;   /* the big tile (128 x 128), NULL on an older header */
     CUfunction kern_mul;
     CUfunction kern_silu;
     CUfunction kern_rms_norm;
@@ -913,6 +916,8 @@ static int fc_load_cuda_symbols(void)
         (pfn_cuMemHostGetDevicePointer)dlsym(_fc_libcuda, "cuMemHostGetDevicePointer_v2");
     LOAD(cuModuleUnload);
     LOAD(cuModuleGetFunction);
+    p_cuFuncSetSharedMemConfig =
+        (pfn_cuFuncSetSharedMemConfig)dlsym(_fc_libcuda, "cuFuncSetSharedMemConfig");
     LOAD(cuLaunchKernel);
     LOAD(cuStreamCreate);
     LOAD_V2(cuStreamDestroy);
