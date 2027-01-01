@@ -65,6 +65,9 @@ struct ft_tt_runtime_udrv {
      *  their own bank never touch the same mutable state. */
     ft_tt_udrv_noc_bank reader[FT_TT_UDRV_READER_BANKS_MAX];
     uint32_t reader_banks;
+    /** `FT_TT_UDRV_ONE_BANK=1`: run control's L1 traffic (the first 2 MiB of a core) goes through the
+     *  bulk bank, so a core costs ONE window, not one of each kind; register space stays on `control`. */
+    bool one_bank;
 
     ft_tt_udrv_arc_noc_context arc;
     ft_tt_udrv_arc_transport arc_transport;
@@ -118,6 +121,38 @@ static int udrv_status(int udrv_rc)
  * Nothing is wrapped here on purpose: a wrapper would be a place for the two
  * transports to drift.
  */
+
+/**
+ * ONE-BANK run control (`FT_TT_UDRV_ONE_BANK=1`). Every resident core is reached at two keys today, (x, y,
+ * 0) on the UC register bank for its queue words and (x, y, 0) on the WC bulk bank for its descriptors, so a
+ * layout's cores cost two of the 169 windows each and 48 + 16 members already fill both banks. Here an
+ * address in a core's first 2 MiB (its L1) goes through the bulk bank at WORD32 width: the same stores, the
+ * same order (ft_tt_udrv_noc_transfer fences after the last slice of every call, so each call's stores are
+ * globally visible before the next call starts), and reads of L1 carry no side effect, so the WC mapping's
+ * freedom to read ahead cannot change a value. Register space (soft reset, the debug and NoC registers, past
+ * 2 MiB) stays on the UC bank, whose windows then serve only it. Single thread, as the two banks are today.
+ */
+static ft_tt_udrv_noc_bank *one_bank_pick(ft_tt_runtime_udrv *udrv, uint64_t address)
+{
+    return address < (uint64_t)FT_TT_UDRV_TLB_2M_WINDOW_SIZE ? &udrv->bulk : &udrv->control;
+}
+
+static int one_bank_write(void *user, uint16_t x, uint16_t y, uint64_t address, const void *src,
+                          size_t bytes)
+{
+    ft_tt_runtime_udrv *udrv = (ft_tt_runtime_udrv *)user;
+
+    return ft_tt_udrv_noc_bank_transfer(one_bank_pick(udrv, address), x, y, address,
+                                        (void *)(uintptr_t)src, bytes, false, FT_TT_NOC_WIDTH_WORD32);
+}
+
+static int one_bank_read(void *user, uint16_t x, uint16_t y, uint64_t address, void *dst, size_t bytes)
+{
+    ft_tt_runtime_udrv *udrv = (ft_tt_runtime_udrv *)user;
+
+    return ft_tt_udrv_noc_bank_transfer(one_bank_pick(udrv, address), x, y, address, dst, bytes, true,
+                                        FT_TT_NOC_WIDTH_WORD32);
+}
 
 /** BLOCK16 over the WC path, with the memory space's own bounds and alignment.
  *
@@ -229,6 +264,11 @@ static int find_card(int device_index, ft_tt_runtime_udrv *udrv)
 /** One bank's window count: `env` (FT_TT_UDRV_REGISTER_WINDOWS / FT_TT_UDRV_BULK_WINDOWS) when set to 1..max, else
  *  FT_TT_UDRV_WINDOWS's. The two banks' working sets differ: a 48 + 16 member layout misses on the register bank at
  *  64 windows (68 % hit) while the bulk bank already hits 98 %. */
+/** One-bank mode's split of the pool above the strided line (169 usable): register space needs a handful of
+ *  endpoints; the bulk bank holds every core's L1 and the DRAM ports; two reader banks of two are left room. */
+#define ONE_BANK_REGISTER_WINDOWS 8u
+#define ONE_BANK_BULK_WINDOWS 156u
+
 static uint32_t bank_windows(const char *env)
 {
     const char *value = getenv(env);
@@ -453,7 +493,15 @@ static int runtime_udrv_open_locked(int device_index, ft_tt_runtime_udrv *udrv,
     if (rc != FT_TT_OK)
         return rc;
 
-    rc = open_window_bank(udrv, false, "register", bank_windows("FT_TT_UDRV_REGISTER_WINDOWS"),
+    {
+        const char *one = getenv("FT_TT_UDRV_ONE_BANK");
+
+        udrv->one_bank = one && strcmp(one, "1") == 0;
+    }
+    /* One-bank: the register bank keeps register space and the ARC only (ONE_BANK_REGISTER_WINDOWS); the
+     * bulk bank takes the rest of the pool (ONE_BANK_BULK_WINDOWS, or FT_TT_UDRV_BULK_WINDOWS when set). */
+    rc = open_window_bank(udrv, false, "register",
+                          udrv->one_bank ? ONE_BANK_REGISTER_WINDOWS : bank_windows("FT_TT_UDRV_REGISTER_WINDOWS"),
                           &udrv->control);
     if (rc != FT_TT_OK)
         return rc;
@@ -479,7 +527,9 @@ static int runtime_udrv_open_locked(int device_index, ft_tt_runtime_udrv *udrv,
         return rc;
     }
 
-    rc = open_window_bank(udrv, true, "bulk", bank_windows("FT_TT_UDRV_BULK_WINDOWS"),
+    rc = open_window_bank(udrv, true, "bulk",
+                          udrv->one_bank && !getenv("FT_TT_UDRV_BULK_WINDOWS") ? ONE_BANK_BULK_WINDOWS
+                                                                              : bank_windows("FT_TT_UDRV_BULK_WINDOWS"),
                           &udrv->bulk);
     if (rc != FT_TT_OK)
         return rc;
@@ -541,9 +591,13 @@ int ft_tt_runtime_udrv_open(int device_index, ft_tt_runtime_udrv **out_udrv,
     /* Every `user` points into the HEAP handle, not into any caller's struct,
      * so the accessors survive the caller copying its runtime by value. That is
      * the one thing the tt-kmd path has to re-bind by hand after the copy. */
-    out_noc->write = ft_tt_udrv_noc_bank_access_write;
-    out_noc->read = ft_tt_udrv_noc_bank_access_read;
-    out_noc->user = &udrv->control;
+    out_noc->write = udrv->one_bank ? one_bank_write : ft_tt_udrv_noc_bank_access_write;
+    out_noc->read = udrv->one_bank ? one_bank_read : ft_tt_udrv_noc_bank_access_read;
+    out_noc->user = udrv->one_bank ? (void *)udrv : (void *)&udrv->control;
+    if (udrv->one_bank)
+        ft_tt_log_error("tt runtime udrv: ONE BANK — run control's L1 traffic on the %u bulk windows, register "
+                        "space on %u register windows (FT_TT_UDRV_ONE_BANK=1)",
+                        udrv->bulk.window_count, udrv->control.window_count);
     out_bulk_dram->write = bulk_dram_write;
     out_bulk_dram->read = bulk_dram_read;
     out_bulk_dram->user = &udrv->bulk;
