@@ -748,6 +748,7 @@ struct fc_cuda_ctx {
     CUfunction kern_rife_from_rgb8, kern_rife_to_rgb8;
     /* Warp-per-row dense matvecs (matvec_rows.ptx, fc_cuda_rows.c); NULL on an older PTX header. */
     CUfunction kern_matvec_f32_wr, kern_matvec_f16_wr, kern_matvec_bf16_wr;
+    CUfunction kern_matvec_f32_wr2, kern_matvec_f16_wr2, kern_matvec_bf16_wr2;   /* two rows (NULL: an older header) */
     /* Cross-board row gathers (xboard.ptx, fc_xboard.c); NULL on an older PTX header. */
     CUfunction kern_xb_gather;
 

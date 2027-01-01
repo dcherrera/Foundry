@@ -3,7 +3,8 @@
 /**
  * @file test_matvec_rows.c
  * @brief fc_matvec_{f32,f16,bf16}_wr_ctx (one warp per row) against a double reference, and timed against
- *        the block-per-row fc_matvec_{f32,f16,bf16}_ctx.
+ *        the block-per-row fc_matvec_{f32,f16,bf16}_ctx; the two-row _wr2_ctx bit for bit against two one-row
+ *        launches, and timed against them.
  * @status complete
  * @issues none
  * @todo none
@@ -129,6 +130,61 @@ static double time_launch(int wr, wtype t, fc_buffer *dw, fc_buffer *dx, fc_buff
     return (now_s() - t0) / REPS;
 }
 
+static const wr_fn wr2_of[] = { fc_matvec_f32_wr2_ctx, fc_matvec_f16_wr2_ctx, fc_matvec_bf16_wr2_ctx };
+
+/* Two rows of x through the same weights (x, then x1): each output row bit for bit the one-row kernel's on that
+ * row of x (got holds it for x), and timed against two one-row launches. */
+static void pair_shape(wtype t, const shape *s, fc_buffer *dw, int stride, const float *x, const float *got)
+{
+    fc_cuda_ctx *ctx = fc_default_ctx();
+    const size_t n = (size_t)s->cols, m = (size_t)s->rows;
+    float *x2 = malloc(sizeof(float) * 2 * n), *got1 = malloc(sizeof(float) * m), *out2 = malloc(sizeof(float) * 2 * m);
+    ASSERT_TRUE(x2 && got1 && out2);
+    if (!x2 || !got1 || !out2)
+        goto out;
+    memcpy(x2, x, sizeof(float) * n);
+    for (size_t c = 0; c < n; c++)
+        x2[n + c] = (float)((double)next_u32() / 4294967296.0 * 2.0 - 1.0);
+    fc_buffer *dx2 = upload(x2, sizeof(float) * 2 * n), *dx1 = upload(x2 + n, sizeof(float) * n);
+    fc_buffer *dout2 = upload(NULL, sizeof(float) * 2 * m), *dout1 = upload(NULL, sizeof(float) * m);
+    ASSERT_TRUE(dx2 && dx1 && dout2 && dout1);
+    int rc = dx2 && dx1 && dout2 && dout1 ? wr_of[t](ctx, dw, dx1, dout1, s->rows, s->cols, stride) : -1;
+    if (rc == 0)
+        rc = wr2_of[t](ctx, dw, dx2, dout2, s->rows, s->cols, stride);
+    ASSERT_INT_EQ(0, rc);
+    if (rc == 0) {
+        fc_sync_ctx(ctx);
+        fc_buffer_to_cpu(dout1, got1);
+        fc_buffer_to_cpu(dout2, out2);
+        const int same0 = memcmp(out2, got, sizeof(float) * m) == 0;
+        const int same1 = memcmp(out2 + m, got1, sizeof(float) * m) == 0;
+        ASSERT_TRUE(same0);
+        ASSERT_TRUE(same1);
+        fc_sync_ctx(ctx);
+        double t0 = now_s();
+        for (int i = 0; i < REPS; i++)
+            wr2_of[t](ctx, dw, dx2, dout2, s->rows, s->cols, stride);
+        fc_sync_ctx(ctx);
+        const double t2 = (now_s() - t0) / REPS;
+        t0 = now_s();
+        for (int i = 0; i < REPS; i++) {
+            wr_of[t](ctx, dw, dx2, dout2, s->rows, s->cols, stride);
+            wr_of[t](ctx, dw, dx1, dout1, s->rows, s->cols, stride);
+        }
+        fc_sync_ctx(ctx);
+        const double t11 = (now_s() - t0) / REPS;
+        printf("    %-4s %5d x %-5d pad %d: two rows %s; one launch %7.1f us, two one-row launches %7.1f us, %.2fx\n",
+               type_name[t], s->rows, s->cols, s->pad, same0 && same1 ? "bit for bit" : "DIFFER", t2 * 1e6, t11 * 1e6,
+               t11 / t2);
+    }
+    fc_buffer_free(dx2);
+    fc_buffer_free(dx1);
+    fc_buffer_free(dout2);
+    fc_buffer_free(dout1);
+out:
+    free(x2); free(got1); free(out2);
+}
+
 static void run_shape(wtype t, const shape *s)
 {
     const int esize = t == T_F32 ? 4 : 2, stride = (s->cols + s->pad) * esize;
@@ -169,6 +225,8 @@ static void run_shape(wtype t, const shape *s)
         double ignore;
         ASSERT_INT_EQ(1, bad_rows(got, want, scale, s->rows, &ignore));
         want[s->rows / 2] = keep;
+        if (fc_matvec_rows2_available_ctx(fc_default_ctx()))
+            pair_shape(t, s, dw, stride, x, got);
         old_of[t](fc_default_ctx(), dw, dx, dout, s->rows, s->cols, stride);
         fc_sync_ctx(fc_default_ctx());
         fc_buffer_to_cpu(dout, got);
@@ -191,6 +249,7 @@ out:
 static void test_shapes(void)
 {
     ASSERT_TRUE(fc_matvec_rows_available_ctx(fc_default_ctx()));
+    ASSERT_TRUE(fc_matvec_rows2_available_ctx(fc_default_ctx()));
     if (!fc_matvec_rows_available_ctx(fc_default_ctx()))
         return;
     for (int t = T_F32; t <= T_BF16; t++)
@@ -211,6 +270,9 @@ static void test_refusals(void)
     ASSERT_INT_EQ(-1, fc_matvec_f32_wr_ctx(ctx, dw, dx, dout, 16, 2048, 8192));    /* x too short */
     ASSERT_INT_EQ(-1, fc_matvec_bf16_wr_ctx(ctx, dw, dx, dout, 0, 1024, 2048));
     ASSERT_INT_EQ(0, fc_matvec_bf16_wr_ctx(ctx, dw, dx, dout, 64, 1024, 2048));
+    ASSERT_INT_EQ(-1, fc_matvec_bf16_wr2_ctx(ctx, dw, dx, dout, 32, 1024, 2048));   /* x holds one row, not two */
+    ASSERT_INT_EQ(-1, fc_matvec_f16_wr2_ctx(ctx, dw, dx, dout, 64, 512, 1024));     /* out holds 64 rows, not 128 */
+    ASSERT_INT_EQ(0, fc_matvec_f16_wr2_ctx(ctx, dw, dx, dout, 32, 512, 1024));
     fc_sync_ctx(ctx);
     fc_buffer_free(dw);
     fc_buffer_free(dx);
