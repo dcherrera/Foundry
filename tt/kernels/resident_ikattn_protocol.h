@@ -124,6 +124,14 @@ enum { kIkxWords = 16 };
 enum { kIkPreHeaderBytes = 64 };
 enum { kIkFlagGlobal = 1 };
 enum { kIkConv = 4 };        /* the short conv's length (3 past inputs + this one) */
+// 4b. THE PRE SPLIT (2026-12-31): the V path (conv, RMS norm, its ring input, its cache row) runs on the WRITER (NCRISC)
+// beside the reader's K, Q and R, on the inputs the reader staged. Two sync words, the last kIkPreSyncBytes of
+// CB_BSTAGE, zeroed by the host before the residency boots (ft_tt_op_ikattn_pre_sync_address): [0] the reader's staged
+// sequence (its cursor + 1 once the descriptor's inputs are in L1; | kIkPreSyncAbort when the descriptor aborted
+// first: no V work), [1] the writer's V-done sequence (its writes acked). The reader waits for [1] before its
+// descriptor goes on (CB_QSTAGE is reused by the gate's read), so the two stay in lockstep.
+enum { kIkPreSyncBytes = 8 };
+#define kIkPreSyncAbort 0x80000000u
 
 // ===========================================================================
 // 5. THREE PIECES, SPREAD SUMS (2026-12-24, Inkling p150 build 17)
