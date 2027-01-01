@@ -15,7 +15,7 @@ rm -f "$OUT/DONE" "$OUT/FAILED" "$OUT/summary.txt"
 fail() { echo "FAILED: $1" | tee -a "$OUT/summary.txt"; echo "$1" > "$OUT/FAILED"; exit 1; }
 echo "foundry $(git rev-parse --short HEAD 2>/dev/null), die CUDA_VISIBLE_DEVICES=${CUDA_VISIBLE_DEVICES:-unset}" |
     tee "$OUT/summary.txt"
-"$CUDA/bin/nvcc" -O3 -arch=sm_37 -ccbin "${HOST_CC:-gcc-11}" -Xptxas -v -o "$OUT/bench_gemm_tiles" \
+"$CUDA/bin/nvcc" -O3 -arch=sm_37 -ccbin "${HOST_CC:-gcc-11}" -std=c++14 -Xptxas -v -o "$OUT/bench_gemm_tiles" \
     cuda/tests/bench_gemm_tiles.cu -lcublas > "$OUT/ptxas.txt" 2>&1 || { tail -30 "$OUT/ptxas.txt"; fail nvcc; }
 grep -E 'Function properties|Used|spill' "$OUT/ptxas.txt" >> "$OUT/summary.txt"
 "$OUT/bench_gemm_tiles" >> "$OUT/summary.txt" 2>&1 || fail "bench (a variant differs or a call failed)"

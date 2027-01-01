@@ -14,9 +14,10 @@
  *   w8e  w8 with 8-byte shared banks;
  *   w16  64 x 128, K steps of 16 (one 32-byte W sector a thread a step), one shared buffer, 8-byte banks;
  *   b16  128 x 128 a 256-thread block, 8 x 8 a thread, K steps of 16, one shared buffer, 8-byte banks;
+ *   s64  64 x 64 a 64-thread block, 8 x 8 a thread, K steps of 16 (twice the blocks of w16 at N = 2048);
  *   and cuBLAS SGEMM on the widened weight (the rate its row-count-dependent bits reach) for reference.
  *
- * Build (on the box): nvcc -O3 -arch=sm_37 -o bench_gemm_tiles cuda/tests/bench_gemm_tiles.cu -lcublas
+ * Build (on the box): nvcc -O3 -std=c++14 -arch=sm_37 -o bench_gemm_tiles cuda/tests/bench_gemm_tiles.cu -lcublas
  * Run:   CUDA_VISIBLE_DEVICES=N ./bench_gemm_tiles
  * Prints one line a variant and shape (ms, TFLOPS, outputs differing from w8) and `@assay result` lines.
  */
@@ -117,15 +118,18 @@ __global__ void __launch_bounds__(128) k_w8(const float *A, const unsigned char 
     }
 }
 
-/* ---- BM x 128 tiles, K steps of 16, one shared buffer (BM = 64: 128 threads; BM = 128: 256 threads) ---- */
-template <int BM>
-__global__ void __launch_bounds__(BM * 2) k_s16(const float *A, const unsigned char *W, float *C, int M, int N,
-                                                 int K, int ws)
+/* ---- BM x BN tiles, 8 x 8 a thread (BM * BN / 64 threads), K steps of 16, one shared buffer ---- */
+template <int BM, int BN>
+__global__ void __launch_bounds__(BM * BN / 64) k_s16(const float *A, const unsigned char *W, float *C, int M, int N,
+                                                       int K, int ws)
 {
-    constexpr int T = BM * 2;          /* threads: 16 across N (8 columns each over two halves), BM / 8 down M */
+    constexpr int T = BM * BN / 64, TX = BN / 8;   /* TX threads across N (4 columns in each half), T / TX down M */
+    constexpr int AQ = BM * 4 / T;                 /* float4 of the A tile a thread */
+    constexpr int WT = T / BN;                     /* threads a W row (32 bytes of it a step) */
+    constexpr int WQ = 4 / WT;                     /* uint2 (4 BF16) a thread a step */
     __shared__ __align__(16) float As[16][BM + 4];
-    __shared__ __align__(16) float Ws[16][128 + 4];
-    const int m0 = blockIdx.y * BM, n0 = blockIdx.x * 128, t = threadIdx.x, tx = t & 15, ty = t >> 4;
+    __shared__ __align__(16) float Ws[16][BN + 4];
+    const int m0 = blockIdx.y * BM, n0 = blockIdx.x * BN, t = threadIdx.x, tx = t % TX, ty = t / TX;
     float acc[8][8];
 #pragma unroll
     for (int i = 0; i < 8; i++)
@@ -133,51 +137,48 @@ __global__ void __launch_bounds__(BM * 2) k_s16(const float *A, const unsigned c
         for (int j = 0; j < 8; j++)
             acc[i][j] = 0.0f;
     const float4 z = make_float4(0, 0, 0, 0);
-    /* A tile BM x 16 floats = BM * 4 float4: T threads, 2 float4 each. W tile 128 rows x 32 bytes: 128 rows, each
-     * row by T / 128 threads. */
-    constexpr int WT = T / 128;        /* threads a W row: 1 (BM 64) or 2 (BM 128) */
-    float4 ra[2], rw[2][4 / WT > 0 ? 4 / WT : 1];
+    float4 ra[AQ], rw[WQ];
     const int wr = t / WT, wk = (t % WT) * (16 / WT);
-#define S16_LOAD(k0)                                                                               \
-    {                                                                                              \
-        for (int q = 0; q < 2; q++) {                                                              \
-            const int idx = t + q * T, r = idx >> 2, kk = (idx & 3) << 2;                          \
-            ra[q] = m0 + r < M && r < BM ? *(const float4 *)(A + (size_t)(m0 + r) * K + (k0) + kk) : z; \
-        }                                                                                          \
-        const int nn = n0 + wr;                                                                    \
-        for (int q = 0; q < 4 / WT; q++)                                                           \
-            rw[0][q] = z;                                                                          \
-        if (nn < N) {                                                                              \
-            const uint2 *p = (const uint2 *)(W + (size_t)nn * ws + (size_t)((k0) + wk) * 2);        \
-            for (int q = 0; q < 4 / WT; q++)                                                       \
-                rw[0][q] = bf4(p[q]);                                                              \
-        }                                                                                          \
-    }
-#define S16_STORE()                                                                                \
-    {                                                                                              \
-        for (int q = 0; q < 2; q++) {                                                              \
-            const int idx = t + q * T, r = idx >> 2, kk = (idx & 3) << 2;                          \
-            if (r < BM) {                                                                          \
-                As[kk][r] = ra[q].x; As[kk + 1][r] = ra[q].y;                                      \
-                As[kk + 2][r] = ra[q].z; As[kk + 3][r] = ra[q].w;                                  \
-            }                                                                                      \
-        }                                                                                          \
-        for (int q = 0; q < 4 / WT; q++) {                                                         \
-            Ws[wk + 4 * q][wr] = rw[0][q].x; Ws[wk + 4 * q + 1][wr] = rw[0][q].y;                  \
-            Ws[wk + 4 * q + 2][wr] = rw[0][q].z; Ws[wk + 4 * q + 3][wr] = rw[0][q].w;              \
-        }                                                                                          \
-    }
-    S16_LOAD(0);
+    auto load = [&](int k0) {
+#pragma unroll
+        for (int q = 0; q < AQ; q++) {
+            const int idx = t + q * T, r = idx >> 2, kk = (idx & 3) << 2;
+            ra[q] = m0 + r < M ? *(const float4 *)(A + (size_t)(m0 + r) * K + k0 + kk) : z;
+        }
+        const int nn = n0 + wr;
+        const uint2 *p = (const uint2 *)(W + (size_t)nn * ws + (size_t)(k0 + wk) * 2);
+#pragma unroll
+        for (int q = 0; q < WQ; q++)
+            rw[q] = nn < N ? bf4(p[q]) : z;
+    };
+    auto store = [&]() {
+#pragma unroll
+        for (int q = 0; q < AQ; q++) {
+            const int idx = t + q * T, r = idx >> 2, kk = (idx & 3) << 2;
+            As[kk][r] = ra[q].x;
+            As[kk + 1][r] = ra[q].y;
+            As[kk + 2][r] = ra[q].z;
+            As[kk + 3][r] = ra[q].w;
+        }
+#pragma unroll
+        for (int q = 0; q < WQ; q++) {
+            Ws[wk + 4 * q][wr] = rw[q].x;
+            Ws[wk + 4 * q + 1][wr] = rw[q].y;
+            Ws[wk + 4 * q + 2][wr] = rw[q].z;
+            Ws[wk + 4 * q + 3][wr] = rw[q].w;
+        }
+    };
+    load(0);
     for (int k0 = 0; k0 < K; k0 += 16) {
         __syncthreads();   /* every thread is past the last step's reads */
-        S16_STORE();
+        store();
         __syncthreads();
         if (k0 + 16 < K)
-            S16_LOAD(k0 + 16);
+            load(k0 + 16);
 #pragma unroll
         for (int k = 0; k < 16; k++) {
             const float4 a0 = *(const float4 *)&As[k][ty << 2], a1 = *(const float4 *)&As[k][BM / 2 + (ty << 2)];
-            const float4 w0 = *(const float4 *)&Ws[k][tx << 2], w1 = *(const float4 *)&Ws[k][64 + (tx << 2)];
+            const float4 w0 = *(const float4 *)&Ws[k][tx << 2], w1 = *(const float4 *)&Ws[k][BN / 2 + (tx << 2)];
             const float av[8] = { a0.x, a0.y, a0.z, a0.w, a1.x, a1.y, a1.z, a1.w };
             const float wv[8] = { w0.x, w0.y, w0.z, w0.w, w1.x, w1.y, w1.z, w1.w };
 #pragma unroll
@@ -194,7 +195,7 @@ __global__ void __launch_bounds__(BM * 2) k_s16(const float *A, const unsigned c
             continue;
 #pragma unroll
         for (int h = 0; h < 2; h++) {
-            const int nn = n0 + h * 64 + (tx << 2);
+            const int nn = n0 + h * (BN / 2) + (tx << 2);
             if (nn < N)
                 *(float4 *)(C + (size_t)mm * N + nn) =
                     make_float4(acc[i][h * 4], acc[i][h * 4 + 1], acc[i][h * 4 + 2], acc[i][h * 4 + 3]);
@@ -221,24 +222,25 @@ static uint32_t rnd(void)
 
 typedef void (*launch_fn)(const float *, const unsigned char *, float *, int, int, int, int);
 
+#define NV 5
+static const char *const g_names[NV] = { "w8", "w8e", "w16", "b16", "s64" };
+
 static void run(int v, const float *A, const unsigned char *W, float *C, int M, int N, int K)
 {
     int ws = K * 2;
     if (v <= 1) {
-        dim3 g((N + 127) / 128, (M + 63) / 64);
-        k_w8<<<g, 128>>>(A, W, C, M, N, K, ws);
+        k_w8<<<dim3((N + 127) / 128, (M + 63) / 64), 128>>>(A, W, C, M, N, K, ws);
     } else if (v == 2) {
-        dim3 g((N + 127) / 128, (M + 63) / 64);
-        k_s16<64><<<g, 128>>>(A, W, C, M, N, K, ws);
+        k_s16<64, 128><<<dim3((N + 127) / 128, (M + 63) / 64), 128>>>(A, W, C, M, N, K, ws);
+    } else if (v == 3) {
+        k_s16<128, 128><<<dim3((N + 127) / 128, (M + 127) / 128), 256>>>(A, W, C, M, N, K, ws);
     } else {
-        dim3 g((N + 127) / 128, (M + 127) / 128);
-        k_s16<128><<<g, 256>>>(A, W, C, M, N, K, ws);
+        k_s16<64, 64><<<dim3((N + 63) / 64, (M + 63) / 64), 64>>>(A, W, C, M, N, K, ws);
     }
 }
 
 int main(void)
 {
-    const char *names[4] = { "w8", "w8e", "w16", "b16" };
     const int shapes[5][3] = { { 6144, 2048, 0 }, { 2048, 2048, 0 }, { 1024, 2048, 0 }, { 2048, 6144, 0 },
                                { 151936, 2048, 0 } };
     const char *sname[5] = { "gate", "q", "kv", "down", "head" };
@@ -271,11 +273,12 @@ int main(void)
             const int M = Ms[mi];
             if (M > Mmax)
                 continue;
-            for (int v = 0; v < 4; v++) {
+            for (int v = 0; v < NV; v++) {
                 cudaSharedMemConfig cfg = v == 0 ? cudaSharedMemBankSizeFourByte : cudaSharedMemBankSizeEightByte;
                 CK(cudaFuncSetSharedMemConfig(k_w8, cfg));
-                CK(cudaFuncSetSharedMemConfig(k_s16<64>, cfg));
-                CK(cudaFuncSetSharedMemConfig(k_s16<128>, cfg));
+                CK(cudaFuncSetSharedMemConfig(k_s16<64, 128>, cfg));
+                CK(cudaFuncSetSharedMemConfig(k_s16<128, 128>, cfg));
+                CK(cudaFuncSetSharedMemConfig(k_s16<64, 64>, cfg));
                 CK(cudaMemset(dC, 0xff, (size_t)M * N * 4));
                 run(v, dA, dW, dC, M, N, K);
                 CK(cudaDeviceSynchronize());
@@ -298,9 +301,9 @@ int main(void)
                 cudaEventElapsedTime(&ms, e0, e1);
                 ms /= reps;
                 const double tf = 2.0 * M * N * K / (ms * 1e9);
-                printf("%-5s %-4s M=%3d: %8.3f ms %5.2f TFLOPS, %ld differ from w8\n", names[v], sname[s], M, ms, tf,
+                printf("%-5s %-4s M=%3d: %8.3f ms %5.2f TFLOPS, %ld differ from w8\n", g_names[v], sname[s], M, ms, tf,
                        bad);
-                printf("@assay result kind=gemm variant=%s shape=%s m=%d ms=%.3f tflops=%.3f differ=%ld\n", names[v],
+                printf("@assay result kind=gemm variant=%s shape=%s m=%d ms=%.3f tflops=%.3f differ=%ld\n", g_names[v],
                        sname[s], M, ms, tf, bad);
             }
             const float one = 1.0f, zero = 0.0f;
