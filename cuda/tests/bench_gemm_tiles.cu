@@ -303,8 +303,8 @@ int main(void)
                 const double tf = 2.0 * M * N * K / (ms * 1e9);
                 printf("%-5s %-4s M=%3d: %8.3f ms %5.2f TFLOPS, %ld differ from w8\n", g_names[v], sname[s], M, ms, tf,
                        bad);
-                printf("@assay result kind=gemm variant=%s shape=%s m=%d ms=%.3f tflops=%.3f differ=%ld\n", g_names[v],
-                       sname[s], M, ms, tf, bad);
+                printf("@assay result %s_%s_m%d_ms=%.3f %s_%s_m%d_differ=%ld\n", g_names[v], sname[s], M, ms,
+                       g_names[v], sname[s], M, bad);
             }
             const float one = 1.0f, zero = 0.0f;
             cudaEvent_t e0, e1;
