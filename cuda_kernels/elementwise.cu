@@ -129,3 +129,8 @@ __global__ void fc_xchg_2d(const uint4 *own, const uint4 *peer, uint4 *dst, int 
 }
 
 } /* extern "C" */
+
+/* fc_xchg_post_2d (handshake posted into the waiter's memory); not a megakernel op. */
+#ifndef FC_MEGAK_PRELUDE_CUH
+#include "xchg_post.cuh"
+#endif
