@@ -163,6 +163,18 @@ static inline int fir_shape_is_valid(const fir_shape *s)
     return s->mode == kIrModeAdd && s->flags == 0u;
 }
 
+/** CONV, kIrOrder with this bit: bits 0-30 count the ring's steps (c), and history row k (oldest first) is
+ *  (c + k) % 3, the rows the byte form names for a ring head at c % 3. The word then moves by one a step. */
+#define FIR_ORDER_COUNTER 0x80000000u
+
+/** CONV: history row k (< 3, oldest first) of the kIrOrder word, in either form. */
+static inline uint32_t fir_order_row(uint32_t word, uint32_t k)
+{
+    if (word & FIR_ORDER_COUNTER)
+        return ((word & ~FIR_ORDER_COUNTER) + k) % 3u;
+    return (word >> (8u * k)) & 0xFFu;
+}
+
 /** The pool vector of row r (MIX) from words 6 / 7. */
 static inline uint32_t fir_row(volatile const uint32_t *w, uint32_t r)
 {

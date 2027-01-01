@@ -67,6 +67,15 @@ int ft_tt_op_ikres_conv_words(const ft_tt_op_ikres_common *c, uint32_t cur, uint
                               const ft_tt_op_operand *x, const ft_tt_op_operand *taps, const ft_tt_op_operand *history,
                               const uint32_t order[3], uint32_t out_words[FT_TT_OP_IKRES_WORDS]);
 
+/**
+ * CONV as ft_tt_op_ikres_conv_words() with the ring at step `step` (< 2^31): history rows (step + k) % 3, oldest
+ * first, named by the count itself (FIR_ORDER_COUNTER), so the word is linear in the step. FT_TT_OK or FT_TT_EINVAL.
+ */
+int ft_tt_op_ikres_conv_words_at(const ft_tt_op_ikres_common *c, uint32_t cur, uint32_t out, int residual,
+                                 const ft_tt_op_operand *x, const ft_tt_op_operand *taps,
+                                 const ft_tt_op_operand *history, uint32_t step,
+                                 uint32_t out_words[FT_TT_OP_IKRES_WORDS]);
+
 /** ADD: pool[out] = pool[cur] + v (`v` a dense three-piece vector, ft_tt_op_ikres_build_vector()). */
 int ft_tt_op_ikres_add_words(const ft_tt_op_ikres_common *c, uint32_t cur, uint32_t out, const ft_tt_op_operand *v,
                              uint32_t out_words[FT_TT_OP_IKRES_WORDS]);

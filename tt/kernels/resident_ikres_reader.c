@@ -174,7 +174,7 @@ static bool read_stream(ftq_context *ctx, volatile FTQ_L1_PTR uint32_t *w, const
         if (!ftq_cb_reserve_back_stoppable(ctx, (int32_t)CB_H, (int32_t)(3u * dt), WAIT_MODE))
             return false;
         for (uint32_t k = 0; k < 3u; k++)
-            ft_tensix_noc_read(at(w[kIrCCoord], hist + fta_byte(w[kIrOrder], k) * dt * TILE_BYTES),
+            ft_tensix_noc_read(at(w[kIrCCoord], hist + fir_order_row(w[kIrOrder], k) * dt * TILE_BYTES),
                                ft_tensix_cb_write_pointer(CB_H) + k * dt * TILE_BYTES, dt * TILE_BYTES);
         ft_tensix_noc_read_barrier();
         ft_tensix_cb_push_back(CB_H, (int32_t)(3u * dt));
@@ -182,7 +182,7 @@ static bool read_stream(ftq_context *ctx, volatile FTQ_L1_PTR uint32_t *w, const
             return false;
         gather_dense(s, w[kIrACoord], w[kIrABase], ft_tensix_cb_write_pointer(CB_X));
         ft_tensix_noc_write(ft_tensix_cb_write_pointer(CB_X),
-                            at(w[kIrCCoord], hist + fta_byte(w[kIrOrder], 0) * dt * TILE_BYTES), dt * TILE_BYTES);
+                            at(w[kIrCCoord], hist + fir_order_row(w[kIrOrder], 0) * dt * TILE_BYTES), dt * TILE_BYTES);
         ft_tensix_noc_write_barrier();
         ft_tensix_cb_push_back(CB_X, (int32_t)dt);
         IKR_MARK(ctx, 3);
