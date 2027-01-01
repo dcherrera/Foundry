@@ -54,6 +54,9 @@ static void fc_vocoder_load_kernels(fc_cuda_ctx *ctx)
     }
     if (!ctx->mod_voc || p_cuModuleGetFunction(&ctx->kern_voc_snake_rows, ctx->mod_voc, "fc_snake_rows") != CUDA_SUCCESS)
         ctx->kern_voc_snake_rows = NULL;   /* fc_snake_ctx uses fc_snake */
+    if (!ctx->mod_voc ||
+        p_cuModuleGetFunction(&ctx->kern_voc_affine_rows, ctx->mod_voc, "fc_voc_channel_affine_rows") != CUDA_SUCCESS)
+        ctx->kern_voc_affine_rows = NULL;   /* fc_voc_channel_affine_ctx uses fc_voc_channel_affine */
 #else
     (void)ctx;
 #endif
@@ -72,6 +75,11 @@ int fc_vocoder_available_ctx(fc_cuda_ctx *ctx)
 int fc_snake_rows_available_ctx(fc_cuda_ctx *ctx)
 {
     return fc_vocoder_available_ctx(ctx) && ctx->kern_voc_snake_rows;
+}
+
+int fc_voc_channel_affine_rows_available_ctx(fc_cuda_ctx *ctx)
+{
+    return fc_vocoder_available_ctx(ctx) && ctx->kern_voc_affine_rows;
 }
 
 /* One launch on ctx's stream with smem bytes of dynamic shared memory; 0 when it went in. */

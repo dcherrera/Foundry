@@ -11,7 +11,7 @@
  * 1000; SiLU and clamp; the code predictor's RoPE shape (16 heads x 128 at position 3). Outputs must equal their
  * references bit for bit; times print as @assay metric lines.
  *
- * Red proof: build the PTX with NVCCFLAGS_EXTRA=-DFC_VOC_RED=N (cuda_kernels/vocoder_ops.cu), N = 19 .. 25 must
+ * Red proof: build the PTX with NVCCFLAGS_EXTRA=-DFC_VOC_RED=N (cuda_kernels/vocoder_ops.cu), N = 19 .. 25 and 27 must
  * fail a case here.
  *
  * Build: make USE_CUDA=1 cuda/tests/test_vocoder_codec (-fno-fast-math -ffp-contract=off).
@@ -107,18 +107,28 @@ static void test_gather(void)
     free(table); free(ref); free(ids);
 }
 
-static void test_channel_affine(void)
+static size_t channel_affine_case(int B, int C, int T, int with_scale)
 {
-    const int B = 2, C = 512, T = 1000;
     size_t n = (size_t)B * C * T;
     float *x = rnd_array(n, 0.0f, 3.0f), *s = rnd_array((size_t)C, 1.0f, 0.5f), *h = rnd_array((size_t)C, 0.0f, 1.0f);
     float *ref = malloc(n * 4);
     fc_buffer *dx = upload(x, n * 4), *ds = upload(s, (size_t)C * 4), *dh = upload(h, (size_t)C * 4);
-    fc_ref_channel_affine(x, ref, s, h, B, C, T);
-    ASSERT_TRUE(fc_voc_channel_affine_ctx(g_ctx, dx, dx, ds, dh, B, C, T) == 0);
-    ASSERT_TRUE(check_buffer("channel_affine", dx, ref, n) == 0);
+    fc_ref_channel_affine(x, ref, with_scale ? s : NULL, h, B, C, T);
+    size_t bad = fc_voc_channel_affine_ctx(g_ctx, dx, dx, with_scale ? ds : NULL, dh, B, C, T) == 0
+                     ? check_buffer("channel_affine", dx, ref, n) : 1;
     fc_buffer_free(dx); fc_buffer_free(ds); fc_buffer_free(dh);
     free(x); free(s); free(h); free(ref);
+    return bad;
+}
+
+/* The speaker encoder's, the Oobleck VAE's conv bias (no scale; a row per block) and more rows than a grid's y (the
+ * one-value kernel). */
+static void test_channel_affine(void)
+{
+    ASSERT_TRUE(fc_voc_channel_affine_rows_available_ctx(g_ctx));
+    ASSERT_TRUE(channel_affine_case(2, 512, 1000, 1) == 0);
+    ASSERT_TRUE(channel_affine_case(1, 2048, 30000, 0) == 0);
+    ASSERT_TRUE(channel_affine_case(40, 2048, 6, 1) == 0);
 }
 
 static size_t attn_case(int heads, int t_q, int t_k, int dim, int window, const char *timing)

@@ -120,7 +120,9 @@ int fc_voc_rope_neox_ctx(fc_cuda_ctx *ctx, fc_buffer *x, fc_buffer *inv_freq, in
 /* y[r] = table[ids[r]] (accumulate: +=); ids int32 [rows] on the device, each < table_rows. */
 int fc_voc_gather_rows_ctx(fc_cuda_ctx *ctx, fc_buffer *table, int table_rows, fc_buffer *ids, fc_buffer *y,
                            int rows, int dim, int accumulate);
-/* y[b][c][t] = x * scale[c] + shift[c] (NULL: 1 / 0). y may be x. */
+/* y[b][c][t] = x * scale[c] + shift[c] (NULL: 1 / 0). y may be x. B * C <= 65535 runs a row per block where the PTX
+ * has fc_voc_channel_affine_rows (the same bits; probe fc_voc_channel_affine_rows_available_ctx). */
+int fc_voc_channel_affine_rows_available_ctx(fc_cuda_ctx *ctx);
 int fc_voc_channel_affine_ctx(fc_cuda_ctx *ctx, fc_buffer *x, fc_buffer *y, fc_buffer *scale, fc_buffer *shift,
                               int B, int C, int T);
 /* Softmax attention with an additive bias [heads][t_q][t_k] (NULL: none; -1e30 masks a key): q [t_q][heads *

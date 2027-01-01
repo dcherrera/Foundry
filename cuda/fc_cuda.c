@@ -745,6 +745,7 @@ struct fc_cuda_ctx {
 #define FC_VOC_N_KERNELS 32
     CUfunction kern_voc[FC_VOC_N_KERNELS];
     CUfunction kern_voc_snake_rows;   /* optional: a row per block (fc_snake_ctx, rows <= 65535) */
+    CUfunction kern_voc_affine_rows;   /* optional: a row per block (fc_voc_channel_affine_ctx, rows <= 65535) */
     /* Frame interpolation (rife_ops.ptx, fc_cuda_rife.c); NULL on an older PTX header. */
     CUfunction kern_rife_resize, kern_rife_warp, kern_rife_bias_leaky, kern_rife_resconv;
     CUfunction kern_rife_col2im, kern_rife_shuffle, kern_rife_blend, kern_rife_fill;

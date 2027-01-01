@@ -62,6 +62,19 @@ int fc_voc_channel_affine_ctx(fc_cuda_ctx *ctx, fc_buffer *x, fc_buffer *y, fc_b
         !fc_voc_fits(scale, (size_t)C) || !fc_voc_fits(shift, (size_t)C))
         return fc_voc_refuse("voc_channel_affine");
     CUdeviceptr ps = fc_voc_ptr(scale), ph = fc_voc_ptr(shift);
+    if (ctx->kern_voc_affine_rows && (long long)B * C <= 65535) {   /* a row per block: the same bits */
+        void *rargs[] = { &x->dptr, &y->dptr, &ps, &ph, &C, &T };
+        if (fc_ctx_enter(ctx) != 0)
+            return -1;
+        CUresult err = fcw_cuLaunchKernel(ctx->kern_voc_affine_rows, fc_voc_blocks((size_t)T, 4 * FC_VOC_EW_THREADS),
+                                          (unsigned)(B * C), 1, FC_VOC_EW_THREADS, 1, 1, 0, ctx->stream, rargs, NULL);
+        fc_ctx_leave();
+        if (err != CUDA_SUCCESS) {
+            fprintf(stderr, "[fc_cuda] voc_channel_affine_rows launch failed: %d\n", err);
+            return -1;
+        }
+        return 0;
+    }
     void *args[] = { &x->dptr, &y->dptr, &ps, &ph, &C, &T, &n };
     return fc_voc_launch(ctx, FC_VK_CHANNEL_AFFINE, "voc_channel_affine", fc_voc_blocks(n, FC_VOC_EW_THREADS),
                          1, 1, FC_VOC_EW_THREADS, 0, args);
