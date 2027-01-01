@@ -78,6 +78,9 @@
  */
 #define FT_TT_MOE_A_ROW0 (1u << 10)
 #define FT_TT_MOE_A_ROW0_RED (1u << 11)
+/** Members the expert program's completion pull names (`rtriad_nvfp4`, not a timeline build): 72, past the queue
+ *  protocol's kPullMaxMembers (64), so 72 members each take 4 gate/up pairs and 1 down column of Inkling's 288 / 72. */
+#define FT_TT_MOE_PULL_MAX_MEMBERS 72u
 /** K-blocks one descriptor may concatenate: 16 through the rank field, 256 in LIST mode. */
 #define FT_TT_MOE_K_EXPERTS_MAX 16u
 
