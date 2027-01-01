@@ -979,6 +979,14 @@ fc_buffer *fc_fused_build_ctx(fc_cuda_ctx *ctx, const fc_fused_seg *segs,
 void fc_fused_multi_ctx(fc_cuda_ctx *ctx, fc_buffer *desc, int nseg,
                         int total_blocks, int shared_bytes, fc_buffer *x);
 
+/* out = a + b * s[0] over n floats (s: one device float, e.g. a kind 1 / ep 1 segment's
+ * sigmoid gate): fc_moe_shexp_dot_gate's scale then fc_add in one launch, the same two ops
+ * (b is not scaled in place). Returns -1 (nothing queued) on a bad argument or an older PTX. */
+int fc_fused_gate_add_ctx(fc_cuda_ctx *ctx, fc_buffer *a, fc_buffer *b, fc_buffer *s,
+                          fc_buffer *out, int n);
+/* 1 when this context's PTX has fc_fused_gate_add, else 0. */
+int fc_fused_gate_add_available_ctx(fc_cuda_ctx *ctx);
+
 /* Fused per-head QK-RMSNorm + partial NEOX RoPE on Q and K in one launch
  * (replaces fc_qk_rms_norm x2 + fc_rope_neox_partial x2; per-head math
  * identical). Returns 0 on launch, -1 if the kernel is unavailable (caller
