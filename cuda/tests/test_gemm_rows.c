@@ -14,6 +14,9 @@
  * two launches (k rows at pos0, then n - k at pos0 + k) and the rows one at a time, bit for bit. Timed at n = 190,
  * pos0 = 700 against fc_attn_flash_prefill.
  *
+ * The step's per-row kernels a batched step shares across sequences: fc_matvec_bf16_nx rows (n = 2..9, 32) equal
+ * fc_matvec_bf16 of each row alone, and fc_rms_norm_nx rows equal fc_rms_norm alone, bit for bit.
+ *
  * Red proof: build with -DFC_GEMM_RED=1 (the GEMM drops a k step: the reference check fails) or =2 (the causal
  * bound one short: the attention check fails), which needs the PTX rebuilt with the same flag
  * (cuda/tests/run_gemm_rows_gate.sh does both).
@@ -203,6 +206,60 @@ static void gemm_time(const char *name, int M, int N, int K)
     free(wb), free(a);
 }
 
+/* A batched step's shared kernels, row by row against the one-row kernels. */
+static void nx_case(void)
+{
+    const int rows = 4096, cols = 2048, ns[9] = { 2, 3, 4, 5, 7, 8, 9, 16, 32 };
+    size_t stride = (size_t)cols * 2;
+    unsigned char *wb = xmalloc((size_t)rows * stride);
+    float *x = xmalloc((size_t)32 * cols * 4), *y = xmalloc((size_t)32 * rows * 4), *y1 = xmalloc((size_t)rows * 4);
+    float *g = xmalloc((size_t)cols * 4);
+    for (size_t i = 0; i < (size_t)rows * cols; i++) {
+        uint16_t h = (uint16_t)(0x3c00 + (rnd32() & 0x7ff) + ((rnd32() & 1) << 15));
+        memcpy(wb + i * 2, &h, 2);
+    }
+    for (size_t i = 0; i < (size_t)32 * cols; i++)
+        x[i] = frand(-2, 2);
+    for (int i = 0; i < cols; i++)
+        g[i] = frand(0.5f, 1.5f);
+    fc_buffer *bw = up(wb, (size_t)rows * stride), *bx = up(x, (size_t)32 * cols * 4), *by = up(NULL, (size_t)32 * rows * 4);
+    fc_buffer *b1 = up(NULL, (size_t)cols * 4), *o1 = up(NULL, (size_t)rows * 4), *bg = up(g, (size_t)cols * 4);
+    size_t bad = 0;
+    for (int t = 0; t < 9; t++) {
+        int n = ns[t];
+        fc_matvec_bf16_nx_ctx(g_ctx, bw, bx, by, rows, cols, (int)stride, n);
+        fc_sync_ctx(g_ctx);
+        fc_buffer_to_cpu_n(by, y, (size_t)n * rows * 4);
+        for (int r = 0; r < n; r++) {
+            fc_buffer_from_cpu_n(b1, x + (size_t)r * cols, (size_t)cols * 4);
+            fc_matvec_bf16_ctx(g_ctx, bw, b1, o1, rows, cols, (int)stride);
+            fc_sync_ctx(g_ctx);
+            fc_buffer_to_cpu_n(o1, y1, (size_t)rows * 4);
+            for (int i = 0; i < rows; i++)
+                bad += !same(y1[i], y[(size_t)r * rows + i]);
+        }
+    }
+    printf("%s matvec_bf16_nx rows (n 2-32) vs fc_matvec_bf16 alone: %zu differ\n", bad ? "FAIL" : "ok  ", bad);
+    g_fail += bad != 0;
+    size_t nbad = 0;
+    fc_rms_norm_nx_ctx(g_ctx, bx, bg, by, cols, 1e-6f, 32);
+    fc_sync_ctx(g_ctx);
+    fc_buffer_to_cpu_n(by, y, (size_t)32 * cols * 4);
+    for (int r = 0; r < 32; r++) {
+        fc_buffer_from_cpu_n(b1, x + (size_t)r * cols, (size_t)cols * 4);
+        fc_rms_norm_ctx(g_ctx, b1, bg, o1, cols, 1e-6f);
+        fc_sync_ctx(g_ctx);
+        fc_buffer_to_cpu_n(o1, y1, (size_t)cols * 4);
+        for (int i = 0; i < cols; i++)
+            nbad += !same(y1[i], y[(size_t)r * cols + i]);
+    }
+    printf("%s rms_norm_nx rows vs fc_rms_norm alone: %zu differ\n", nbad ? "FAIL" : "ok  ", nbad);
+    g_fail += nbad != 0;
+    fc_buffer_free(bw), fc_buffer_free(bx), fc_buffer_free(by), fc_buffer_free(b1), fc_buffer_free(o1);
+    fc_buffer_free(bg);
+    free(wb), free(x), free(y), free(y1), free(g);
+}
+
 #define HD 128
 #define NH 16
 #define NKV 8
@@ -324,6 +381,7 @@ int main(int argc, char **argv)
     gemm_case(190, 6144, 2048, 1);
     gemm_case(190, 2048, 6144, 1);
     gemm_case(65, 1024, 2048, 0);
+    nx_case();
     attn_case(0, 37, 16, 0);
     attn_case(5, 70, 33, 0);
     attn_case(700, 190, 101, !quick);
