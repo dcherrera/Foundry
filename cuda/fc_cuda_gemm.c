@@ -1,0 +1,94 @@
+/* SPDX-License-Identifier: AGPL-3.0-or-later */
+/* Copyright (C) 2026 David (Corey) Herrera */
+/**
+ * @file   fc_cuda_gemm.c
+ * @brief  Launches for the row-invariant prefill kernels (fc_cuda_gemm.h). Included at the end of fc_cuda.c: it
+ *         uses the context struct, fc_ctx_enter / fc_ctx_leave and the driver function table there.
+ *
+ * @status complete
+ * @issues None
+ * @todo   None
+ */
+
+#define FC_GEMM_TILE 64
+#define FC_GEMM_NTHREADS 256
+#define FC_QT_HEADS 32
+#define FC_QT_KEYS 16
+#define FC_QT_DIM 128
+
+static void fc_gemm_load_kernels(fc_cuda_ctx *ctx)
+{
+#ifdef FC_PTX_HAVE_GEMM_ROWS
+    const char *names[] = { "fc_gemm_nt_f32", "fc_gemm_nt_bf16", "fc_attn_prefill_qt" };
+    CUfunction *funcs[] = { &ctx->kern_gemm_nt_f32, &ctx->kern_gemm_nt_bf16, &ctx->kern_attn_prefill_qt };
+    int n = (int)(sizeof(funcs) / sizeof(funcs[0]));
+    if (fc_load_ptx_module(FC_PTX_GEMM_ROWS, &ctx->mod_gemm, names, funcs, n) != 0) {
+        fprintf(stderr, "[fc_cuda] gemm_rows PTX load failed (kernels unavailable)\n");
+        for (int i = 0; i < n; i++)
+            *funcs[i] = NULL;
+    }
+#else
+    (void)ctx;
+#endif
+}
+
+int fc_gemm_rows_available_ctx(fc_cuda_ctx *ctx)
+{
+    return fc_cuda_ctx_available(ctx) && ctx->kern_gemm_nt_f32 && ctx->kern_gemm_nt_bf16 &&
+           ctx->kern_attn_prefill_qt;
+}
+
+int fc_gemm_nt_ctx(fc_cuda_ctx *ctx, fc_buffer *A, fc_buffer *W, fc_buffer *C, int M, int N, int K, int w_stride,
+                   int wtype)
+{
+    CUfunction f = !ctx ? NULL : wtype == 1 ? ctx->kern_gemm_nt_bf16 : wtype == 0 ? ctx->kern_gemm_nt_f32 : NULL;
+    size_t esize = wtype == 1 ? 2 : 4;
+    if (!fc_cuda_ctx_available(ctx) || !f || !A || !W || !C || M <= 0 || N <= 0 || K <= 0 || K % 16 || N % 4 ||
+        w_stride % 8 || (size_t)w_stride < (size_t)K * esize || (A->dptr & 15) || (C->dptr & 15) || (W->dptr & 7) ||
+        A->size < (size_t)M * K * 4 || C->size < (size_t)M * N * 4 ||
+        W->size < (size_t)(N - 1) * (size_t)w_stride + (size_t)K * esize)
+        return -1;
+    if (fc_ctx_enter(ctx) != 0)
+        return -1;
+    unsigned gx = (unsigned)((N + FC_GEMM_TILE - 1) / FC_GEMM_TILE), gy = (unsigned)((M + FC_GEMM_TILE - 1) / FC_GEMM_TILE);
+    void *args[] = { &A->dptr, &W->dptr, &C->dptr, &M, &N, &K, &w_stride };
+    CUresult err = fcw_cuLaunchKernel(f, gx, gy, 1, FC_GEMM_NTHREADS, 1, 1, 0, ctx->stream, args, NULL);
+    fc_ctx_leave();
+    if (err != CUDA_SUCCESS) {
+        fprintf(stderr, "[fc_cuda] gemm_nt launch failed: %d\n", err);
+        return -1;
+    }
+    return 0;
+}
+
+/* Dynamic shared bytes of fc_attn_prefill_qt: q [32][128], k [16][132], v [16][128], p [16][32], m / l / corr [32],
+ * scores [32][16]. */
+static unsigned fc_attn_prefill_qt_shared_bytes(void)
+{
+    return (unsigned)((FC_QT_HEADS * FC_QT_DIM + FC_QT_KEYS * (FC_QT_DIM + 4) + FC_QT_KEYS * FC_QT_DIM +
+                       FC_QT_KEYS * FC_QT_HEADS + 3 * FC_QT_HEADS + FC_QT_HEADS * FC_QT_KEYS) * sizeof(float));
+}
+
+int fc_attn_prefill_qt_ctx(fc_cuda_ctx *ctx, fc_buffer *q, fc_buffer *k_cache, fc_buffer *v_cache, fc_buffer *out,
+                           int n_head, int n_head_kv, int head_dim, int kv_cap, int pos0, int n, float scale)
+{
+    int G = n_head_kv > 0 ? n_head / n_head_kv : 0;
+    if (!fc_cuda_ctx_available(ctx) || !ctx->kern_attn_prefill_qt || !q || !k_cache || !v_cache || !out || n <= 0 ||
+        pos0 < 0 || head_dim != FC_QT_DIM || G < 1 || G * n_head_kv != n_head || FC_QT_HEADS % G ||
+        pos0 + n > kv_cap || q->size < (size_t)n * n_head * head_dim * 4 || out->size < q->size ||
+        k_cache->size < (size_t)n_head_kv * kv_cap * head_dim * 4 || v_cache->size < k_cache->size)
+        return -1;
+    if (fc_ctx_enter(ctx) != 0)
+        return -1;
+    int qt = FC_QT_HEADS / G;
+    unsigned gx = (unsigned)((n + qt - 1) / qt);
+    void *args[] = { &q->dptr, &k_cache->dptr, &v_cache->dptr, &out->dptr, &n, &G, &kv_cap, &pos0, &scale };
+    CUresult err = fcw_cuLaunchKernel(ctx->kern_attn_prefill_qt, gx, (unsigned)n_head_kv, 1, FC_QT_DIM, 1, 1,
+                                      fc_attn_prefill_qt_shared_bytes(), ctx->stream, args, NULL);
+    fc_ctx_leave();
+    if (err != CUDA_SUCCESS) {
+        fprintf(stderr, "[fc_cuda] attn_prefill_qt launch failed: %d\n", err);
+        return -1;
+    }
+    return 0;
+}

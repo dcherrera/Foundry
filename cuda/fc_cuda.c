@@ -485,6 +485,7 @@ struct fc_cuda_ctx {
     CUmodule   mod_voc;     /* vocoder_ops.ptx (fc_cuda_vocoder.c) */
     CUmodule   mod_rife;    /* rife_ops.ptx (fc_cuda_rife.c) */
     CUmodule   mod_rows;    /* matvec_rows.ptx (fc_cuda_rows.c) */
+    CUmodule   mod_gemm;    /* gemm_rows.ptx (fc_cuda_gemm.c) */
     CUmodule   mod_xboard;  /* xboard.ptx (fc_xboard.c) */
 
     /* Kernel function handles (resolved from this context's modules) */
@@ -492,6 +493,9 @@ struct fc_cuda_ctx {
     CUfunction kern_copy_2d;   /* optional: absent from older PTX headers */
     CUfunction kern_xchg_2d;   /* optional, as kern_copy_2d */
     CUfunction kern_widen_bf16;   /* optional, as kern_copy_2d */
+    CUfunction kern_gemm_nt_f32;      /* gemm_rows (fc_cuda_gemm.c) */
+    CUfunction kern_gemm_nt_bf16;
+    CUfunction kern_attn_prefill_qt;
     CUfunction kern_mul;
     CUfunction kern_silu;
     CUfunction kern_rms_norm;
@@ -1082,6 +1086,7 @@ static void fc_dit_audio_load_kernels(fc_cuda_ctx *ctx);   /* fc_cuda_dit_audio.
 static void fc_vocoder_load_kernels(fc_cuda_ctx *ctx);   /* fc_cuda_vocoder.c */
 static void fc_rife_load_kernels(fc_cuda_ctx *ctx);      /* fc_cuda_rife.c */
 static void fc_rows_load_kernels(fc_cuda_ctx *ctx);      /* fc_cuda_rows.c */
+static void fc_gemm_load_kernels(fc_cuda_ctx *ctx);      /* fc_cuda_gemm.c */
 static void fc_xb_load_kernels(fc_cuda_ctx *ctx);        /* fc_xboard.c */
 
 static void fc_ctx_load_kernels(fc_cuda_ctx *ctx)
@@ -1092,6 +1097,7 @@ static void fc_ctx_load_kernels(fc_cuda_ctx *ctx)
     fc_vocoder_load_kernels(ctx);
     fc_rife_load_kernels(ctx);
     fc_rows_load_kernels(ctx);
+    fc_gemm_load_kernels(ctx);
     fc_xb_load_kernels(ctx);
     {
         const char *elem_names[] = { "fc_add", "fc_mul", "fc_silu" };
@@ -1789,6 +1795,7 @@ void fc_cuda_ctx_free(fc_cuda_ctx *ctx)
     if (ctx->mod_voc  && p_cuModuleUnload) p_cuModuleUnload(ctx->mod_voc);
     if (ctx->mod_rife && p_cuModuleUnload) p_cuModuleUnload(ctx->mod_rife);
     if (ctx->mod_rows && p_cuModuleUnload) p_cuModuleUnload(ctx->mod_rows);
+    if (ctx->mod_gemm && p_cuModuleUnload) p_cuModuleUnload(ctx->mod_gemm);
     if (ctx->mod_xboard && p_cuModuleUnload) p_cuModuleUnload(ctx->mod_xboard);
 
     if (ctx->topk_scratch && p_cuMemFree)
@@ -9560,4 +9567,5 @@ int fc_qsa_attn_decode_kvt_ctx(fc_cuda_ctx *ctx, fc_buffer *q, fc_buffer *z,
 #include "cuda/fc_cuda_vocoder.c"
 #include "cuda/fc_cuda_rife.c"
 #include "cuda/fc_cuda_rows.c"
+#include "cuda/fc_cuda_gemm.c"
 #include "cuda/fc_xboard.c"
