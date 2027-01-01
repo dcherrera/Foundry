@@ -79,13 +79,13 @@ int fc_im2col_1d_cf_ctx(fc_cuda_ctx *ctx, fc_buffer *x, fc_buffer *col, const fc
         n_cols <= 0 || (long long)s->C * s->K > 65535)
         return fc_encoder_refuse("im2col_1d_cf");
     size_t x_need = ((size_t)(s->C - 1) * s->ld_x + s->T_in) * 4;
-    if (x->size < x_need || col->size < (size_t)s->C * s->K * n_cols * 4 ||
-        (long long)(t0 + n_cols - 1) * s->stride > 0x7FFFFFFFll)
+    if (x->size < x_need || col->size < (size_t)s->C * s->K * n_cols * 4 ||   /* the kernel's t in an int: */
+        (long long)(t0 + n_cols - 1) * s->stride + (long long)(s->K - 1) * s->dil > 0x7FFFFFFFll)
         return fc_encoder_refuse("im2col_1d_cf");
     int ld_x = s->ld_x, T_in = s->T_in, K = s->K, stride = s->stride, pad = s->pad, dil = s->dil;
     void *args[] = { &x->dptr, &col->dptr, &ld_x, &T_in, &K, &stride, &pad, &dil, &t0, &n_cols };
     return fc_encoder_launch(ctx, ctx->kern_da_im2col_cf, "im2col_1d_cf",
-                             (unsigned)((n_cols + FC_DA_LAUNCH_THREADS - 1) / FC_DA_LAUNCH_THREADS),
+                             (unsigned)((n_cols + 4 * FC_DA_LAUNCH_THREADS - 1) / (4 * FC_DA_LAUNCH_THREADS)),
                              (unsigned)(s->C * s->K), FC_DA_LAUNCH_THREADS, args);
 }
 

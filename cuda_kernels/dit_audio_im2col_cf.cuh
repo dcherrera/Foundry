@@ -12,20 +12,23 @@
  *   t_in = (t0 + j) * stride - pad + kk * dil, 0 outside [0, T_in). col is fc_im2col_1d's rows transposed (the same
  *   values), so the conv is fc_sgemm_nn_ctx(weight [C_out][C * K], col) written straight into a channel-first
  *   out [C_out][T] (ldc T): no transpose of x or of the output. Each col row is a shifted copy of one x row, read
- *   and written in order. grid (ceil(n_cols / FC_DA_THREADS), C * K), block FC_DA_THREADS.
+ *   and written in order, the index math in 32 bits (the launcher bounds it), a row's pointers once a thread. grid
+ *   (ceil(n_cols / (4 * FC_DA_THREADS)), C * K), block FC_DA_THREADS; each thread strides over the columns.
  */
 
 __global__ void fc_im2col_1d_cf(const float *x, float *col, int ld_x, int T_in, int K, int stride, int pad, int dil,
                                 int t0, int n_cols)
 {
-    int j = blockIdx.x * blockDim.x + threadIdx.x;
-    if (j >= n_cols)
-        return;
-    int row = blockIdx.y, c = row / K, kk = row - c * K;
+    const int row = blockIdx.y, c = row / K, kk = row - c * K;
+    const float *xr = x + (size_t)c * ld_x;
+    float *cr = col + (size_t)row * n_cols;
 #if FC_DA_RED == 7
-    long long t = (long long)(t0 + j) * stride - pad + kk;   /* red: dilation dropped */
+    const int off = kk - pad;   /* red: dilation dropped */
 #else
-    long long t = (long long)(t0 + j) * stride - pad + (long long)kk * dil;
+    const int off = kk * dil - pad;
 #endif
-    col[(size_t)row * n_cols + j] = (t >= 0 && t < T_in) ? x[(size_t)c * ld_x + t] : 0.0f;
+    for (int j = blockIdx.x * blockDim.x + threadIdx.x; j < n_cols; j += gridDim.x * blockDim.x) {
+        const int t = (t0 + j) * stride + off;   /* in int: the launcher bounds it */
+        cr[j] = (unsigned)t < (unsigned)T_in ? xr[t] : 0.0f;
+    }
 }
