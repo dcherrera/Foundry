@@ -19,8 +19,10 @@
 static void fc_gemm_load_kernels(fc_cuda_ctx *ctx)
 {
 #ifdef FC_PTX_HAVE_GEMM_ROWS
-    const char *names[] = { "fc_gemm_nt_f32", "fc_gemm_nt_bf16", "fc_attn_prefill_qt" };
-    CUfunction *funcs[] = { &ctx->kern_gemm_nt_f32, &ctx->kern_gemm_nt_bf16, &ctx->kern_attn_prefill_qt };
+    const char *names[] = { "fc_gemm_nt_f32", "fc_gemm_nt_bf16", "fc_attn_prefill_qt", "fc_gemm_nt_f32_w",
+                            "fc_gemm_nt_bf16_w" };
+    CUfunction *funcs[] = { &ctx->kern_gemm_nt_f32, &ctx->kern_gemm_nt_bf16, &ctx->kern_attn_prefill_qt,
+                            &ctx->kern_gemm_nt_f32_w, &ctx->kern_gemm_nt_bf16_w };
     int n = (int)(sizeof(funcs) / sizeof(funcs[0]));
     if (fc_load_ptx_module(FC_PTX_GEMM_ROWS, &ctx->mod_gemm, names, funcs, n) != 0) {
         fprintf(stderr, "[fc_cuda] gemm_rows PTX load failed (kernels unavailable)\n");
@@ -38,21 +40,41 @@ int fc_gemm_rows_available_ctx(fc_cuda_ctx *ctx)
            ctx->kern_attn_prefill_qt;
 }
 
+/* The wide tile (64 x 128, 8 x 8 a thread) or the small one (64 x 64, 4 x 4): the same bits (fmaf over k in order),
+ * so the pick may follow the shape. FC_GEMM_TILE=small / wide forces one (timing). */
+static int fc_gemm_wide(int M, int N, int wtype, int w_stride)
+{
+    const char *f = getenv("FC_GEMM_TILE");
+    if (f && f[0] == 's')
+        return 0;
+    (void)wtype;
+    int fits = w_stride % 16 == 0;
+    if (f && f[0] == 'w')
+        return fits;
+    return fits && M > 32 && N >= 2048;
+}
+
 int fc_gemm_nt_ctx(fc_cuda_ctx *ctx, fc_buffer *A, fc_buffer *W, fc_buffer *C, int M, int N, int K, int w_stride,
                    int wtype)
 {
-    CUfunction f = !ctx ? NULL : wtype == 1 ? ctx->kern_gemm_nt_bf16 : wtype == 0 ? ctx->kern_gemm_nt_f32 : NULL;
     size_t esize = wtype == 1 ? 2 : 4;
-    if (!fc_cuda_ctx_available(ctx) || !f || !A || !W || !C || M <= 0 || N <= 0 || K <= 0 || K % 16 || N % 4 ||
-        w_stride % 8 || (size_t)w_stride < (size_t)K * esize || (A->dptr & 15) || (C->dptr & 15) || (W->dptr & 7) ||
-        A->size < (size_t)M * K * 4 || C->size < (size_t)M * N * 4 ||
+    if (!fc_cuda_ctx_available(ctx) || (wtype != 0 && wtype != 1) || !A || !W || !C || M <= 0 || N <= 0 || K <= 0 ||
+        K % 16 || N % 4 || w_stride % 8 || (size_t)w_stride < (size_t)K * esize || (A->dptr & 15) || (C->dptr & 15) ||
+        (W->dptr & 7) || A->size < (size_t)M * K * 4 || C->size < (size_t)M * N * 4 ||
         W->size < (size_t)(N - 1) * (size_t)w_stride + (size_t)K * esize)
+        return -1;
+    int wide = fc_gemm_wide(M, N, wtype, w_stride) && !(W->dptr & 15);
+    CUfunction fw = wtype == 1 ? ctx->kern_gemm_nt_bf16_w : ctx->kern_gemm_nt_f32_w;
+    wide = wide && fw;
+    CUfunction f = wide ? fw : (wtype == 1 ? ctx->kern_gemm_nt_bf16 : ctx->kern_gemm_nt_f32);
+    if (!f)
         return -1;
     if (fc_ctx_enter(ctx) != 0)
         return -1;
-    unsigned gx = (unsigned)((N + FC_GEMM_TILE - 1) / FC_GEMM_TILE), gy = (unsigned)((M + FC_GEMM_TILE - 1) / FC_GEMM_TILE);
+    int bn = wide ? 128 : FC_GEMM_TILE, threads = wide ? 128 : FC_GEMM_NTHREADS;
+    unsigned gx = (unsigned)((N + bn - 1) / bn), gy = (unsigned)((M + FC_GEMM_TILE - 1) / FC_GEMM_TILE);
     void *args[] = { &A->dptr, &W->dptr, &C->dptr, &M, &N, &K, &w_stride };
-    CUresult err = fcw_cuLaunchKernel(f, gx, gy, 1, FC_GEMM_NTHREADS, 1, 1, 0, ctx->stream, args, NULL);
+    CUresult err = fcw_cuLaunchKernel(f, gx, gy, 1, (unsigned)threads, 1, 1, 0, ctx->stream, args, NULL);
     fc_ctx_leave();
     if (err != CUDA_SUCCESS) {
         fprintf(stderr, "[fc_cuda] gemm_nt launch failed: %d\n", err);

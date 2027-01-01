@@ -496,6 +496,8 @@ struct fc_cuda_ctx {
     CUfunction kern_gemm_nt_f32;      /* gemm_rows (fc_cuda_gemm.c) */
     CUfunction kern_gemm_nt_bf16;
     CUfunction kern_attn_prefill_qt;
+    CUfunction kern_gemm_nt_f32_w;
+    CUfunction kern_gemm_nt_bf16_w;
     CUfunction kern_mul;
     CUfunction kern_silu;
     CUfunction kern_rms_norm;

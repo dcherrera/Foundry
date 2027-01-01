@@ -26,6 +26,7 @@
  * Last line: "RESULT gate=PASS|FAIL".
  */
 #define _POSIX_C_SOURCE 200809L
+#define _DEFAULT_SOURCE
 
 #include "cuda/fc_cuda.h"
 
@@ -163,7 +164,7 @@ static void gemm_case(int M, int N, int K, int bf16)
 }
 
 /* Time the BF16 GEMM against widen + cuBLAS SGEMM at one decoder shape. */
-static void gemm_time(const char *name, int M, int N, int K)
+static void gemm_time(const char *tile, const char *name, int M, int N, int K)
 {
     size_t stride = (size_t)K * 2;
     unsigned char *wb = xmalloc((size_t)N * stride);
@@ -198,9 +199,10 @@ static void gemm_time(const char *name, int M, int N, int K)
         theirs = (now_s() - t0) * 1e3 / reps;
     }
     double tf = 2.0 * M * N * K / (ours * 1e9);
-    printf("time gemm_nt_bf16 %s M=%d: %.3f ms (%.2f TFLOPS); widen + sgemm %.3f ms\n", name, M, ours, tf, theirs);
-    printf("@assay metric step=0 gemm_bf16_%s_m%d_ms=%.3f\n", name, M, ours);
-    printf("@assay metric step=0 gemm_bf16_%s_m%d_tflops=%.3f\n", name, M, tf);
+    printf("time gemm_nt_bf16 %s %s M=%d: %.3f ms (%.2f TFLOPS); widen + sgemm %.3f ms\n", tile, name, M, ours, tf,
+           theirs);
+    printf("@assay metric step=0 gemm_bf16_%s_%s_m%d_ms=%.3f\n", tile, name, M, ours);
+    printf("@assay metric step=0 gemm_bf16_%s_%s_m%d_tflops=%.3f\n", tile, name, M, tf);
     printf("@assay metric step=0 widen_sgemm_%s_m%d_ms=%.3f\n", name, M, theirs);
     fc_buffer_free(ba), fc_buffer_free(bw), fc_buffer_free(bc), fc_buffer_free(wf);
     free(wb), free(a);
@@ -374,24 +376,38 @@ int main(int argc, char **argv)
         return 1;
     }
     const int Ms[6] = { 1, 7, 64, 65, 190, 300 };
-    for (int i = 0; i < 6; i++) {
-        gemm_case(Ms[i], 2048, 2048, 1);
-        gemm_case(Ms[i], 68, 48, i % 2);   /* N and K past one tile, N not a multiple of 64 */
+    const char *tiles[2] = { "small", "wide" };
+    for (int t = 0; t < 2; t++) {
+        setenv("FC_GEMM_TILE", tiles[t], 1);
+        printf("tile %s\n", tiles[t]);
+        for (int i = 0; i < 6; i++) {
+            gemm_case(Ms[i], 2048, 2048, 1);
+            gemm_case(Ms[i], 68, 48, i % 2);   /* N and K past one tile, N not a multiple of 64 */
+        }
+        gemm_case(190, 6144, 2048, 1);
+        gemm_case(190, 2048, 6144, 1);
+        gemm_case(65, 1024, 2048, 0);
     }
-    gemm_case(190, 6144, 2048, 1);
-    gemm_case(190, 2048, 6144, 1);
-    gemm_case(65, 1024, 2048, 0);
+    unsetenv("FC_GEMM_TILE");
     nx_case();
     attn_case(0, 37, 16, 0);
     attn_case(5, 70, 33, 0);
     attn_case(700, 190, 101, !quick);
     if (!quick) {
-        const int Mt[5] = { 16, 32, 128, 256, 512 };
-        for (int i = 0; i < 5; i++) {
-            gemm_time("q", Mt[i], 2048, 2048);
-            gemm_time("kv", Mt[i], 1024, 2048);
-            gemm_time("gate", Mt[i], 6144, 2048);
-            gemm_time("down", Mt[i], 2048, 6144);
+        const int Mt[6] = { 16, 32, 64, 128, 256, 512 };
+        const char *tt[3] = { "small", "wide", "auto" };
+        for (int t = 0; t < 3; t++) {
+            if (t < 2)
+                setenv("FC_GEMM_TILE", tt[t], 1);
+            else
+                unsetenv("FC_GEMM_TILE");
+            printf("tile %s\n", tt[t]);
+            for (int i = 0; i < 6; i++) {
+                gemm_time(tt[t], "q", Mt[i], 2048, 2048);
+                gemm_time(tt[t], "kv", Mt[i], 1024, 2048);
+                gemm_time(tt[t], "gate", Mt[i], 6144, 2048);
+                gemm_time(tt[t], "down", Mt[i], 2048, 6144);
+            }
         }
         attn_case(100, 94, 50, 1);
     }
