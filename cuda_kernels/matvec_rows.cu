@@ -2,7 +2,8 @@
 /* Copyright (C) 2026 David (Corey) Herrera */
 /**
  * @file   matvec_rows.cu
- * @brief  sm_37 dense F32/F16/BF16 matvecs with one warp per row: fc_matvec_{f32,f16,bf16}_wr.
+ * @brief  sm_37 dense F32/F16/BF16 matvecs with one warp per row: fc_matvec_{f32,f16,bf16}_wr, and the tree kernels
+ *         fc_matvec_{f32,f16,bf16}_wt{,_nx2,_nx,_nx8} that give the block-per-row kernels' bits.
  *
  * @status complete
  * @issues None
@@ -18,10 +19,20 @@
  * The host launcher (fc_cuda_rows.c) only launches when the row is a whole number of 16-byte groups,
  * the row stride is a multiple of 16 bytes and w and x are 16-byte aligned.
  *
- * FC_ROWS_RED (build flag, gate only): 1 = the last shuffle step skipped.
+ * The tree kernels (_wt): the block-per-row kernels' arithmetic (matvec_kquants.cu fc_dense_body, 256 threads),
+ * one warp a row. There, thread t sums columns t, t + 256, ... in order with one fmaf each from 0.0f, and the 256
+ * partials halve in shared: s[t] += s[t + h] for h = 128, 64, ..., 1. Here lane l holds the partials 8l .. 8l + 7
+ * (one 16-byte load a lane per 256 columns) with the same fmaf chains, and runs the same halving: h = 128 .. 8 are
+ * shuffles down by h / 8 lanes (the partner is the same slot of that lane), h = 4, 2, 1 are in the lane. Every
+ * addition is the block kernel's, so every output is its bits, for 1 to 8 columns of x (each column alone). The
+ * host launcher takes them only when cols is a multiple of 256 (the block kernel's thread count).
+ *
+ * FC_ROWS_RED (build flag, gate only): 1 = the last shuffle step skipped; 2 = the tree kernels skip the h = 16
+ * step.
  */
 
 #define FC_ROWS_WARPS 8   /* rows a 256-thread block */
+#define FC_WT_THREADS 256 /* the block-per-row kernels' thread count: the tree the _wt kernels follow */
 
 #define FC_ROWS_F32 0
 #define FC_ROWS_F16 1
@@ -111,3 +122,121 @@ extern "C" __global__ void fc_matvec_bf16_wr(const unsigned char *w, const float
 {
     fc_rows_body<FC_ROWS_BF16>(w, x, out, rows, cols, row_stride);
 }
+
+/* ---- The tree kernels (the file comment): the block-per-row kernels' bits, one warp a row ---- */
+
+/* Eight values of w from a 16-byte group at elements e .. e + 7 (F32: two groups). */
+template <int WTYPE>
+__device__ __forceinline__ void fc_wt_load8(const unsigned char *wrow, int e, float *v)
+{
+    if (WTYPE == FC_ROWS_F32) {
+        const uint4 a = *(const uint4 *)(wrow + (size_t)e * 4), b = *(const uint4 *)(wrow + (size_t)e * 4 + 16);
+        v[0] = __uint_as_float(a.x);
+        v[1] = __uint_as_float(a.y);
+        v[2] = __uint_as_float(a.z);
+        v[3] = __uint_as_float(a.w);
+        v[4] = __uint_as_float(b.x);
+        v[5] = __uint_as_float(b.y);
+        v[6] = __uint_as_float(b.z);
+        v[7] = __uint_as_float(b.w);
+        return;
+    }
+    const uint4 r = *(const uint4 *)(wrow + (size_t)e * 2);
+    float2 q = fc_rows_pair<WTYPE>(r.x);
+    v[0] = q.x; v[1] = q.y;
+    q = fc_rows_pair<WTYPE>(r.y);
+    v[2] = q.x; v[3] = q.y;
+    q = fc_rows_pair<WTYPE>(r.z);
+    v[4] = q.x; v[5] = q.y;
+    q = fc_rows_pair<WTYPE>(r.w);
+    v[6] = q.x; v[7] = q.y;
+}
+
+template <int WTYPE, int NC>
+__device__ __forceinline__ void fc_wt_body(const unsigned char *w, const float *x, float *out, int rows, int cols,
+                                           int row_stride, int col0, int nc)
+{
+    const int lane = threadIdx.x & 31;
+    const int row = blockIdx.x * FC_ROWS_WARPS + (threadIdx.x >> 5);
+    if (row >= rows)   /* a whole warp leaves together: the shuffles below see all 32 lanes */
+        return;
+    const unsigned char *wrow = w + (size_t)row * (size_t)row_stride;
+    float p[NC][8];
+#pragma unroll
+    for (int c = 0; c < NC; c++)
+#pragma unroll
+        for (int k = 0; k < 8; k++)
+            p[c][k] = 0.0f;
+#pragma unroll 2
+    for (int e = lane * 8; e < cols; e += FC_WT_THREADS) {   /* partial 8l + k takes column e + k */
+        float v[8];
+        fc_wt_load8<WTYPE>(wrow, e, v);
+#pragma unroll
+        for (int c = 0; c < NC; c++) {
+            if (c < nc) {
+                const float4 *xc = (const float4 *)(x + (size_t)(col0 + c) * cols + e);
+                const float4 a = __ldg(xc), b = __ldg(xc + 1);
+                p[c][0] = __fmaf_rn(v[0], a.x, p[c][0]);
+                p[c][1] = __fmaf_rn(v[1], a.y, p[c][1]);
+                p[c][2] = __fmaf_rn(v[2], a.z, p[c][2]);
+                p[c][3] = __fmaf_rn(v[3], a.w, p[c][3]);
+                p[c][4] = __fmaf_rn(v[4], b.x, p[c][4]);
+                p[c][5] = __fmaf_rn(v[5], b.y, p[c][5]);
+                p[c][6] = __fmaf_rn(v[6], b.z, p[c][6]);
+                p[c][7] = __fmaf_rn(v[7], b.w, p[c][7]);
+            }
+        }
+    }
+    /* h = 128, 64, 32, 16, 8: partial t (lane t / 8, slot t % 8) += partial t + h (lane + h / 8, the same slot) */
+#pragma unroll
+    for (int d = 16; d > 0; d >>= 1) {
+#if defined(FC_ROWS_RED) && FC_ROWS_RED == 2
+        if (d == 2)
+            continue;
+#endif
+#pragma unroll
+        for (int c = 0; c < NC; c++)
+#pragma unroll
+            for (int k = 0; k < 8; k++) {
+                const float o = __shfl_down_sync(0xffffffffu, p[c][k], d);
+                if (lane < d)
+                    p[c][k] = __fadd_rn(p[c][k], o);
+            }
+    }
+    if (lane != 0)
+        return;
+#pragma unroll
+    for (int c = 0; c < NC; c++) {   /* h = 4, 2, 1 in lane 0 */
+        if (c >= nc)
+            continue;
+#pragma unroll
+        for (int k = 0; k < 4; k++)
+            p[c][k] = __fadd_rn(p[c][k], p[c][k + 4]);
+        p[c][0] = __fadd_rn(p[c][0], p[c][2]);
+        p[c][1] = __fadd_rn(p[c][1], p[c][3]);
+        out[(size_t)(col0 + c) * rows + row] = __fadd_rn(p[c][0], p[c][1]);
+    }
+}
+
+#define FC_WT_KERNELS(TYPE, WTYPE)                                                                            \
+    extern "C" __global__ void fc_matvec_##TYPE##_wt(const unsigned char *w, const float *x, float *out,      \
+                                                     int rows, int cols, int row_stride)                      \
+    {                                                                                                         \
+        fc_wt_body<WTYPE, 1>(w, x, out, rows, cols, row_stride, 0, 1);                                        \
+    }                                                                                                         \
+    FC_WT_NX(TYPE, WTYPE, _nx2, 2)                                                                            \
+    FC_WT_NX(TYPE, WTYPE, _nx, 4)                                                                             \
+    FC_WT_NX(TYPE, WTYPE, _nx8, 8)
+
+#define FC_WT_NX(TYPE, WTYPE, SUFFIX, NC)                                                                     \
+    extern "C" __global__ void fc_matvec_##TYPE##_wt##SUFFIX(const unsigned char *w, const float *x,          \
+                                                             float *out, int rows, int cols, int row_stride,  \
+                                                             int n)                                           \
+    {                                                                                                         \
+        const int col0 = (NC) * blockIdx.y;                                                                  \
+        fc_wt_body<WTYPE, NC>(w, x, out, rows, cols, row_stride, col0, min((NC), n - col0));                  \
+    }
+
+FC_WT_KERNELS(f32, FC_ROWS_F32)
+FC_WT_KERNELS(f16, FC_ROWS_F16)
+FC_WT_KERNELS(bf16, FC_ROWS_BF16)

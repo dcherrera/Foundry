@@ -755,6 +755,10 @@ struct fc_cuda_ctx {
     CUfunction kern_rife_from_rgb8, kern_rife_to_rgb8;
     /* Warp-per-row dense matvecs (matvec_rows.ptx, fc_cuda_rows.c); NULL on an older PTX header. */
     CUfunction kern_matvec_f32_wr, kern_matvec_f16_wr, kern_matvec_bf16_wr;
+    /* The tree kernels of the same module: [f32, f16, bf16][1 column, nx2, nx, nx8]; wt_off: the block-per-row
+     * kernels instead (fc_matvec_tree_set_ctx, FC_MATVEC_TREE=0). */
+    CUfunction kern_matvec_wt[3][4];
+    int wt_off;
     /* Cross-board row gathers (xboard.ptx, fc_xboard.c); NULL on an older PTX header. */
     CUfunction kern_xb_gather;
 
@@ -1089,6 +1093,8 @@ static void fc_dit_audio_load_kernels(fc_cuda_ctx *ctx);   /* fc_cuda_dit_audio.
 static void fc_vocoder_load_kernels(fc_cuda_ctx *ctx);   /* fc_cuda_vocoder.c */
 static void fc_rife_load_kernels(fc_cuda_ctx *ctx);      /* fc_cuda_rife.c */
 static void fc_rows_load_kernels(fc_cuda_ctx *ctx);      /* fc_cuda_rows.c */
+static int fc_wt_launch(fc_cuda_ctx *ctx, int type, fc_buffer *w, fc_buffer *x, fc_buffer *out, int rows,
+                        int cols, int row_stride, int n);   /* fc_cuda_rows.c */
 static void fc_gemm_load_kernels(fc_cuda_ctx *ctx);      /* fc_cuda_gemm.c */
 static void fc_xb_load_kernels(fc_cuda_ctx *ctx);        /* fc_xboard.c */
 
@@ -3583,6 +3589,9 @@ void fc_matvec_f32_ctx(fc_cuda_ctx *ctx, fc_buffer *w, fc_buffer *x,
     if (!fc_cuda_ctx_available(ctx) || !ctx->kern_matvec_f32 || !w || !x || !out)
         return;
 
+    if (fc_wt_launch(ctx, 0, w, x, out, rows, cols, row_stride, 1) == 0)   /* the same bits, one warp a row */
+        return;
+
     int threads = 256;
     unsigned int shared_bytes = (unsigned int)(threads * sizeof(float));
 
@@ -3613,6 +3622,9 @@ void fc_matvec_f16_ctx(fc_cuda_ctx *ctx, fc_buffer *w, fc_buffer *x,
                        fc_buffer *out, int rows, int cols, int row_stride)
 {
     if (!fc_cuda_ctx_available(ctx) || !ctx->kern_matvec_f16 || !w || !x || !out)
+        return;
+
+    if (fc_wt_launch(ctx, 1, w, x, out, rows, cols, row_stride, 1) == 0)   /* the same bits, one warp a row */
         return;
 
     int threads = 256;
@@ -3647,6 +3659,9 @@ void fc_matvec_bf16_ctx(fc_cuda_ctx *ctx, fc_buffer *w, fc_buffer *x,
 {
     if (!fc_cuda_ctx_available(ctx) || !ctx->kern_matvec_bf16 ||
         !w || !x || !out)
+        return;
+
+    if (fc_wt_launch(ctx, 2, w, x, out, rows, cols, row_stride, 1) == 0)   /* the same bits, one warp a row */
         return;
 
     int threads = 256;
@@ -4092,6 +4107,9 @@ void fc_matvec_f32_nx_ctx(fc_cuda_ctx *ctx, fc_buffer *w, fc_buffer *x,
         return;
     }
 
+    if (fc_wt_launch(ctx, 0, w, x, out, rows, cols, row_stride, n) == 0)   /* the same bits, one warp a row */
+        return;
+
     int tile = fc_nx_tile_cols(n, ctx->kern_matvec_f32_nx8,
                                ctx->kern_matvec_f32_nx2);
     CUfunction kern = (tile == FC_NX8_COLS_HOST) ? ctx->kern_matvec_f32_nx8
@@ -4135,6 +4153,9 @@ void fc_matvec_f16_nx_ctx(fc_cuda_ctx *ctx, fc_buffer *w, fc_buffer *x,
         return;
     }
 
+    if (fc_wt_launch(ctx, 1, w, x, out, rows, cols, row_stride, n) == 0)   /* the same bits, one warp a row */
+        return;
+
     int tile = fc_nx_tile_cols(n, ctx->kern_matvec_f16_nx8,
                                ctx->kern_matvec_f16_nx2);
     CUfunction kern = (tile == FC_NX8_COLS_HOST) ? ctx->kern_matvec_f16_nx8
@@ -4177,6 +4198,9 @@ void fc_matvec_bf16_nx_ctx(fc_cuda_ctx *ctx, fc_buffer *w, fc_buffer *x,
         fc_matvec_bf16_ctx(ctx, w, x, out, rows, cols, row_stride);
         return;
     }
+
+    if (fc_wt_launch(ctx, 2, w, x, out, rows, cols, row_stride, n) == 0)   /* the same bits, one warp a row */
+        return;
 
     int tile = fc_nx_tile_cols(n, ctx->kern_matvec_bf16_nx8,
                                ctx->kern_matvec_bf16_nx2);
