@@ -51,7 +51,7 @@ static int fc_gemm_wide(int M, int N, int wtype, int w_stride)
     int fits = w_stride % 16 == 0;
     if (f && f[0] == 'w')
         return fits;
-    return fits && M > 32 && N >= 2048;
+    return fits && ((N >= 6144 && M > 32) || (N >= 2048 && M > 160));   /* the faster one at the measured shapes */
 }
 
 int fc_gemm_nt_ctx(fc_cuda_ctx *ctx, fc_buffer *A, fc_buffer *W, fc_buffer *C, int M, int N, int K, int w_stride,
