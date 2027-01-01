@@ -29,6 +29,21 @@ static void fc_gemm_load_kernels(fc_cuda_ctx *ctx)
         for (int i = 0; i < n; i++)
             *funcs[i] = NULL;
     }
+    /* The big tile: an older header's module has none (the other tiles stay). */
+    if (ctx->mod_gemm && (p_cuModuleGetFunction(&ctx->kern_gemm_nt_f32_b, ctx->mod_gemm, "fc_gemm_nt_f32_b") !=
+                              CUDA_SUCCESS ||
+                          p_cuModuleGetFunction(&ctx->kern_gemm_nt_bf16_b, ctx->mod_gemm, "fc_gemm_nt_bf16_b") !=
+                              CUDA_SUCCESS))
+        ctx->kern_gemm_nt_f32_b = ctx->kern_gemm_nt_bf16_b = NULL;
+    /* Eight-byte shared banks for the GEMM kernels (their float4 shared reads; the same bits): FC_GEMM_BANKS=4
+     * keeps the driver default. */
+    const char *banks = getenv("FC_GEMM_BANKS");
+    CUfunction gemms[] = { ctx->kern_gemm_nt_f32, ctx->kern_gemm_nt_bf16, ctx->kern_gemm_nt_f32_w,
+                           ctx->kern_gemm_nt_bf16_w, ctx->kern_gemm_nt_f32_b, ctx->kern_gemm_nt_bf16_b };
+    for (size_t i = 0; p_cuFuncSetSharedMemConfig && !(banks && banks[0] == '4') && i < sizeof gemms / sizeof gemms[0];
+         i++)
+        if (gemms[i])
+            p_cuFuncSetSharedMemConfig(gemms[i], 2);
 #else
     (void)ctx;
 #endif
@@ -40,8 +55,9 @@ int fc_gemm_rows_available_ctx(fc_cuda_ctx *ctx)
            ctx->kern_attn_prefill_qt;
 }
 
-/* The wide tile (64 x 128, 8 x 8 a thread) or the small one (64 x 64, 4 x 4): the same bits (fmaf over k in order),
- * so the pick may follow the shape. FC_GEMM_TILE=small / wide forces one (timing). */
+/* The big tile (128 x 128), the wide one (64 x 128, 8 x 8 a thread) or the small one (64 x 64, 4 x 4): 2, 1 or 0,
+ * the same bits (fmaf over k in order), so the pick may follow the shape. FC_GEMM_TILE=small / wide / big forces
+ * one (timing). */
 static int fc_gemm_wide(int M, int N, int wtype, int w_stride)
 {
     const char *f = getenv("FC_GEMM_TILE");
@@ -49,8 +65,10 @@ static int fc_gemm_wide(int M, int N, int wtype, int w_stride)
         return 0;
     (void)wtype;
     int fits = w_stride % 16 == 0;
-    if (f && f[0] == 'w')
-        return fits;
+    if (f && (f[0] == 'w' || f[0] == 'b'))
+        return fits ? (f[0] == 'b' ? 2 : 1) : 0;
+    if (fits && M >= 384)   /* stacked rounds: the big tile (bench_gemm_tiles: 512 rows) */
+        return 2;
     return fits && ((N >= 6144 && M > 32) || (N >= 2048 && M > 160));   /* the faster one at the measured shapes */
 }
 
@@ -63,16 +81,21 @@ int fc_gemm_nt_ctx(fc_cuda_ctx *ctx, fc_buffer *A, fc_buffer *W, fc_buffer *C, i
         (W->dptr & 7) || A->size < (size_t)M * K * 4 || C->size < (size_t)M * N * 4 ||
         W->size < (size_t)(N - 1) * (size_t)w_stride + (size_t)K * esize)
         return -1;
-    int wide = fc_gemm_wide(M, N, wtype, w_stride) && !(W->dptr & 15);
+    int wide = W->dptr & 15 ? 0 : fc_gemm_wide(M, N, wtype, w_stride);
+    CUfunction fb = wtype == 1 ? ctx->kern_gemm_nt_bf16_b : ctx->kern_gemm_nt_f32_b;
     CUfunction fw = wtype == 1 ? ctx->kern_gemm_nt_bf16_w : ctx->kern_gemm_nt_f32_w;
-    wide = wide && fw;
-    CUfunction f = wide ? fw : (wtype == 1 ? ctx->kern_gemm_nt_bf16 : ctx->kern_gemm_nt_f32);
+    if (wide == 2 && !fb)
+        wide = 1;
+    if (wide == 1 && !fw)
+        wide = 0;
+    CUfunction f = wide == 2 ? fb : wide ? fw : (wtype == 1 ? ctx->kern_gemm_nt_bf16 : ctx->kern_gemm_nt_f32);
     if (!f)
         return -1;
     if (fc_ctx_enter(ctx) != 0)
         return -1;
-    int bn = wide ? 128 : FC_GEMM_TILE, threads = wide ? 128 : FC_GEMM_NTHREADS;
-    unsigned gx = (unsigned)((N + bn - 1) / bn), gy = (unsigned)((M + FC_GEMM_TILE - 1) / FC_GEMM_TILE);
+    int bm = wide == 2 ? 128 : FC_GEMM_TILE, bn = wide ? 128 : FC_GEMM_TILE;
+    int threads = wide == 2 ? 256 : wide ? 128 : FC_GEMM_NTHREADS;
+    unsigned gx = (unsigned)((N + bn - 1) / bn), gy = (unsigned)((M + bm - 1) / bm);
     void *args[] = { &A->dptr, &W->dptr, &C->dptr, &M, &N, &K, &w_stride };
     CUresult err = fcw_cuLaunchKernel(f, gx, gy, 1, (unsigned)threads, 1, 1, 0, ctx->stream, args, NULL);
     fc_ctx_leave();
