@@ -5,7 +5,9 @@
  *
  * GEMM (fc_gemm_nt_ctx, F32 and BF16 weights): sampled entries of every case equal the C reference (fmaf over k in
  * order from 0) bit for bit, at M = 1, 7, 64, 65, 190, 300 and edge N; and each sampled row of a big launch equals
- * the same row run alone (M = 1) and at another place of another launch, bit for bit. Timed at the Qwen3-1.7B
+ * the same row run alone (M = 1) and at another place of another launch, bit for bit. The tail tile (the last
+ * M % 64 <= 32 rows in 16-row tiles): M = 96, 97, 135, 150 against the reference, and a whole 135-row output equal
+ * with the tail on and off (FC_GEMM_TAIL=0); timed on and off at M = 135, 150, 196. Timed at the Qwen3-1.7B
  * decoder's shapes (q 2048x2048, kv 1024x2048, gate/up 6144x2048, down 2048x6144) against fc_widen_bf16 + cuBLAS
  * SGEMM (the path it replaces), as @assay metric lines (ms, TFLOPS).
  *
@@ -161,6 +163,38 @@ static void gemm_case(int M, int N, int K, int bf16)
     g_fail += !ok;
     fc_buffer_free(ba), fc_buffer_free(bw), fc_buffer_free(bc), fc_buffer_free(b1), fc_buffer_free(c1);
     free(a), free(wf), free(c), free(wb), free(one);
+}
+
+/* A whole M-row BF16 output with the tail tile on and off (FC_GEMM_TAIL=0): the same bits. */
+static void tail_same(int M, int N, int K)
+{
+    size_t stride = (size_t)K * 2, nc = (size_t)M * N;
+    float *a = xmalloc((size_t)M * K * 4), *c0 = xmalloc(nc * 4), *c1 = xmalloc(nc * 4);
+    unsigned char *wb = xmalloc((size_t)N * stride);
+    for (size_t i = 0; i < (size_t)M * K; i++)
+        a[i] = frand(-2, 2);
+    for (size_t i = 0; i < (size_t)N * K; i++) {
+        uint16_t h = (uint16_t)(0x3c00 + (rnd32() & 0x7ff) + ((rnd32() & 1) << 15));
+        memcpy(wb + i * 2, &h, 2);
+    }
+    fc_buffer *ba = up(a, (size_t)M * K * 4), *bw = up(wb, (size_t)N * stride), *bc = up(NULL, nc * 4);
+    int rc = fc_gemm_nt_ctx(g_ctx, ba, bw, bc, M, N, K, (int)stride, 1);
+    fc_sync_ctx(g_ctx);
+    fc_buffer_to_cpu_n(bc, c0, nc * 4);
+    setenv("FC_GEMM_TAIL", "0", 1);
+    rc |= fc_gemm_nt_ctx(g_ctx, ba, bw, bc, M, N, K, (int)stride, 1);
+    unsetenv("FC_GEMM_TAIL");
+    fc_sync_ctx(g_ctx);
+    fc_buffer_to_cpu_n(bc, c1, nc * 4);
+    size_t bad = 0;
+    for (size_t i = 0; i < nc; i++)
+        bad += !same(c0[i], c1[i]);
+    int ok = rc == 0 && bad == 0;
+    printf("%s gemm_nt bf16 M=%d N=%d K=%d tail on vs off: %zu of %zu differ\n", ok ? "ok  " : "FAIL", M, N, K, bad,
+           nc);
+    g_fail += !ok;
+    fc_buffer_free(ba), fc_buffer_free(bw), fc_buffer_free(bc);
+    free(a), free(c0), free(c1), free(wb);
 }
 
 /* Time the BF16 GEMM against widen + cuBLAS SGEMM at one decoder shape. */
@@ -389,6 +423,12 @@ int main(int argc, char **argv)
         gemm_case(65, 1024, 2048, 0);
     }
     unsetenv("FC_GEMM_TILE");
+    const int Mtail[4] = { 96, 97, 135, 150 };
+    for (int i = 0; i < 4; i++) {
+        gemm_case(Mtail[i], 2048, 2048, 1);
+        gemm_case(Mtail[i], 68, 48, i % 2);
+    }
+    tail_same(135, 2048, 2048);
     nx_case();
     attn_case(0, 37, 16, 0);
     attn_case(5, 70, 33, 0);
@@ -410,6 +450,19 @@ int main(int argc, char **argv)
             }
         }
         attn_case(100, 94, 50, 1);
+        const int Mtt[3] = { 135, 150, 196 };
+        const char *tail[2] = { "tail", "notail" };
+        for (int t = 0; t < 2; t++) {
+            if (t == 1)
+                setenv("FC_GEMM_TAIL", "0", 1);
+            for (int i = 0; i < 3; i++) {
+                gemm_time(tail[t], "q", Mtt[i], 2048, 2048);
+                gemm_time(tail[t], "kv", Mtt[i], 1024, 2048);
+                gemm_time(tail[t], "gate", Mtt[i], 6144, 2048);
+                gemm_time(tail[t], "down", Mtt[i], 2048, 6144);
+            }
+            unsetenv("FC_GEMM_TAIL");
+        }
     }
     fc_cuda_ctx_free(g_ctx);
     printf("RESULT gate=%s\n", g_fail ? "FAIL" : "PASS");

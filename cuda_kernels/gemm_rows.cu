@@ -25,6 +25,10 @@
  * A tile wholly past a query's position leaves its m, l and acc as they were (corr = 1, p = 0), so every query
  * gets the bits of a launch that held it alone.
  *
+ * The tail tile (fc_gemm_nt_*_t): 16 x 64 outputs a 64-thread block, 4 x 4 a thread, K in steps of 16, the same
+ * rounding order, for the last M % 64 rows of a launch (the host runs the whole 64-row tiles, then these), so a
+ * 135-row chunk costs 2 tiles and a tail instead of 3 tiles.
+ *
  * FC_GEMM_RED (build flag, gate only): 1 = the GEMM drops the last k step of every tile; 2 = the attention's
  * causal bound one key short.
  */
@@ -265,6 +269,126 @@ extern "C" __global__ void __launch_bounds__(FC_GW_THREADS)
 fc_gemm_nt_bf16_w(const float *A, const unsigned char *W, float *C, int M, int N, int K, int w_stride)
 {
     fc_gw_body<FC_GEMM_BF16>(A, W, C, M, N, K, w_stride);
+}
+
+/* ---- The tail tile: 16 x 64 outputs a 64-thread block, 4 x 4 a thread, K in steps of 16 ---- */
+
+#define FC_GT_BM 16
+#define FC_GT_BN 64
+#define FC_GT_BK 16
+#define FC_GT_THREADS 64
+
+/* Thread t's tile load: A row t / 4, k (t % 4) * 4 .. + 3; W row t, k 0 .. 15. */
+template <int WTYPE>
+__device__ __forceinline__ void fc_gt_load(const float *A, const unsigned char *W, int M, int N, int K, int w_stride,
+                                           int m0, int n0, int k0, float4 *ra, float4 *rw)
+{
+    const int t = threadIdx.x, m = m0 + (t >> 2), n = n0 + t, ka = k0 + ((t & 3) << 2);
+    const float4 z = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    *ra = m < M ? *(const float4 *)(A + (size_t)m * K + ka) : z;
+    if (n >= N) {
+        rw[0] = rw[1] = rw[2] = rw[3] = z;
+    } else if (WTYPE == FC_GEMM_BF16) {
+        const uint2 *w2 = (const uint2 *)(W + (size_t)n * w_stride + (size_t)k0 * 2);
+#pragma unroll
+        for (int i = 0; i < 4; i++) {
+            const uint2 u = w2[i];
+            rw[i] = make_float4(__uint_as_float(u.x << 16), __uint_as_float(u.x & 0xffff0000u),
+                                __uint_as_float(u.y << 16), __uint_as_float(u.y & 0xffff0000u));
+        }
+    } else {
+        const float4 *w4 = (const float4 *)(W + (size_t)n * w_stride + (size_t)k0 * 4);
+#pragma unroll
+        for (int i = 0; i < 4; i++)
+            rw[i] = w4[i];
+    }
+}
+
+__device__ __forceinline__ void fc_gt_store(float (*As)[FC_GT_BM + 4], float (*Ws)[FC_GT_BN + 4], float4 ra,
+                                            const float4 *rw)
+{
+    const int t = threadIdx.x, r = t >> 2, ka = (t & 3) << 2;
+    As[ka][r] = ra.x;
+    As[ka + 1][r] = ra.y;
+    As[ka + 2][r] = ra.z;
+    As[ka + 3][r] = ra.w;
+#pragma unroll
+    for (int i = 0; i < 4; i++) {
+        Ws[4 * i][t] = rw[i].x;
+        Ws[4 * i + 1][t] = rw[i].y;
+        Ws[4 * i + 2][t] = rw[i].z;
+        Ws[4 * i + 3][t] = rw[i].w;
+    }
+}
+
+/* Rows ty * 4 + {0..3}, columns tx * 4 + {0..3}: each output fmaf over k in order from 0, as fc_gemm_body. */
+template <int WTYPE>
+__device__ __forceinline__ void fc_gt_body(const float *A, const unsigned char *W, float *C, int M, int N, int K,
+                                           int w_stride)
+{
+    __shared__ __align__(16) float As[2][FC_GT_BK][FC_GT_BM + 4];
+    __shared__ __align__(16) float Ws[2][FC_GT_BK][FC_GT_BN + 4];
+    const int m0 = blockIdx.y * FC_GT_BM, n0 = blockIdx.x * FC_GT_BN;
+    const int tx = threadIdx.x & 15, ty = threadIdx.x >> 4;
+    float acc[4][4];
+#pragma unroll
+    for (int i = 0; i < 4; i++)
+#pragma unroll
+        for (int j = 0; j < 4; j++)
+            acc[i][j] = 0.0f;
+    float4 ra, rw[4];
+    fc_gt_load<WTYPE>(A, W, M, N, K, w_stride, m0, n0, 0, &ra, rw);
+    fc_gt_store(As[0], Ws[0], ra, rw);
+    __syncthreads();
+    int buf = 0;
+    for (int k0 = 0; k0 < K; k0 += FC_GT_BK) {
+        const int more = k0 + FC_GT_BK < K;
+        if (more)
+            fc_gt_load<WTYPE>(A, W, M, N, K, w_stride, m0, n0, k0 + FC_GT_BK, &ra, rw);
+#if defined(FC_GEMM_RED) && FC_GEMM_RED == 1
+        const int kend = FC_GT_BK - 1;
+#else
+        const int kend = FC_GT_BK;
+#endif
+#pragma unroll
+        for (int k = 0; k < kend; k++) {
+            const float4 a = *(const float4 *)&As[buf][k][ty << 2];
+            const float4 w = *(const float4 *)&Ws[buf][k][tx << 2];
+            const float av[4] = { a.x, a.y, a.z, a.w }, wv[4] = { w.x, w.y, w.z, w.w };
+#pragma unroll
+            for (int i = 0; i < 4; i++)
+#pragma unroll
+                for (int j = 0; j < 4; j++)
+                    acc[i][j] = fmaf(av[i], wv[j], acc[i][j]);
+        }
+        if (more) {
+            fc_gt_store(As[buf ^ 1], Ws[buf ^ 1], ra, rw);
+            __syncthreads();
+            buf ^= 1;
+        }
+    }
+    const int n = n0 + (tx << 2);
+    if (n >= N)
+        return;
+#pragma unroll
+    for (int i = 0; i < 4; i++) {
+        const int m = m0 + (ty << 2) + i;
+        if (m < M)
+            *(float4 *)(C + (size_t)m * N + n) = make_float4(acc[i][0], acc[i][1], acc[i][2], acc[i][3]);
+    }
+}
+
+/* grid (ceil(N / 64), ceil(M / 16)), block 64; K % 16 == 0, BF16 rows 8-byte aligned */
+extern "C" __global__ void __launch_bounds__(FC_GT_THREADS)
+fc_gemm_nt_f32_t(const float *A, const unsigned char *W, float *C, int M, int N, int K, int w_stride)
+{
+    fc_gt_body<FC_GEMM_F32>(A, W, C, M, N, K, w_stride);
+}
+
+extern "C" __global__ void __launch_bounds__(FC_GT_THREADS)
+fc_gemm_nt_bf16_t(const float *A, const unsigned char *W, float *C, int M, int N, int K, int w_stride)
+{
+    fc_gt_body<FC_GEMM_BF16>(A, W, C, M, N, K, w_stride);
 }
 
 /* ---- Causal flash prefill, QT query rows a block ---- */

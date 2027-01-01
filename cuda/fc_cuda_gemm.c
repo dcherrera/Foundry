@@ -20,9 +20,10 @@ static void fc_gemm_load_kernels(fc_cuda_ctx *ctx)
 {
 #ifdef FC_PTX_HAVE_GEMM_ROWS
     const char *names[] = { "fc_gemm_nt_f32", "fc_gemm_nt_bf16", "fc_attn_prefill_qt", "fc_gemm_nt_f32_w",
-                            "fc_gemm_nt_bf16_w" };
+                            "fc_gemm_nt_bf16_w", "fc_gemm_nt_f32_t", "fc_gemm_nt_bf16_t" };
     CUfunction *funcs[] = { &ctx->kern_gemm_nt_f32, &ctx->kern_gemm_nt_bf16, &ctx->kern_attn_prefill_qt,
-                            &ctx->kern_gemm_nt_f32_w, &ctx->kern_gemm_nt_bf16_w };
+                            &ctx->kern_gemm_nt_f32_w, &ctx->kern_gemm_nt_bf16_w, &ctx->kern_gemm_nt_f32_t,
+                            &ctx->kern_gemm_nt_bf16_t };
     int n = (int)(sizeof(funcs) / sizeof(funcs[0]));
     if (fc_load_ptx_module(FC_PTX_GEMM_ROWS, &ctx->mod_gemm, names, funcs, n) != 0) {
         fprintf(stderr, "[fc_cuda] gemm_rows PTX load failed (kernels unavailable)\n");
@@ -54,6 +55,26 @@ static int fc_gemm_wide(int M, int N, int wtype, int w_stride)
     return fits && ((N >= 6144 && M > 32) || (N >= 2048 && M > 160));   /* the faster one at the measured shapes */
 }
 
+/* Rows of a launch's last partial 64-row tile that take the tail tile instead (FC_GEMM_TAIL: 0 = never, default
+ * FC_GEMM_TAIL_ROWS; timing): a tail this short costs less in 16-row tiles than in one 64-row tile. */
+#define FC_GEMM_TAIL_ROWS 32
+static int fc_gemm_tail_rows(void)
+{
+    const char *v = getenv("FC_GEMM_TAIL");
+    int rows = v && v[0] ? atoi(v) : FC_GEMM_TAIL_ROWS;
+    return rows < 0 ? 0 : rows > 63 ? 63 : rows;
+}
+
+/* One launch of kernel f over rows [m0, m0 + M) of A and C (the same W): tile bm x bn, `threads` a block. */
+static CUresult fc_gemm_launch(fc_cuda_ctx *ctx, CUfunction f, fc_buffer *A, fc_buffer *W, fc_buffer *C, int m0,
+                               int M, int N, int K, int w_stride, int bm, int bn, int threads)
+{
+    CUdeviceptr a = A->dptr + (CUdeviceptr)m0 * (CUdeviceptr)K * 4, c = C->dptr + (CUdeviceptr)m0 * (CUdeviceptr)N * 4;
+    unsigned gx = (unsigned)((N + bn - 1) / bn), gy = (unsigned)((M + bm - 1) / bm);
+    void *args[] = { &a, &W->dptr, &c, &M, &N, &K, &w_stride };
+    return fcw_cuLaunchKernel(f, gx, gy, 1, (unsigned)threads, 1, 1, 0, ctx->stream, args, NULL);
+}
+
 int fc_gemm_nt_ctx(fc_cuda_ctx *ctx, fc_buffer *A, fc_buffer *W, fc_buffer *C, int M, int N, int K, int w_stride,
                    int wtype)
 {
@@ -63,7 +84,13 @@ int fc_gemm_nt_ctx(fc_cuda_ctx *ctx, fc_buffer *A, fc_buffer *W, fc_buffer *C, i
         (W->dptr & 7) || A->size < (size_t)M * K * 4 || C->size < (size_t)M * N * 4 ||
         W->size < (size_t)(N - 1) * (size_t)w_stride + (size_t)K * esize)
         return -1;
-    int wide = fc_gemm_wide(M, N, wtype, w_stride) && !(W->dptr & 15);
+    CUfunction ft = wtype == 1 ? ctx->kern_gemm_nt_bf16_t : ctx->kern_gemm_nt_f32_t;
+    int tail = M % FC_GEMM_TILE, whole = M - tail;   /* the whole tiles, then the tail in 16-row tiles */
+    if (!ft || tail > fc_gemm_tail_rows()) {
+        tail = 0;
+        whole = M;
+    }
+    int wide = whole > 0 && fc_gemm_wide(whole, N, wtype, w_stride) && !(W->dptr & 15);
     CUfunction fw = wtype == 1 ? ctx->kern_gemm_nt_bf16_w : ctx->kern_gemm_nt_f32_w;
     wide = wide && fw;
     CUfunction f = wide ? fw : (wtype == 1 ? ctx->kern_gemm_nt_bf16 : ctx->kern_gemm_nt_f32);
@@ -71,10 +98,12 @@ int fc_gemm_nt_ctx(fc_cuda_ctx *ctx, fc_buffer *A, fc_buffer *W, fc_buffer *C, i
         return -1;
     if (fc_ctx_enter(ctx) != 0)
         return -1;
-    int bn = wide ? 128 : FC_GEMM_TILE, threads = wide ? 128 : FC_GEMM_NTHREADS;
-    unsigned gx = (unsigned)((N + bn - 1) / bn), gy = (unsigned)((M + FC_GEMM_TILE - 1) / FC_GEMM_TILE);
-    void *args[] = { &A->dptr, &W->dptr, &C->dptr, &M, &N, &K, &w_stride };
-    CUresult err = fcw_cuLaunchKernel(f, gx, gy, 1, (unsigned)threads, 1, 1, 0, ctx->stream, args, NULL);
+    CUresult err = CUDA_SUCCESS;
+    if (whole > 0)
+        err = fc_gemm_launch(ctx, f, A, W, C, 0, whole, N, K, w_stride, FC_GEMM_TILE, wide ? 128 : FC_GEMM_TILE,
+                             wide ? 128 : FC_GEMM_NTHREADS);
+    if (err == CUDA_SUCCESS && tail > 0)
+        err = fc_gemm_launch(ctx, ft, A, W, C, whole, tail, N, K, w_stride, 16, 64, 64);
     fc_ctx_leave();
     if (err != CUDA_SUCCESS) {
         fprintf(stderr, "[fc_cuda] gemm_nt launch failed: %d\n", err);

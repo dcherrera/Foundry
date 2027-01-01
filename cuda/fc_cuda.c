@@ -498,6 +498,7 @@ struct fc_cuda_ctx {
     CUfunction kern_attn_prefill_qt;
     CUfunction kern_gemm_nt_f32_w;
     CUfunction kern_gemm_nt_bf16_w;
+    CUfunction kern_gemm_nt_f32_t, kern_gemm_nt_bf16_t;   /* the tail tile (16 x 64), NULL on an older header */
     CUfunction kern_mul;
     CUfunction kern_silu;
     CUfunction kern_rms_norm;
