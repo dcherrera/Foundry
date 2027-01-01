@@ -195,8 +195,8 @@ static void run_shape(wtype t, const shape *s, int timed, int quick)
             const double tb = time_run(0, t, dw, dx, dout, s, stride, n), tt = time_run(1, t, dw, dx, dout, s, stride, n);
             printf("time %-4s %6d x %-5d n %d: block-per-row %8.1f us %6.1f GB/s, tree %8.1f us %6.1f GB/s, %.2fx\n",
                    type_name[t], s->rows, s->cols, n, tb * 1e6, bytes / tb / 1e9, tt * 1e6, bytes / tt / 1e9, tb / tt);
-            printf("@assay result kind=time type=%s rows=%d cols=%d n=%d block_us=%.1f tree_us=%.1f\n", type_name[t],
-                   s->rows, s->cols, n, tb * 1e6, tt * 1e6);
+            printf("@assay result %s_%dx%d_n%d_block_us=%.1f %s_%dx%d_n%d_tree_us=%.1f\n", type_name[t], s->rows,
+                   s->cols, n, tb * 1e6, type_name[t], s->rows, s->cols, n, tt * 1e6);
         }
     }
 freed:
