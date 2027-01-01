@@ -396,7 +396,10 @@ static void pk_name_pair(pk_state *s, const pk_item *key, const pk_item *val) {
     if (key->type != PK_T_STRING || val->type != PK_T_TENSOR) return;
     if (val->ival < 0 || val->ival >= s->result.n_tensors) return;
     pkl_tensor_info *t = &s->result.tensors[val->ival];
-    if (t->name[0] == '\0') strncpy(t->name, key->sval, sizeof(t->name) - 1);
+    /* A name too long for the field is left unset (the load then refuses the unnamed tensor):
+     * cut, two names could become one. */
+    if (t->name[0] == '\0' && strlen(key->sval) < sizeof(t->name))
+        memcpy(t->name, key->sval, strlen(key->sval) + 1);
 }
 
 static int pk_find_mark(pk_state *s) {
@@ -719,8 +722,9 @@ static int pk_parse(pk_state *s) {
             pk_item mod = pk_pop(s);
             pk_item g = {0};
             g.type = PK_T_GLOBAL;
-            if (mod.type == PK_T_STRING && cls.type == PK_T_STRING)
-                snprintf(g.sval, sizeof(g.sval), "%s.%s", mod.sval, cls.sval);
+            if (mod.type == PK_T_STRING && cls.type == PK_T_STRING &&
+                snprintf(g.sval, sizeof(g.sval), "%s.%s", mod.sval, cls.sval) >= (int)sizeof(g.sval))
+                g.sval[0] = '\0';   /* too long: an unknown global, never a cut name */
             pk_push(s, g);
             break;
         }
@@ -752,9 +756,14 @@ static int pk_parse(pk_state *s) {
                     char *colon = strchr(sv, ':');
                     if (colon) {
                         *colon = '\0';
-                        strncpy(ti.storage_key, sv, sizeof(ti.storage_key) - 1);
                         const char *dot = strrchr(colon + 1, '.');
-                        strncpy(ti.storage_class, dot ? dot + 1 : colon + 1, sizeof(ti.storage_class) - 1);
+                        const char *cls = dot ? dot + 1 : colon + 1;
+                        /* Both or neither: a cut key would read another storage; with neither,
+                         * the load refuses the tensor's unknown storage. */
+                        if (strlen(sv) < sizeof(ti.storage_key) && strlen(cls) < sizeof(ti.storage_class)) {
+                            memcpy(ti.storage_key, sv, strlen(sv) + 1);
+                            memcpy(ti.storage_class, cls, strlen(cls) + 1);
+                        }
                     }
                     ti.offset = args.seq.items[1].ival;
                     ti.ndim = args.seq.items[2].seq.count;
@@ -941,7 +950,8 @@ pt_file *pt_open_ex(const char *path, unsigned flags, char *err, size_t err_cap)
                 pt_err(err, err_cap, "%s: duplicate tensor %s", path, ti->name);
                 goto fail;
             }
-        strncpy(pt->name, ti->name, sizeof(pt->name) - 1);
+        _Static_assert(sizeof(pt->name) == sizeof(ti->name), "one name size");
+        memcpy(pt->name, ti->name, sizeof(pt->name));   /* the same field size: never cut */
         pt->dtype = storage_class_to_dtype(ti->storage_class);
         if (pt->dtype == FS_DTYPE_UNKNOWN) {
             pt_err(err, err_cap, "%s: %s: unknown storage %s", path, ti->name, ti->storage_class);
