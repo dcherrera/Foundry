@@ -52,6 +52,8 @@ static void fc_vocoder_load_kernels(fc_cuda_ctx *ctx)
         for (int i = 0; i < FC_VK_COUNT; i++)
             ctx->kern_voc[i] = NULL;
     }
+    if (!ctx->mod_voc || p_cuModuleGetFunction(&ctx->kern_voc_snake_rows, ctx->mod_voc, "fc_snake_rows") != CUDA_SUCCESS)
+        ctx->kern_voc_snake_rows = NULL;   /* fc_snake_ctx uses fc_snake */
 #else
     (void)ctx;
 #endif
@@ -65,6 +67,11 @@ int fc_vocoder_available_ctx(fc_cuda_ctx *ctx)
         if (!ctx->kern_voc[i])
             return 0;
     return 1;
+}
+
+int fc_snake_rows_available_ctx(fc_cuda_ctx *ctx)
+{
+    return fc_vocoder_available_ctx(ctx) && ctx->kern_voc_snake_rows;
 }
 
 /* One launch on ctx's stream with smem bytes of dynamic shared memory; 0 when it went in. */
@@ -209,6 +216,21 @@ int fc_snake_ctx(fc_cuda_ctx *ctx, fc_buffer *x, fc_buffer *y, fc_buffer *alpha,
         !fc_voc_fits(alpha, (size_t)s->C) || !fc_voc_fits(beta, (size_t)s->C))
         return fc_voc_refuse("snake");
     CUdeviceptr pbeta = fc_voc_ptr(beta);
+    if (ctx->kern_voc_snake_rows && (long long)s->B * s->C <= 65535) {   /* a row per block: the same bits */
+        void *rargs[] = { &x->dptr, &y->dptr, &alpha->dptr, &pbeta, (void *)&s->C, (void *)&s->T,
+                          (void *)&s->sb, (void *)&s->sc, (void *)&s->st, (void *)&s->logscale, (void *)&s->eps };
+        if (fc_ctx_enter(ctx) != 0)
+            return -1;
+        CUresult err = fcw_cuLaunchKernel(ctx->kern_voc_snake_rows, fc_voc_blocks((size_t)s->T, 4 * FC_VOC_EW_THREADS),
+                                          (unsigned)(s->B * s->C), 1, FC_VOC_EW_THREADS, 1, 1, 0, ctx->stream, rargs,
+                                          NULL);
+        fc_ctx_leave();
+        if (err != CUDA_SUCCESS) {
+            fprintf(stderr, "[fc_cuda] snake_rows launch failed: %d\n", err);
+            return -1;
+        }
+        return 0;
+    }
     void *args[] = { &x->dptr, &y->dptr, &alpha->dptr, &pbeta, (void *)&s->B, (void *)&s->C,
                      (void *)&s->T, (void *)&s->sb, (void *)&s->sc, (void *)&s->st,
                      (void *)&s->logscale, (void *)&s->eps };

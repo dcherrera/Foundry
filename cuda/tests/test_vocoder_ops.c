@@ -14,7 +14,8 @@
  * @assay metric lines (ms per call, ms per audio second).
  *
  * Red proof: build the PTX with NVCCFLAGS_EXTRA=-DFC_VOC_RED=N (cuda_kernels/vocoder_ops.cu),
- * N = 1 .. 6 must fail a case here (7 .. 11: test_vocoder_seq.c).
+ * N = 1 .. 6 and 26 must fail a case here (7 .. 11: test_vocoder_seq.c). The VAE's snake runs a row per block
+ * (fc_snake_rows) and must equal the reference too.
  *
  * Build: make USE_CUDA=1 test-vocoder-ops (compiled -fno-fast-math -ffp-contract=off).
  */
@@ -168,10 +169,17 @@ static void test_snake(void)
     ASSERT_TRUE(snake_case(&kokoro, (size_t)128 * 4800, 0) == 0);
     ASSERT_TRUE(snake_case(&hift, (size_t)2 * 64 * 3000, 0) == 0);
     ASSERT_TRUE(snake_case(&tc, (size_t)2000 * 136, 1) == 0);   /* padding columns untouched */
-    size_t n = (size_t)128 * 4800;
+    /* the Oobleck VAE's (log alpha / beta, a row per block) and more rows than a grid's y (the one-value kernel) */
+    const fc_snake_shape vae = { 1, 128, 200000, 128 * 200000LL, 200000, 1, 1, 1e-9f };
+    const fc_snake_shape flat = { 40, 2048, 8, 2048 * 8, 8, 1, 1, 1e-9f };
+    ASSERT_TRUE(fc_snake_rows_available_ctx(g_ctx));
+    ASSERT_TRUE(snake_case(&vae, (size_t)128 * 200000, 1) == 0);
+    ASSERT_TRUE(snake_case(&flat, (size_t)40 * 2048 * 8, 1) == 0);
+    size_t n = (size_t)128 * 200000;
     float *x = rnd_array(n, 0.0f, 6.0f);
     fc_buffer *dx = upload(x, n * 4), *da = upload(x, 128 * 4);
     TIME_CALL("snake_128x4800", 1.0, 5, fc_snake_ctx(g_ctx, dx, dx, da, NULL, &kokoro));
+    TIME_CALL("snake_vae_128x200000", 1.0, 5, fc_snake_ctx(g_ctx, dx, dx, da, da, &vae));
     fc_buffer_free(dx); fc_buffer_free(da);
     free(x);
 }

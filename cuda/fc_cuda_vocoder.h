@@ -44,7 +44,9 @@ int fc_instance_norm_adain_ctx(fc_cuda_ctx *ctx, fc_buffer *x, fc_buffer *y, int
                                float act_slope);
 
 /* Snake / snake_beta on a strided view (fc_snake_shape); y uses x's strides; y may be x.
- * alpha, beta [C] (beta NULL: b = a). */
+ * alpha, beta [C] (beta NULL: b = a). B * C <= 65535 runs a row per block where the PTX has fc_snake_rows (the same
+ * bits; probe fc_snake_rows_available_ctx), else fc_snake. */
+int fc_snake_rows_available_ctx(fc_cuda_ctx *ctx);
 int fc_snake_ctx(fc_cuda_ctx *ctx, fc_buffer *x, fc_buffer *y, fc_buffer *alpha,
                  fc_buffer *beta, const fc_snake_shape *s);
 

@@ -34,8 +34,9 @@
  * norm gb adds 1 to gamma), 16 (transpose tile read untransposed), 17 (reflect pad repeats
  * the edge), 18 (LSTM reverse-only flag ignored), 19 (RMSNorm without eps), 20 (RoPE one
  * position off), 21 (gather ignores accumulate), 22 (channel affine contracted), 23 (attention
- * bias dropped), 24 (attention not normalised), 25 (clamp without its lower bound); each must
- * fail (12 .. 17: test_vocoder_aux.c, 18: test_vocoder_seq.c, 19 .. 25: test_vocoder_codec.c).
+ * bias dropped), 24 (attention not normalised), 25 (clamp without its lower bound), 26 (the row
+ * snake ignores beta); each must fail (12 .. 17: test_vocoder_aux.c, 18: test_vocoder_seq.c, 19 .. 25:
+ * test_vocoder_codec.c, 26: test_vocoder_ops.c).
  */
 
 #ifndef FC_VOC_RED
@@ -56,5 +57,6 @@ extern "C" {
 #include "vocoder_attn_relpos.cuh"
 #include "vocoder_aux.cuh"
 #include "vocoder_codec.cuh"
+#include "vocoder_snake_rows.cuh"   /* last: an optional kernel after the others */
 
 } /* extern "C" */
