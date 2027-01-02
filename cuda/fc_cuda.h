@@ -971,7 +971,12 @@ void fc_moe_shexp_dot_gate_ctx(fc_cuda_ctx *ctx, fc_buffer *gate_w,
  * pair (w = gate, w2 = up; writes silu(g.x)*(u.x)). ep (epilogue applied to
  * the finished row value): 0 none; 1 sigmoid; 2 decay gate out[r] =
  * aux1[r]*softplus(v+aux0[r]); 3 residual out[r] = v, aux1[r] += v;
- * 4 moe combine out[r] = aux0[r] + v*aux2[0], aux1[r] += out[r]. */
+ * 4 moe combine out[r] = aux0[r] + v*aux2[0], aux1[r] += out[r]; 5 router
+ * top-k (kind 1, rows = 256 experts, 1 <= topk <= 32): out = the logits, then
+ * fc_moe_router_topk_ctx's selection in the launch (aux0 = an int ticket word,
+ * 0 at build and left 0 after every launch; aux1 = top_idx[topk] int; aux2 =
+ * top_wt[topk]; expert_weights_scale 1): the same bits in top_idx, top_wt
+ * and out. */
 typedef struct {
     fc_buffer *w;      /* weight bytes (repacked quant, or raw F32 rows) */
     fc_buffer *w2;     /* kind 2 only: the up weight (same type/stride) */
@@ -981,6 +986,7 @@ typedef struct {
     fc_buffer *aux2;
     int rows, cols, row_stride;
     int kind, qtype, ep;
+    int topk;          /* ep 5: the experts selected */
 } fc_fused_seg;
 
 /* Validate the segments and upload their device descriptor ONCE (all
@@ -1002,6 +1008,8 @@ int fc_fused_gate_add_ctx(fc_cuda_ctx *ctx, fc_buffer *a, fc_buffer *b, fc_buffe
                           fc_buffer *out, int n);
 /* 1 when this context's PTX has fc_fused_gate_add, else 0. */
 int fc_fused_gate_add_available_ctx(fc_cuda_ctx *ctx);
+/* 1 when fc_fused_build_ctx takes ep 5 (the router top-k epilogue) on ctx's PTX. */
+int fc_fused_router_topk_available_ctx(fc_cuda_ctx *ctx);
 
 /* Fused per-head QK-RMSNorm + partial NEOX RoPE on Q and K in one launch
  * (replaces fc_qk_rms_norm x2 + fc_rope_neox_partial x2; per-head math

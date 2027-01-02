@@ -773,6 +773,13 @@ test-moe-router-rank: cuda/tests/test_moe_router_rank
 cuda/tests/test_moe_router_rank: cuda/tests/test_moe_router_rank.c cuda/fc_cuda.c cuda/fc_cuda.h cuda/fc_cuda_ptx.h
 	$(CC) $(CFLAGS) -o $@ cuda/tests/test_moe_router_rank.c cuda/fc_cuda.c -lm -ldl
 
+# fc_fused_multi's router top-k epilogue (ep 5) vs the fused launch + fc_moe_router_topk (ONE K80 die).
+test-fused-router-topk: cuda/tests/test_fused_router_topk
+	./cuda/tests/test_fused_router_topk
+
+cuda/tests/test_fused_router_topk: cuda/tests/test_fused_router_topk.c cuda/fc_cuda.c cuda/fc_cuda.h cuda/fc_cuda_ptx.h
+	$(CC) $(CFLAGS) -o $@ cuda/tests/test_fused_router_topk.c cuda/fc_cuda.c -lm -ldl
+
 # fc_fused_multi Q8_0 segments vs fc_matvec_q80: bit-exact and as fast (ONE K80 die).
 test-fused-q80: cuda/tests/test_fused_q80
 	./cuda/tests/test_fused_q80

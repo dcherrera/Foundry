@@ -44,6 +44,9 @@
  *       4 moe combine        bo = moe[row] + v*sgate[0]; out[row] = bo;
  *                            hid[row] += bo   (fc_moe_shexp_dot_gate scale +
  *                                              fc_add combine + fc_add resid)
+ *       5 router top-k       out[row] = v, then the segment's last block runs
+ *                            fc_moe_router_topk_rank on out (kind 1, 256 rows;
+ *                            fused_router_topk.cuh)
  *
  *   fc_attn_qknorm_rope — per-head QK-RMSNorm + partial NEOX RoPE for Q and K
  *     in ONE launch (was 4: qk_rms_norm x2 + rope x2). One block per head
@@ -64,6 +67,8 @@
  */
 
 extern "C" {
+
+#include "fused_router_topk.cuh"
 
 /* Repacked block sizes (bytes) — must match fc_repack_weight. */
 #define FC_FU_Q3K_RB 152
@@ -106,8 +111,11 @@ typedef struct {
     int qtype;                /* GGUF id: 8, 11, 12, 13, 14 (kind 0/2) */
     int ep;                   /* epilogue code (see header comment) */
     int block_base;           /* first grid block of this segment */
-    int pad;
+    int flags;                /* FC_FU_* bits */
 } fc_fused_seg_dev;
+
+/* fc_fused_seg_dev.flags bits 8-15: ep 5's k (the router top-k epilogue). */
+#define FC_FU_TOPK_K(flags) (((flags) >> 8) & 0xFF)
 
 /* Byte-aligned fields decode fastest through Kepler's 128/clk 8-bit cvt
  * (single I2F.F32.U8 with byte select — cheaper than the magic FMA, which
@@ -916,6 +924,9 @@ __global__ void fc_fused_multi(const fc_fused_seg_dev *segs, int nseg,
         }
         if (tid == 0)
             fc_fu_store(sg, row, sh[0]);
+        if (sg->ep == 5)   /* router top-k in the segment's last block (fused_router_topk.cuh) */
+            fc_fu_router_tail(sh, (float *)(size_t)sg->out, rows, FC_FU_TOPK_K(sg->flags), sg->aux0,
+                              sg->aux1, sg->aux2);
         return;
     }
 
@@ -988,6 +999,9 @@ __global__ void fc_fused_multi(const fc_fused_seg_dev *segs, int nseg,
         fc_fu_store(sg, row0 + 1, v);
     }
 }
+
+/* Marker: this PTX's fc_fused_multi has ep 5 (fc_fused_router_topk_available_ctx). */
+__global__ void fc_fused_caps_topk(void) {}
 
 /*
  * Fused per-head QK-RMSNorm + partial NEOX RoPE for Q and K (was 4 launches).

@@ -616,6 +616,7 @@ struct fc_cuda_ctx {
     CUfunction kern_ssm_qknorm_gqa;     /* SSM glue: L2-norm + GQA repeat */
     CUfunction kern_fused_multi;        /* from mod_fused (fused_layer.ptx) */
     CUfunction kern_fused_gate_add;     /* optional, from mod_fused */
+    CUfunction kern_fused_caps_topk;    /* optional marker: fc_fused_multi has ep 5 */
     CUfunction kern_attn_qknorm_rope;
     CUfunction kern_attn_qknorm_rope_dpos;   /* optional: absent from an older PTX */
     CUfunction kern_topk_blockmax;      /* from mod_topk (topk_logits.ptx) */
@@ -1436,6 +1437,9 @@ static void fc_ctx_load_kernels(fc_cuda_ctx *ctx)
         if (ctx->mod_fused && p_cuModuleGetFunction(&ctx->kern_fused_gate_add, ctx->mod_fused,
                                                     "fc_fused_gate_add") != CUDA_SUCCESS)
             ctx->kern_fused_gate_add = NULL;   /* older header: fc_fused_gate_add_ctx refuses */
+        if (ctx->mod_fused && p_cuModuleGetFunction(&ctx->kern_fused_caps_topk, ctx->mod_fused,
+                                                    "fc_fused_caps_topk") != CUDA_SUCCESS)
+            ctx->kern_fused_caps_topk = NULL;   /* older header: ep 5 refused */
     }
     {
         const char *tk_names[] = { "fc_topk_blockmax", "fc_topk_thresh", "fc_topk_filter",
@@ -5106,7 +5110,7 @@ typedef struct {
     int rows, cols, row_stride;
     int kind, qtype, ep;
     int block_base;
-    int pad;
+    int flags;   /* fused_layer.cu FC_FU_* bits */
 } fc_fused_seg_dev;
 
 fc_buffer *fc_fused_build_ctx(fc_cuda_ctx *ctx, const fc_fused_seg *segs,
@@ -5151,7 +5155,8 @@ fc_buffer *fc_fused_build_ctx(fc_cuda_ctx *ctx, const fc_fused_seg *segs,
              * cols >= 256 for exactness vs fc_matvec_f32. */
             if (s->cols < 256)
                 return NULL;
-            shb = 256 * (int)sizeof(float);
+            /* ep 5 carves the selection's arrays from it (fused_router_topk.cuh) */
+            shb = (s->ep == 5 ? 600 : 256) * (int)sizeof(float);
             dev[i].block_base = blocks;
             blocks += s->rows;
         } else {
@@ -5163,7 +5168,9 @@ fc_buffer *fc_fused_build_ctx(fc_cuda_ctx *ctx, const fc_fused_seg *segs,
         if ((s->ep == 2 && (!s->aux0 || !s->aux1)) ||
             (s->ep == 3 && !s->aux1) ||
             (s->ep == 4 && (!s->aux0 || !s->aux1 || !s->aux2)) ||
-            s->ep < 0 || s->ep > 4)
+            (s->ep == 5 && (!ctx->kern_fused_caps_topk || s->kind != 1 || s->rows != 256 || s->topk < 1 || s->topk > 32 ||
+                            !s->aux0 || !s->aux1 || !s->aux2)) ||
+            s->ep < 0 || s->ep > 5)
             return NULL;
         dev[i].w    = (unsigned long long)s->w->dptr;
         dev[i].w2   = s->w2 ? (unsigned long long)s->w2->dptr : 0;
@@ -5177,7 +5184,7 @@ fc_buffer *fc_fused_build_ctx(fc_cuda_ctx *ctx, const fc_fused_seg *segs,
         dev[i].kind = s->kind;
         dev[i].qtype = s->qtype;
         dev[i].ep = s->ep;
-        dev[i].pad = 0;
+        dev[i].flags = s->ep == 5 ? s->topk << 8 : 0;   /* FC_FU_TOPK_K */
     }
 
     *total_blocks = blocks;
@@ -5205,6 +5212,11 @@ void fc_fused_multi_ctx(fc_cuda_ctx *ctx, fc_buffer *desc, int nseg,
     fc_ctx_leave();
     if (err != CUDA_SUCCESS)
         fprintf(stderr, "[fc_cuda] fused_multi launch failed: %d\n", err);
+}
+
+int fc_fused_router_topk_available_ctx(fc_cuda_ctx *ctx)
+{
+    return fc_cuda_ctx_available(ctx) && ctx->kern_fused_multi && ctx->kern_fused_caps_topk ? 1 : 0;
 }
 
 int fc_fused_gate_add_available_ctx(fc_cuda_ctx *ctx)
