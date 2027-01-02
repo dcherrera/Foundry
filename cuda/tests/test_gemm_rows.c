@@ -3,8 +3,8 @@
 /*
  * test_gemm_rows.c — the row-invariant prefill kernels (gemm_rows.cu) on ONE K80 die.
  *
- * GEMM (fc_gemm_nt_ctx, F32 and BF16 weights): sampled entries of every case equal the C reference (fmaf over k in
- * order from 0) bit for bit, at M = 1, 7, 64, 65, 190, 300 and edge N; and each sampled row of a big launch equals
+ * GEMM (fc_gemm_nt_ctx, F32 and BF16 weights; the small, wide and big tiles): sampled entries of every case equal
+ * the C reference (fmaf over k in order from 0) bit for bit, at M = 1, 7, 64, 65, 190, 300, 400 and edge N; and each sampled row of a big launch equals
  * the same row run alone (M = 1) and at another place of another launch, bit for bit. Timed at the Qwen3-1.7B
  * decoder's shapes (q 2048x2048, kv 1024x2048, gate/up 6144x2048, down 2048x6144) against fc_widen_bf16 + cuBLAS
  * SGEMM (the path it replaces), as @assay metric lines (ms, TFLOPS).
@@ -376,8 +376,8 @@ int main(int argc, char **argv)
         return 1;
     }
     const int Ms[6] = { 1, 7, 64, 65, 190, 300 };
-    const char *tiles[2] = { "small", "wide" };
-    for (int t = 0; t < 2; t++) {
+    const char *tiles[3] = { "small", "wide", "big" };
+    for (int t = 0; t < 3; t++) {
         setenv("FC_GEMM_TILE", tiles[t], 1);
         printf("tile %s\n", tiles[t]);
         for (int i = 0; i < 6; i++) {
@@ -387,6 +387,8 @@ int main(int argc, char **argv)
         gemm_case(190, 6144, 2048, 1);
         gemm_case(190, 2048, 6144, 1);
         gemm_case(65, 1024, 2048, 0);
+        gemm_case(400, 2048, 2048, 1);   /* past 384 rows: the big tile when not forced */
+        gemm_case(400, 136, 64, 0);
     }
     unsetenv("FC_GEMM_TILE");
     nx_case();
@@ -395,9 +397,9 @@ int main(int argc, char **argv)
     attn_case(700, 190, 101, !quick);
     if (!quick) {
         const int Mt[6] = { 16, 32, 64, 128, 256, 512 };
-        const char *tt[3] = { "small", "wide", "auto" };
-        for (int t = 0; t < 3; t++) {
-            if (t < 2)
+        const char *tt[4] = { "small", "wide", "big", "auto" };
+        for (int t = 0; t < 4; t++) {
+            if (t < 3)
                 setenv("FC_GEMM_TILE", tt[t], 1);
             else
                 unsetenv("FC_GEMM_TILE");
