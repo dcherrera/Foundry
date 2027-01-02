@@ -77,16 +77,16 @@ __global__ void fc_ssm_gdn_fused_w8(fc_ssm_gdn_states states, const float *qkv,
     const int h = blockIdx.y, kh = h % n_k_heads;
     const int key_dim = n_k_heads * S;
     const int j0 = blockIdx.x * FC_SSM_GDN_FUSE_COLS;
-    const int row = blockIdx.z;
+    const int ri = blockIdx.z;   /* this block's row (token) */
     const size_t val = (size_t)n_v_heads * S, conv_dim = 2 * (size_t)key_dim + val;
-    float *s = states.s[row], *conv_state = states.conv[row];
-    qkv += row * conv_dim;
-    alpha += (size_t)row * n_v_heads;
-    beta_raw += (size_t)row * n_v_heads;
-    z += row * val;
-    y += row * val;
-    gated += row * val;
-    cnt += (size_t)row * (n_k_heads + n_v_heads);
+    float *s = states.s[ri], *conv_state = states.conv[ri];
+    qkv += ri * conv_dim;
+    alpha += (size_t)ri * n_v_heads;
+    beta_raw += (size_t)ri * n_v_heads;
+    z += ri * val;
+    y += ri * val;
+    gated += ri * val;
+    cnt += (size_t)ri * (n_k_heads + n_v_heads);
 
     /* 1. gates (fc_sigmoid; fc_ssm_decay_gate, then the recurrence's expf) */
     if (i == 0) {
