@@ -15,6 +15,8 @@
  * Build: make USE_CUDA=1 test-iq-matvec
  */
 
+#define _POSIX_C_SOURCE 200809L /* clock_gettime under -std=c11 */
+
 #include "lib/test.h"
 #include "cuda/fc_cuda.h"
 #include "cuda/fc_iq_ref.h"
