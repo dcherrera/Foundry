@@ -206,6 +206,8 @@ static void bandwidth(const char *what, int rows, int cols, int sb, int bits)
     if (ok)
         printf("    %-28s N=%d sb=%3d %5dx%-5d %8.1f us  %6.1f GB/s packed  %6.1f Gweights/s\n", what, bits, sb, rows,
                cols, best, (double)rows * t.stride / (best * 1e3), (double)rows * cols / (best * 1e3));
+    if (ok)
+        printf("    gbs n%d_%dx%d %.1f\n", bits, rows, cols, (double)rows * t.stride / (best * 1e3));
     ASSERT_TRUE(ok);
     fc_buffer_free(w);
     fc_buffer_free(tb);

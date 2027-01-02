@@ -51,7 +51,7 @@ grep -E 'fc_(cuda_)?iq[a-z_]*\.c:[0-9]+:[0-9]+: warning|test_iq_matvec\.c:[0-9]+
     sort -u >> "$OUT/summary.txt"
 ./cuda/tests/test_iq_matvec > "$OUT/test.txt" 2>&1
 rc=$?
-grep -E 'GB/s|N=|PASS|FAIL|passed|failed' "$OUT/test.txt" >> "$OUT/summary.txt"
+grep -E 'GB/s|gbs |N=|PASS|FAIL|passed|failed' "$OUT/test.txt" >> "$OUT/summary.txt"
 note "new header: test-iq-matvec rc=$rc: $(tail -1 "$OUT/test.txt")"
 [ "$rc" = 0 ] || fail "test-iq-matvec under the new header"
 block "$OUT/block.red1.h" "-DFC_IQ_RED=1" || fail "nvcc red"
