@@ -288,6 +288,7 @@ int main(void)
         TEST_REPORT();
         return __ft_failed > 0 ? 1 : 0;
     }
+    fc_matvec_tree_set_ctx(fc_default_ctx(), 0);   /* the block-per-row kernels stay the comparison */
     RUN_TEST(shapes);
     RUN_TEST(refusals);
     fc_free();

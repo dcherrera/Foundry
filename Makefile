@@ -700,7 +700,7 @@ endif
 ifdef USE_CUDA
 cuda: cuda/fc_cuda.o
 
-cuda/fc_cuda.o: cuda/fc_cuda.c cuda/fc_cuda.h cuda/fc_cuda_ptx.h cuda/fc_megak.c cuda/fc_megak.h cuda/fc_cuda_encoder.c cuda/fc_cuda_encoder.h cuda_kernels/fc_udiv.h cuda/fc_cuda_dit_audio.c cuda/fc_cuda_dit_audio.h cuda/fc_conv1d_len.h cuda_kernels/megak_abi.h cuda_kernels/megak_reg.h cuda/fc_cuda_vocoder.c cuda/fc_cuda_vocoder_seq.c cuda/fc_cuda_vocoder.h cuda_kernels/vocoder_shapes.h cuda/fc_cuda_vocoder_aux.c cuda/fc_cuda_vocoder_codec.c cuda/fc_cuda_dit.c cuda/fc_cuda_dit.h cuda/fc_attn_bidir.h cuda/fc_cuda_rife.c cuda/fc_cuda_rife.h cuda/fc_cuda_rows.c cuda/fc_cuda_rows.h cuda/fc_xboard.c cuda/fc_xboard.h
+cuda/fc_cuda.o: cuda/fc_cuda.c cuda/fc_cuda.h cuda/fc_cuda_ptx.h cuda/fc_megak.c cuda/fc_megak.h cuda/fc_cuda_encoder.c cuda/fc_cuda_encoder.h cuda_kernels/fc_udiv.h cuda/fc_cuda_dit_audio.c cuda/fc_cuda_dit_audio.h cuda/fc_conv1d_len.h cuda_kernels/megak_abi.h cuda_kernels/megak_reg.h cuda/fc_cuda_vocoder.c cuda/fc_cuda_vocoder_seq.c cuda/fc_cuda_vocoder.h cuda_kernels/vocoder_shapes.h cuda/fc_cuda_vocoder_aux.c cuda/fc_cuda_vocoder_codec.c cuda/fc_cuda_dit.c cuda/fc_cuda_dit.h cuda/fc_attn_bidir.h cuda/fc_cuda_rife.c cuda/fc_cuda_rife.h cuda/fc_cuda_rows.c cuda/fc_cuda_rows.h cuda/fc_cuda_gemm.c cuda/fc_cuda_gemm.h cuda/fc_xboard.c cuda/fc_xboard.h
 	$(CC) $(CFLAGS) -c $< -o $@
 
 test-cuda: cuda/tests/test_cuda
@@ -780,6 +780,12 @@ test-fused-q80: cuda/tests/test_fused_q80
 cuda/tests/test_fused_q80: cuda/tests/test_fused_q80.c cuda/fc_cuda.c cuda/fc_cuda.h cuda/fc_cuda_ptx.h
 	$(CC) $(CFLAGS) -o $@ cuda/tests/test_fused_q80.c cuda/fc_cuda.c -lm -ldl
 
+test-fused-gate-add: cuda/tests/test_fused_gate_add
+	./cuda/tests/test_fused_gate_add
+
+cuda/tests/test_fused_gate_add: cuda/tests/test_fused_gate_add.c cuda/fc_cuda.c cuda/fc_cuda.h cuda/fc_cuda_ptx.h
+	$(CC) $(CFLAGS) -o $@ cuda/tests/test_fused_gate_add.c cuda/fc_cuda.c -lm -ldl
+
 # fc_cuda_same_board matrix over the visible dies (FC_SAME_BOARD_PAIRS gates it exactly).
 test-same-board: cuda/tests/test_same_board
 	./cuda/tests/test_same_board
@@ -799,6 +805,18 @@ test-matvec-q80-g4: cuda/tests/test_matvec_q80_g4
 
 cuda/tests/test_matvec_q80_g4: cuda/tests/test_matvec_q80_g4.c cuda/fc_cuda.c cuda/fc_cuda.h cuda/fc_cuda_ptx.h
 	$(CC) $(CFLAGS) -o $@ cuda/tests/test_matvec_q80_g4.c cuda/fc_cuda.c -lm -ldl
+
+# The IngotQuant kernels vs the host reference (fc_iq_ref.c, strict FP) bit for bit, then GB/s; the red PTX must
+# fail it (cuda/tests/run_iq_matvec_gate.sh).
+test-iq-matvec: cuda/tests/test_iq_matvec
+	./cuda/tests/test_iq_matvec
+
+cuda/tests/test_iq_matvec: cuda/tests/test_iq_matvec.c cuda/fc_iq_ref.c cuda/fc_iq_ref.h cuda/fc_cuda.c cuda/fc_cuda.h cuda/fc_cuda_iq.c cuda/fc_cuda_iq.h cuda/fc_cuda_ptx.h
+	$(CC) $(ENC_REF_CFLAGS) -c -o cuda/tests/test_iq_matvec.o cuda/tests/test_iq_matvec.c
+	$(CC) $(ENC_REF_CFLAGS) -c -o cuda/tests/fc_iq_ref.o cuda/fc_iq_ref.c
+	$(CC) $(CFLAGS) -c -o cuda/tests/fc_cuda_iq_test.o cuda/fc_cuda.c
+	$(CC) $(ENC_REF_CFLAGS) -o $@ cuda/tests/test_iq_matvec.o cuda/tests/fc_iq_ref.o cuda/tests/fc_cuda_iq_test.o -lm -ldl
+	rm -f cuda/tests/test_iq_matvec.o cuda/tests/fc_iq_ref.o cuda/tests/fc_cuda_iq_test.o
 
 # Several Q8_0 matvecs of one x in one launch, byte-exact vs the parts launched alone.
 test-matvec-q80-multi: cuda/tests/test_matvec_q80_multi
@@ -839,6 +857,21 @@ test-matvec-rows: cuda/tests/test_matvec_rows
 cuda/tests/test_matvec_rows: cuda/tests/test_matvec_rows.c cuda/fc_cuda.c cuda/fc_cuda.h cuda/fc_cuda_ptx.h cuda/fc_cuda_rows.c cuda/fc_cuda_rows.h
 	$(CC) $(CFLAGS) -fno-fast-math -o $@ cuda/tests/test_matvec_rows.c cuda/fc_cuda.c -lm -ldl
 
+# The tree kernels (the block-per-row dense matvecs' bits, one warp a row) = the block-per-row kernels bit for bit.
+test-matvec-tree: cuda/tests/test_matvec_tree
+	./cuda/tests/test_matvec_tree $(ARGS)
+
+cuda/tests/test_matvec_tree: cuda/tests/test_matvec_tree.c cuda/fc_cuda.c cuda/fc_cuda.h cuda/fc_cuda_ptx.h cuda/fc_cuda_rows.c cuda/fc_cuda_rows.h
+	$(CC) $(CFLAGS) -fno-fast-math -o $@ cuda/tests/test_matvec_tree.c cuda/fc_cuda.c -lm -ldl
+
+# Row-invariant prefill kernels (GEMM F32/BF16, query-tiled flash prefill) vs references, timed against the
+# paths they replace.
+test-gemm-rows: cuda/tests/test_gemm_rows
+	./cuda/tests/test_gemm_rows
+
+cuda/tests/test_gemm_rows: cuda/tests/test_gemm_rows.c cuda/fc_cuda.c cuda/fc_cuda.h cuda/fc_cuda_ptx.h cuda/fc_cuda_gemm.c cuda/fc_cuda_gemm.h
+	$(CC) $(CFLAGS) -fno-fast-math -ffp-contract=off -o $@ cuda/tests/test_gemm_rows.c cuda/fc_cuda.c -lm -ldl
+
 # Two-die exchange ordered by device counters, direct and in a two-die graph (TP gathers).
 test-call-census: cuda/tests/test_call_census
 	./cuda/tests/test_call_census
@@ -859,6 +892,12 @@ test-xchg-2d: cuda/tests/test_xchg_2d
 
 cuda/tests/test_xchg_2d: cuda/tests/test_xchg_2d.c cuda/fc_cuda.c cuda/fc_cuda.h cuda/fc_cuda_ptx.h
 	$(CC) $(CFLAGS) -o $@ cuda/tests/test_xchg_2d.c cuda/fc_cuda.c -lm -ldl
+
+test-xchg-post: cuda/tests/test_xchg_post
+	./cuda/tests/test_xchg_post
+
+cuda/tests/test_xchg_post: cuda/tests/test_xchg_post.c cuda/fc_cuda.c cuda/fc_cuda.h cuda/fc_cuda_ptx.h
+	$(CC) $(CFLAGS) -o $@ cuda/tests/test_xchg_post.c cuda/fc_cuda.c -lm -ldl
 
 test-xboard: cuda/tests/test_xboard
 	./cuda/tests/test_xboard
@@ -921,6 +960,13 @@ cuda/tests/test_hyper_conn: cuda/tests/test_hyper_conn.c cuda/fc_cuda.c cuda/fc_
 	$(CC) $(CFLAGS) -o $@ cuda/tests/test_hyper_conn.c cuda/fc_cuda.c -lm -ldl
 
 # A mixer split by U columns over a board pair vs the whole mixer on one die, bits and timing (TWO dies of one board).
+.PHONY: test-qsa-attn-rows
+test-qsa-attn-rows: cuda/tests/test_qsa_attn_rows
+	./cuda/tests/test_qsa_attn_rows
+
+cuda/tests/test_qsa_attn_rows: cuda/tests/test_qsa_attn_rows.c cuda/fc_cuda.c cuda/fc_cuda.h cuda/fc_cuda_ptx.h
+	$(CC) $(CFLAGS) -o $@ cuda/tests/test_qsa_attn_rows.c cuda/fc_cuda.c -lm -ldl
+
 test-hc-pair: cuda/tests/test_hc_pair
 	./cuda/tests/test_hc_pair
 
@@ -1033,7 +1079,13 @@ test-kvq4-scale:
 	@echo "CUDA disabled. Build with USE_CUDA=1 to enable."
 test-hyper-conn:
 	@echo "CUDA disabled. Build with USE_CUDA=1 to enable."
+test-qsa-attn-rows:
+	@echo "CUDA disabled. Build with USE_CUDA=1 to enable."
 test-hc-pair:
+	@echo "CUDA disabled. Build with USE_CUDA=1 to enable."
+test-xchg-post:
+	@echo "CUDA disabled. Build with USE_CUDA=1 to enable."
+test-fused-gate-add:
 	@echo "CUDA disabled. Build with USE_CUDA=1 to enable."
 test-attn-flash-hd:
 	@echo "CUDA disabled. Build with USE_CUDA=1 to enable."
@@ -1471,4 +1523,4 @@ compare-test: bin/compare_helper
 compare-test-quick: bin/compare_helper
 	cd tensor/testing_suite && python3 run_all.py --quick
 
-.PHONY: bench-dispatch all clean test test-progress test-tensor test-tokenizer test-safetensors test-lora test-data test-byte-data test-quantization test-export test-attention test-turboquant validate-turboquant test-distributed test-eval test-optim test-hdc test-hybridmem test-threadpool test-rwkvx test-rfa-train test-rfa-parallel test-barswap test-pth test-swarm test-metal test-cuda test-cuda-multi test-tt test-ingot submodule-check ingot-shadow-check ingot-fc ingot-fc-gpu test-encoder-math test-udiv test-encoder-ref test-audio-encoder test-attn-flash-hd test-dit-audio-ref test-dit-audio vram-persist compute-persist xcard-persist roundrobin-persist gpu-switch-probe worker-switch gpu-owner examples train bench-hybridmem rwkvx-generate rfa-generate rfa-train rfa-lora-merge quantize-model pth-convert swarm swarm-bin compare-helper compare-test compare-test-quick $(MODULES) test-vocoder-math test-vocoder-ref test-vocoder-ops test-vocoder-aux-ref test-vocoder-codec-ref test-dit-ref test-dit-ops test-rife-ref test-rife-ops test-matvec-rows test-matvec-q80-multi test-hc-pair
+.PHONY: bench-dispatch all clean test test-progress test-tensor test-tokenizer test-safetensors test-lora test-data test-byte-data test-quantization test-export test-attention test-turboquant validate-turboquant test-distributed test-eval test-optim test-hdc test-hybridmem test-threadpool test-rwkvx test-rfa-train test-rfa-parallel test-barswap test-pth test-swarm test-metal test-cuda test-cuda-multi test-tt test-ingot submodule-check ingot-shadow-check ingot-fc ingot-fc-gpu test-encoder-math test-udiv test-encoder-ref test-audio-encoder test-attn-flash-hd test-dit-audio-ref test-dit-audio vram-persist compute-persist xcard-persist roundrobin-persist gpu-switch-probe worker-switch gpu-owner examples train bench-hybridmem rwkvx-generate rfa-generate rfa-train rfa-lora-merge quantize-model pth-convert swarm swarm-bin compare-helper compare-test compare-test-quick $(MODULES) test-vocoder-math test-vocoder-ref test-vocoder-ops test-vocoder-aux-ref test-vocoder-codec-ref test-dit-ref test-dit-ops test-rife-ref test-rife-ops test-matvec-rows test-matvec-tree test-gemm-rows test-matvec-q80-multi test-hc-pair test-xchg-post test-fused-gate-add

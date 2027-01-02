@@ -84,6 +84,30 @@ typedef enum ft_tt_op_ikattn_field {
 #define FT_TT_OP_IKATTN_SEED_PAGES(q_rows) (4u * (((q_rows) + 1u) / 2u) + 4u)
 /** Byte 3 of the heads word: the output gate fused (resident_ikattn_protocol.h kIkFlagGate). */
 #define FT_TT_OP_IKATTN_FLAG_GATE 1u
+/** Byte 3, request.flags (resident_ikattn_protocol.h): only the live blocks run (kIkFlagLive); PRE: the pre-ops'
+ *  reads under one barrier (kIkFlagBatch), the zeros and the seed's constants written once a residency
+ *  (kIkFlagOnce). */
+#define FT_TT_OP_IKATTN_FLAG_LIVE 2u
+#define FT_TT_OP_IKATTN_FLAG_BATCH 4u
+#define FT_TT_OP_IKATTN_FLAG_ONCE 8u
+/** PRE: the group's pre-ops split by role (kIkFlagRoles, resident_ikattn_protocol.h §4c): the K and V rows computed
+ *  once a group. The descriptor carries ft_tt_op_ikattn_roles_extension()'s block in the parameter slot after its
+ *  extension. */
+#define FT_TT_OP_IKATTN_FLAG_ROLES 16u
+#define FT_TT_OP_IKATTN_FLAGS (FT_TT_OP_IKATTN_FLAG_LIVE | FT_TT_OP_IKATTN_FLAG_BATCH | FT_TT_OP_IKATTN_FLAG_ONCE | \
+                               FT_TT_OP_IKATTN_FLAG_ROLES)
+/** request.reds, test only (kIkRed*): the window one block late (with live), the sinks once (with once), the K
+ *  member's K row never written (with roles). */
+#define FT_TT_OP_IKATTN_RED_LIVE 1u
+#define FT_TT_OP_IKATTN_RED_ONCE 2u
+#define FT_TT_OP_IKATTN_RED_ROLES 4u
+/** A member's role in its group's pre-ops (§4c). */
+#define FT_TT_OP_IKATTN_ROLE_ALL 0u
+#define FT_TT_OP_IKATTN_ROLE_K 1u
+#define FT_TT_OP_IKATTN_ROLE_V 2u
+#define FT_TT_OP_IKATTN_ROLE_Q 3u
+/** Bytes of the PRE sync words at the end of CB_BSTAGE (§4b's two, §4c's two), zeroed by the host before a boot. */
+#define FT_TT_OP_IKATTN_PRE_SYNC_BYTES 16u
 
 /* CB indices (the compile-time args the triad is built with): the plain op's sixteen, then
  * the relative query, the bias block, the seed tiles and the bias staging. */
@@ -113,9 +137,10 @@ int ft_tt_op_ikattn_place_cbs(const ft_tt_op_ikattn_residency *residency,
                               void *buffer, size_t buffer_bytes, uint64_t *out_mask);
 
 /**
- * The `ikattn_pre` program's two sync words (resident_ikattn_protocol.h §4b): the last 8 bytes of CB_BSTAGE in a
- * placement ft_tt_op_ikattn_place_cbs() made. The host writes them zero before the residency boots (L1 outlives a
- * process: a value left from the last one would pass the first wait). 0 when the placement has no CB_BSTAGE.
+ * The `ikattn_pre` program's four sync words (resident_ikattn_protocol.h §4b, §4c): the last
+ * FT_TT_OP_IKATTN_PRE_SYNC_BYTES of CB_BSTAGE in a placement ft_tt_op_ikattn_place_cbs() made. The host writes them
+ * zero before the residency boots (L1 outlives a process: a value left from the last one would pass the first wait).
+ * 0 when the placement has no CB_BSTAGE.
  */
 uint32_t ft_tt_op_ikattn_pre_sync_address(const ft_tt_launch_cb_entry entries[FT_TT_OP_IKATTN_CB_COUNT]);
 
@@ -135,13 +160,15 @@ typedef struct ft_tt_op_ikattn_request {
     ft_tt_op_operand output;
     uint32_t gated;          /**< 1: out = sigmoid(gate) x attention in fp32 (the gate's address in the extension,
                               *   ft_tt_op_ikattn_gate_extension()); 0: the attention alone */
+    uint32_t flags;          /**< FT_TT_OP_IKATTN_FLAGS' bits; not the gate */
+    uint32_t reds;           /**< FT_TT_OP_IKATTN_RED_* (test only); 0 */
 } ft_tt_op_ikattn_request;
 
 /**
  * Encode `request` into the sixteen words. Pure.
  *
  * @return FT_TT_OK; FT_TT_EINVAL on what ft_tt_op_attention_parameters() refuses for a decode
- *         descriptor, a group past head 31, or a field past its byte. The aux operand has no
+ *         descriptor, a group past head 31, a field past its byte, or an unknown flag. The aux operand has no
  *         coordinate of its own: it must be on query's.
  */
 int ft_tt_op_ikattn_parameters(const ft_tt_op_ikattn_request *request,
@@ -198,6 +225,18 @@ typedef struct ft_tt_op_ikattn_pre {
 #define FT_TT_OP_IKATTN_CONV 4u
 
 int ft_tt_op_ikattn_pre_extension(const ft_tt_op_ikattn_pre *pre, uint32_t out_words[FT_TT_OP_IKATTN_WORDS]);
+
+/** §4c's block for one member: its role, the run's ticket (nonzero, rising a residency, the same for the group's
+ *  three descriptors) and the NoC coordinates of its group's K, V and Q members (queue coordinates). */
+typedef struct ft_tt_op_ikattn_roles {
+    uint32_t role;   /**< FT_TT_OP_IKATTN_ROLE_K / _V / _Q */
+    uint32_t ticket;
+    uint16_t k_x, k_y, v_x, v_y, q_x, q_y;
+} ft_tt_op_ikattn_roles;
+
+/** @return FT_TT_OK; FT_TT_EINVAL for a role past Q, ROLE_ALL (no block needed), a zero ticket or a coordinate past
+ *  0xFFFF */
+int ft_tt_op_ikattn_roles_extension(const ft_tt_op_ikattn_roles *roles, uint32_t out_words[FT_TT_OP_IKATTN_WORDS]);
 
 /**
  * The fused gate's operand into an extension block (words 14 bits 16-31 and 15; word 14's low half, the PRE flags,

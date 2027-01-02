@@ -141,6 +141,7 @@ typedef CUresult (*pfn_cuCtxEnablePeerAccess)(CUcontext, unsigned int);
 typedef CUresult (*pfn_cuModuleLoadData)(CUmodule *, const void *);
 typedef CUresult (*pfn_cuModuleUnload)(CUmodule);
 typedef CUresult (*pfn_cuModuleGetFunction)(CUfunction *, CUmodule, const char *);
+typedef CUresult (*pfn_cuFuncSetSharedMemConfig)(CUfunction, int);   /* CUsharedconfig: 2 = eight-byte banks */
 typedef CUresult (*pfn_cuLaunchKernel)(CUfunction,
     unsigned int, unsigned int, unsigned int,   /* grid  */
     unsigned int, unsigned int, unsigned int,   /* block */
@@ -246,6 +247,7 @@ static pfn_cuDeviceCanAccessPeer p_cuDeviceCanAccessPeer = NULL;
 static pfn_cuCtxEnablePeerAccess p_cuCtxEnablePeerAccess = NULL;
 static pfn_cuModuleUnload      p_cuModuleUnload      = NULL;
 static pfn_cuModuleGetFunction p_cuModuleGetFunction = NULL;
+static pfn_cuFuncSetSharedMemConfig p_cuFuncSetSharedMemConfig = NULL;   /* optional (fc_cuda_gemm.c) */
 static pfn_cuLaunchKernel      p_cuLaunchKernel      = NULL;
 static pfn_cuStreamCreate      p_cuStreamCreate      = NULL;
 static pfn_cuStreamDestroy     p_cuStreamDestroy     = NULL;
@@ -485,14 +487,23 @@ struct fc_cuda_ctx {
     CUmodule   mod_voc;     /* vocoder_ops.ptx (fc_cuda_vocoder.c) */
     CUmodule   mod_rife;    /* rife_ops.ptx (fc_cuda_rife.c) */
     CUmodule   mod_rows;    /* matvec_rows.ptx (fc_cuda_rows.c) */
+    CUmodule   mod_gemm;    /* gemm_rows.ptx (fc_cuda_gemm.c) */
     CUmodule   mod_xboard;  /* xboard.ptx (fc_xboard.c) */
+    CUmodule   mod_iq;      /* matvec_iq.ptx (fc_cuda_iq.c) */
 
     /* Kernel function handles (resolved from this context's modules) */
     CUfunction kern_add;
     CUfunction kern_copy_2d;   /* optional: absent from older PTX headers */
     CUfunction kern_xchg_2d;   /* optional, as kern_copy_2d */
+    CUfunction kern_xchg_post_2d;   /* optional, as kern_copy_2d */
     CUfunction kern_widen_bf16;   /* optional, as kern_copy_2d */
     CUfunction kern_widen_bf16_rows;   /* optional: a row per block (fc_widen_bf16_ctx, when the shape fits) */
+    CUfunction kern_gemm_nt_f32;      /* gemm_rows (fc_cuda_gemm.c) */
+    CUfunction kern_gemm_nt_bf16;
+    CUfunction kern_attn_prefill_qt;
+    CUfunction kern_gemm_nt_f32_w;
+    CUfunction kern_gemm_nt_bf16_w;
+    CUfunction kern_gemm_nt_f32_b, kern_gemm_nt_bf16_b;   /* the big tile (128 x 128), NULL on an older header */
     CUfunction kern_mul;
     CUfunction kern_silu;
     CUfunction kern_rms_norm;
@@ -529,6 +540,7 @@ struct fc_cuda_ctx {
     CUfunction kern_matvec_f32_nx8;
     CUfunction kern_matvec_q80_r4c8; /* Q8_0 prefill tile: 4 rows x 8 cols a thread */
     CUfunction kern_matvec_q80_multi; /* parts of one x in one launch (optional) */
+    CUfunction kern_matvec_q80_multi_nx2; /* the same on 2 rows (optional) */
     CUfunction kern_matvec_q80_r4c3; /* exact-width tiles for 3 / 4 / 5 columns */
     CUfunction kern_matvec_q80_r4c4;
     CUfunction kern_matvec_q80_r4c5;
@@ -604,6 +616,7 @@ struct fc_cuda_ctx {
     CUfunction kern_ssm_decay_gate;     /* SSM glue: softplus decay gate */
     CUfunction kern_ssm_qknorm_gqa;     /* SSM glue: L2-norm + GQA repeat */
     CUfunction kern_fused_multi;        /* from mod_fused (fused_layer.ptx) */
+    CUfunction kern_fused_gate_add;     /* optional, from mod_fused */
     CUfunction kern_attn_qknorm_rope;
     CUfunction kern_attn_qknorm_rope_dpos;   /* optional: absent from an older PTX */
     CUfunction kern_topk_blockmax;      /* from mod_topk (topk_logits.ptx) */
@@ -625,6 +638,7 @@ struct fc_cuda_ctx {
     CUfunction kern_qsa_select_topk;
     CUfunction kern_qsa_attn_decode_q4;
     CUfunction kern_qsa_attn_decode;
+    CUfunction kern_qsa_attn_rows[5];        /* [FC_KV_*]: f16 / Q8_0 rows launches (optional) */
     CUfunction kern_qsa_attn_decode_kvt[5];  /* [FC_KV_*]: [0] unused, f16, Q8_0; NULL when the
                                                 PTX predates them */
     CUfunction kern_qsa_kv_append_kvt;
@@ -753,8 +767,15 @@ struct fc_cuda_ctx {
     /* Warp-per-row dense matvecs (matvec_rows.ptx, fc_cuda_rows.c); NULL on an older PTX header. */
     CUfunction kern_matvec_f32_wr, kern_matvec_f16_wr, kern_matvec_bf16_wr;
     CUfunction kern_matvec_f32_wr2, kern_matvec_f16_wr2, kern_matvec_bf16_wr2;   /* two rows (NULL: an older header) */
+    /* The tree kernels of the same module: [f32, f16, bf16][1 column, nx2, nx, nx8]; wt_off: the block-per-row
+     * kernels instead (fc_matvec_tree_set_ctx, FC_MATVEC_TREE=0). */
+    CUfunction kern_matvec_wt[3][4];
+    int wt_off;
     /* Cross-board row gathers (xboard.ptx, fc_xboard.c); NULL on an older PTX header. */
     CUfunction kern_xb_gather;
+    /* IngotQuant (matvec_iq.ptx, fc_cuda_iq.c): [N - 4][aligned, bytes] matvecs and the dequant; NULL on an older
+     * PTX header. */
+    CUfunction kern_iq_mv[5][2], kern_iq_dq[5];
 
     /* Lazily-allocated device scratch for fc_topk_logits_slots_ctx: the
      * fast path's chunk maxima and candidates, the fallback tree's two
@@ -907,6 +928,8 @@ static int fc_load_cuda_symbols(void)
         (pfn_cuMemHostGetDevicePointer)dlsym(_fc_libcuda, "cuMemHostGetDevicePointer_v2");
     LOAD(cuModuleUnload);
     LOAD(cuModuleGetFunction);
+    p_cuFuncSetSharedMemConfig =
+        (pfn_cuFuncSetSharedMemConfig)dlsym(_fc_libcuda, "cuFuncSetSharedMemConfig");
     LOAD(cuLaunchKernel);
     LOAD(cuStreamCreate);
     LOAD_V2(cuStreamDestroy);
@@ -1087,7 +1110,11 @@ static void fc_dit_audio_load_kernels(fc_cuda_ctx *ctx);   /* fc_cuda_dit_audio.
 static void fc_vocoder_load_kernels(fc_cuda_ctx *ctx);   /* fc_cuda_vocoder.c */
 static void fc_rife_load_kernels(fc_cuda_ctx *ctx);      /* fc_cuda_rife.c */
 static void fc_rows_load_kernels(fc_cuda_ctx *ctx);      /* fc_cuda_rows.c */
+static int fc_wt_launch(fc_cuda_ctx *ctx, int type, fc_buffer *w, fc_buffer *x, fc_buffer *out, int rows,
+                        int cols, int row_stride, int n);   /* fc_cuda_rows.c */
+static void fc_gemm_load_kernels(fc_cuda_ctx *ctx);      /* fc_cuda_gemm.c */
 static void fc_xb_load_kernels(fc_cuda_ctx *ctx);        /* fc_xboard.c */
+static void fc_iq_load_kernels(fc_cuda_ctx *ctx);        /* fc_cuda_iq.c */
 
 static void fc_ctx_load_kernels(fc_cuda_ctx *ctx)
 {
@@ -1097,7 +1124,9 @@ static void fc_ctx_load_kernels(fc_cuda_ctx *ctx)
     fc_vocoder_load_kernels(ctx);
     fc_rife_load_kernels(ctx);
     fc_rows_load_kernels(ctx);
+    fc_gemm_load_kernels(ctx);
     fc_xb_load_kernels(ctx);
+    fc_iq_load_kernels(ctx);
     {
         const char *elem_names[] = { "fc_add", "fc_mul", "fc_silu" };
         CUfunction *elem_funcs[] = {
@@ -1113,6 +1142,9 @@ static void fc_ctx_load_kernels(fc_cuda_ctx *ctx)
         if (ctx->mod_elem && p_cuModuleGetFunction(&ctx->kern_xchg_2d, ctx->mod_elem,
                                                    "fc_xchg_2d") != CUDA_SUCCESS)
             ctx->kern_xchg_2d = NULL;   /* fc_xchg_2d_async refuses */
+        if (ctx->mod_elem && p_cuModuleGetFunction(&ctx->kern_xchg_post_2d, ctx->mod_elem,
+                                                   "fc_xchg_post_2d") != CUDA_SUCCESS)
+            ctx->kern_xchg_post_2d = NULL;   /* fc_xchg_post_2d_async refuses */
         if (ctx->mod_elem && p_cuModuleGetFunction(&ctx->kern_widen_bf16, ctx->mod_elem,
                                                    "fc_widen_bf16") != CUDA_SUCCESS)
             ctx->kern_widen_bf16 = NULL;   /* fc_widen_bf16_ctx refuses */
@@ -1214,6 +1246,7 @@ static void fc_ctx_load_kernels(fc_cuda_ctx *ctx)
                 { "fc_matvec_f32_nx8", &ctx->kern_matvec_f32_nx8 },
                 { "fc_matvec_q80_r4c8", &ctx->kern_matvec_q80_r4c8 },
                 { "fc_matvec_q80_multi", &ctx->kern_matvec_q80_multi },
+                { "fc_matvec_q80_multi_nx2", &ctx->kern_matvec_q80_multi_nx2 },
                 { "fc_matvec_q80_r4c3", &ctx->kern_matvec_q80_r4c3 },
                 { "fc_matvec_q80_r4c4", &ctx->kern_matvec_q80_r4c4 },
                 { "fc_matvec_q80_r4c5", &ctx->kern_matvec_q80_r4c5 },
@@ -1404,6 +1437,9 @@ static void fc_ctx_load_kernels(fc_cuda_ctx *ctx)
         else if (p_cuModuleGetFunction(&ctx->kern_attn_qknorm_rope_dpos, ctx->mod_fused,
                                        "fc_attn_qknorm_rope_dpos") != CUDA_SUCCESS)
             ctx->kern_attn_qknorm_rope_dpos = NULL;   /* older header */
+        if (ctx->mod_fused && p_cuModuleGetFunction(&ctx->kern_fused_gate_add, ctx->mod_fused,
+                                                    "fc_fused_gate_add") != CUDA_SUCCESS)
+            ctx->kern_fused_gate_add = NULL;   /* older header: fc_fused_gate_add_ctx refuses */
     }
     {
         const char *tk_names[] = { "fc_topk_blockmax", "fc_topk_thresh", "fc_topk_filter",
@@ -1547,6 +1583,12 @@ static void fc_ctx_load_kernels(fc_cuda_ctx *ctx)
             for (int i = 0; i < 5; i++)
                 if (p_cuModuleGetFunction(kvt_funcs[i], ctx->mod_qsa, kvt_names[i]) != CUDA_SUCCESS)
                     *kvt_funcs[i] = NULL;
+            if (p_cuModuleGetFunction(&ctx->kern_qsa_attn_rows[FC_KV_F16], ctx->mod_qsa,
+                                      "fc_qsa_attn_decode_f16_rows") != CUDA_SUCCESS)
+                ctx->kern_qsa_attn_rows[FC_KV_F16] = NULL;
+            if (p_cuModuleGetFunction(&ctx->kern_qsa_attn_rows[FC_KV_Q8], ctx->mod_qsa,
+                                      "fc_qsa_attn_decode_q8_rows") != CUDA_SUCCESS)
+                ctx->kern_qsa_attn_rows[FC_KV_Q8] = NULL;
         }
     }
     {
@@ -1797,7 +1839,9 @@ void fc_cuda_ctx_free(fc_cuda_ctx *ctx)
     if (ctx->mod_voc  && p_cuModuleUnload) p_cuModuleUnload(ctx->mod_voc);
     if (ctx->mod_rife && p_cuModuleUnload) p_cuModuleUnload(ctx->mod_rife);
     if (ctx->mod_rows && p_cuModuleUnload) p_cuModuleUnload(ctx->mod_rows);
+    if (ctx->mod_gemm && p_cuModuleUnload) p_cuModuleUnload(ctx->mod_gemm);
     if (ctx->mod_xboard && p_cuModuleUnload) p_cuModuleUnload(ctx->mod_xboard);
+    if (ctx->mod_iq && p_cuModuleUnload) p_cuModuleUnload(ctx->mod_iq);
 
     if (ctx->topk_scratch && p_cuMemFree)
         p_cuMemFree(ctx->topk_scratch);
@@ -2655,6 +2699,50 @@ int fc_xchg_2d_async(fc_buffer *dst, size_t own_off, size_t peer_off, size_t dst
     fc_ctx_leave();
     if (err != CUDA_SUCCESS) {
         fprintf(stderr, "[fc_cuda] xchg_2d launch failed: %d\n", (int)err);
+        return -1;
+    }
+    return 0;
+}
+
+int fc_xchg_post_2d_async(fc_buffer *dst, fc_buffer *peer_dst, size_t own_off, size_t peer_off,
+                          size_t dst_pitch, fc_buffer *own, fc_buffer *peer, size_t src_pitch,
+                          size_t width, size_t height, fc_buffer *sync, fc_buffer *peer_sync,
+                          int slot, int push, fc_cuda_ctx *stream_ctx)
+{
+    fc_buffer *far = push ? peer_dst : peer;   /* the buffer read or written over the link */
+    if (!dst || !own || !far || !sync || !peer_sync || width == 0 || height == 0 ||
+        height > FC_XCHG_POST_MAX_ROWS || slot < 0 || (push != 0 && push != 1))
+        return -1;
+    if (!fc_cuda_ctx_available(stream_ctx) || !stream_ctx->kern_xchg_post_2d ||
+        dst->owner != stream_ctx || own->owner != stream_ctx || sync->owner != stream_ctx ||
+        !fc_cuda_ctx_available(far->owner) || far->owner == stream_ctx ||
+        peer_sync->owner != far->owner)
+        return -1;
+    const size_t sb = (size_t)(slot + 1) * FC_XCHG_SYNC_BYTES;
+    const size_t rows = (height - 1) * src_pitch + width, drows = (height - 1) * dst_pitch + width;
+    if (sb > sync->size || sb > peer_sync->size || width > dst_pitch || width > src_pitch ||
+        own_off + drows > dst->size || peer_off + drows > dst->size || rows > own->size ||
+        (push ? own_off + drows > far->size : rows > far->size))
+        return -1;
+    if ((dst->dptr | own->dptr | far->dptr | own_off | peer_off | dst_pitch | src_pitch | width) &
+        15)
+        return -1;   /* 16-byte units only */
+    CUdeviceptr o = own->dptr, d = dst->dptr, p = push ? 0 : far->dptr, pd = push ? far->dptr : 0;
+    CUdeviceptr sy = sync->dptr + (size_t)slot * FC_XCHG_SYNC_BYTES;
+    CUdeviceptr ps = peer_sync->dptr + (size_t)slot * FC_XCHG_SYNC_BYTES;
+    int w16 = (int)(width / 16), sp16 = (int)(src_pitch / 16), dp16 = (int)(dst_pitch / 16);
+    int oo16 = (int)(own_off / 16), po16 = (int)(peer_off / 16);
+    unsigned int threads = 256, gx = (unsigned int)((w16 + 255) / 256);
+    if (gx > 8)
+        gx = 8;
+    if (fc_ctx_enter(stream_ctx) != 0)
+        return -1;
+    void *args[] = { &o, &p, &d, &pd, &w16, &sp16, &dp16, &oo16, &po16, &sy, &ps, &push };
+    CUresult err = fcw_cuLaunchKernel(stream_ctx->kern_xchg_post_2d, gx, (unsigned int)height, 2,
+                                      threads, 1, 1, 0, stream_ctx->stream, args, NULL);
+    fc_ctx_leave();
+    if (err != CUDA_SUCCESS) {
+        fprintf(stderr, "[fc_cuda] xchg_post_2d launch failed: %d\n", (int)err);
         return -1;
     }
     return 0;
@@ -3599,6 +3687,9 @@ void fc_matvec_f32_ctx(fc_cuda_ctx *ctx, fc_buffer *w, fc_buffer *x,
     if (!fc_cuda_ctx_available(ctx) || !ctx->kern_matvec_f32 || !w || !x || !out)
         return;
 
+    if (fc_wt_launch(ctx, 0, w, x, out, rows, cols, row_stride, 1) == 0)   /* the same bits, one warp a row */
+        return;
+
     int threads = 256;
     unsigned int shared_bytes = (unsigned int)(threads * sizeof(float));
 
@@ -3629,6 +3720,9 @@ void fc_matvec_f16_ctx(fc_cuda_ctx *ctx, fc_buffer *w, fc_buffer *x,
                        fc_buffer *out, int rows, int cols, int row_stride)
 {
     if (!fc_cuda_ctx_available(ctx) || !ctx->kern_matvec_f16 || !w || !x || !out)
+        return;
+
+    if (fc_wt_launch(ctx, 1, w, x, out, rows, cols, row_stride, 1) == 0)   /* the same bits, one warp a row */
         return;
 
     int threads = 256;
@@ -3663,6 +3757,9 @@ void fc_matvec_bf16_ctx(fc_cuda_ctx *ctx, fc_buffer *w, fc_buffer *x,
 {
     if (!fc_cuda_ctx_available(ctx) || !ctx->kern_matvec_bf16 ||
         !w || !x || !out)
+        return;
+
+    if (fc_wt_launch(ctx, 2, w, x, out, rows, cols, row_stride, 1) == 0)   /* the same bits, one warp a row */
         return;
 
     int threads = 256;
@@ -4010,6 +4107,41 @@ void fc_matvec_q80_nx_ctx(fc_cuda_ctx *ctx, fc_buffer *w, fc_buffer *x,
                         n, FC_Q80_ROWS_PER_BLOCK_HOST, 0, 0);
 }
 
+int fc_matvec_q80_multi_nx_ctx(fc_cuda_ctx *ctx, int n_parts, fc_buffer *const *w,
+                               fc_buffer *const *out, const int *rows, const int *row_stride,
+                               fc_buffer *x, int cols, int n)
+{
+    /* fc_matvec_q80_nx_ctx at n = 2 runs fc_matvec_q80_nx2 (no row tile below 3 columns, the
+     * 2-wide tile with FC_NX1_DIRECT on): only that kernel's shape is mirrored here */
+    if (!fc_cuda_ctx_available(ctx) || !ctx->kern_matvec_q80_multi_nx2 || !ctx->kern_matvec_q80_nx2 ||
+        !fc_nx1_direct() || n != 2 || !x || cols <= 0 || n_parts < 1 || n_parts > FC_MATVEC_Q80_MULTI)
+        return -1;
+    fc_q80_multi_args m;
+    memset(&m, 0, sizeof(m));
+    int blocks = 0;
+    for (int p = 0; p < n_parts; p++) {
+        if (!w[p] || !out[p] || rows[p] <= 0)
+            return -1;
+        m.w[p] = w[p]->dptr;
+        m.out[p] = out[p]->dptr;
+        m.rows[p] = rows[p];
+        m.stride[p] = row_stride[p];
+        blocks += (rows[p] + FC_Q80_ROWS_PER_BLOCK_HOST - 1) / FC_Q80_ROWS_PER_BLOCK_HOST;
+        m.end[p] = blocks;
+    }
+    const int sh_floats = FC_NX2_COLS_HOST * FC_NX_CHUNK_HOST;   /* fc_matvec_nx_launch's 2-wide tile */
+    if (fc_ctx_enter(ctx) != 0)
+        return 0;
+    void *args[] = { &m, &n_parts, &x->dptr, &cols, &n };
+    CUresult err = fcw_cuLaunchKernel(ctx->kern_matvec_q80_multi_nx2, (unsigned int)blocks, 1, 1,
+                                      256, 1, 1, (unsigned int)(sh_floats * sizeof(float)),
+                                      ctx->stream, args, NULL);
+    fc_ctx_leave();
+    if (err != CUDA_SUCCESS)
+        fprintf(stderr, "[fc_cuda] matvec_q80_multi_nx2 launch failed: %d\n", err);
+    return 0;
+}
+
 /* The shipped parity tile for batch width n (bench_q80_ksplit on sm_37, FFN down):
  * r1c1, r1c2, r2c3, r2c4, r2c5, then r2c8 up to 8 columns and r4c8 past that. */
 static void fc_q80p_tile_for(int n, int *r, int *nc)
@@ -4073,6 +4205,9 @@ void fc_matvec_f32_nx_ctx(fc_cuda_ctx *ctx, fc_buffer *w, fc_buffer *x,
         return;
     }
 
+    if (fc_wt_launch(ctx, 0, w, x, out, rows, cols, row_stride, n) == 0)   /* the same bits, one warp a row */
+        return;
+
     int tile = fc_nx_tile_cols(n, ctx->kern_matvec_f32_nx8,
                                ctx->kern_matvec_f32_nx2);
     CUfunction kern = (tile == FC_NX8_COLS_HOST) ? ctx->kern_matvec_f32_nx8
@@ -4116,6 +4251,9 @@ void fc_matvec_f16_nx_ctx(fc_cuda_ctx *ctx, fc_buffer *w, fc_buffer *x,
         return;
     }
 
+    if (fc_wt_launch(ctx, 1, w, x, out, rows, cols, row_stride, n) == 0)   /* the same bits, one warp a row */
+        return;
+
     int tile = fc_nx_tile_cols(n, ctx->kern_matvec_f16_nx8,
                                ctx->kern_matvec_f16_nx2);
     CUfunction kern = (tile == FC_NX8_COLS_HOST) ? ctx->kern_matvec_f16_nx8
@@ -4158,6 +4296,9 @@ void fc_matvec_bf16_nx_ctx(fc_cuda_ctx *ctx, fc_buffer *w, fc_buffer *x,
         fc_matvec_bf16_ctx(ctx, w, x, out, rows, cols, row_stride);
         return;
     }
+
+    if (fc_wt_launch(ctx, 2, w, x, out, rows, cols, row_stride, n) == 0)   /* the same bits, one warp a row */
+        return;
 
     int tile = fc_nx_tile_cols(n, ctx->kern_matvec_bf16_nx8,
                                ctx->kern_matvec_bf16_nx2);
@@ -5087,6 +5228,31 @@ void fc_fused_multi_ctx(fc_cuda_ctx *ctx, fc_buffer *desc, int nseg,
     fc_ctx_leave();
     if (err != CUDA_SUCCESS)
         fprintf(stderr, "[fc_cuda] fused_multi launch failed: %d\n", err);
+}
+
+int fc_fused_gate_add_available_ctx(fc_cuda_ctx *ctx)
+{
+    return fc_cuda_ctx_available(ctx) && ctx->kern_fused_gate_add ? 1 : 0;
+}
+
+int fc_fused_gate_add_ctx(fc_cuda_ctx *ctx, fc_buffer *a, fc_buffer *b, fc_buffer *s,
+                          fc_buffer *out, int n)
+{
+    if (!fc_cuda_ctx_available(ctx) || !ctx->kern_fused_gate_add || !a || !b || !s || !out ||
+        n <= 0 || a->size < (size_t)n * sizeof(float) || b->size < (size_t)n * sizeof(float) ||
+        out->size < (size_t)n * sizeof(float) || s->size < sizeof(float))
+        return -1;
+    if (fc_ctx_enter(ctx) != 0)
+        return -1;
+    void *args[] = { &a->dptr, &b->dptr, &s->dptr, &out->dptr, &n };
+    CUresult err = fcw_cuLaunchKernel(ctx->kern_fused_gate_add, (unsigned int)((n + 255) / 256),
+                                      1, 1, 256, 1, 1, 0, ctx->stream, args, NULL);
+    fc_ctx_leave();
+    if (err != CUDA_SUCCESS) {
+        fprintf(stderr, "[fc_cuda] fused_gate_add launch failed: %d\n", (int)err);
+        return -1;
+    }
+    return 0;
 }
 
 /* The fused QK-norm + RoPE launch at host position pos, or (dpos) at device int dpos[0]. */
@@ -9059,6 +9225,20 @@ static int fc_hc_norm_streams(void)
     return on;
 }
 
+/* FC_HC_NX4_ONE (default on; 0 = the fused launch): a one-token Q8_0 / lanes mixer takes the
+ * batched path too, the norm by stream then the nx4 tile with one token in it. Same sums and
+ * bits per token as the fused launch (a batched token already equals a one-token call); the
+ * norm runs once instead of in each of the 33 row blocks. Process-constant. */
+static int fc_hc_nx4_one(void)
+{
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("FC_HC_NX4_ONE");
+        on = !(e && e[0] == '0');
+    }
+    return on;
+}
+
 /* Kernel arguments of one mixer call, in device form. */
 typedef struct {
     CUdeviceptr X, y, injp, Xo, gamma, wd, wj, wu, lo, inj, xn, m;
@@ -9067,15 +9247,19 @@ typedef struct {
 } fc_hc_args;
 
 /* Launch 1 for the whole batch: fused (one token, or rows without vector loads), else the norm
- * then the token-tiled [D;J] (2-token tiles for Q8_0 / lanes n = 2..4). */
+ * then the token-tiled [D;J] (2-token tiles for Q8_0 / lanes n = 1..4). */
 static int fc_hc_launch_down(fc_cuda_ctx *ctx, int wt, fc_hc_args *a, size_t norm_shared)
 {
     const int rows = a->lr + (a->wj ? a->hc : 0);
     const unsigned row_blocks = (unsigned)((rows + FC_HC_WARPS - 1) / FC_HC_WARPS);
     /* Q8_0 / lanes n = 2..4: the norm then 2-token tiles (lanes us at n = 2 / 3 / 4: 63.7 / 78.6 /
-     * 79.8 vs 87.1 fused / 128.1 / 144.7 below; same sums, same bits) */
-    const int nx4 = wt >= 2 && ctx->kern_hc_down_nx4[wt] && a->n >= 2 && a->n <= FC_HC_NX4_MAX &&
-                    a->dvec && (a->hc * a->e) % FC_HC_NX4_STAGE == 0;
+     * 79.8 vs 87.1 fused / 128.1 / 144.7 below; same sums, same bits). n = 1 too with
+     * FC_HC_NX4_ONE and the norm by stream, outside a megakernel recording (a recorded
+     * one-token chain keeps the fused launch). */
+    const int one = a->n == 1 && fc_hc_nx4_one() && fc_hc_norm_streams() && ctx->kern_hc_norm_s &&
+                    a->e <= FC_HC_NORM_PT_HOST * FC_HC_THREADS && !fc_mk_rec_cur;
+    const int nx4 = wt >= 2 && ctx->kern_hc_down_nx4[wt] && (a->n >= 2 || one) &&
+                    a->n <= FC_HC_NX4_MAX && a->dvec && (a->hc * a->e) % FC_HC_NX4_STAGE == 0;
     if (!nx4 && (a->n <= fc_hc_fused_max(wt) || !a->dvec || (a->hc * a->e) % FC_HC_STAGE != 0)) {
         void *args[] = { &a->X, &a->y, &a->injp, &a->Xo, &a->gamma, &a->wd, &a->wj, &a->ds,
                          &a->lo, &a->inj, &a->xn, &a->e, &a->hc, &a->lr, &a->eps, &a->dvec };
@@ -9579,6 +9763,68 @@ int fc_qsa_attn_decode_kvt_ctx(fc_cuda_ctx *ctx, fc_buffer *q, fc_buffer *z,
     return rc;
 }
 
+#define FC_QSA_ROWS_MAX_HOST 4   /* qsa_decode.cu FC_QSA_ROWS_MAX */
+
+int fc_qsa_attn_rows_available_ctx(fc_cuda_ctx *ctx, int kv_type)
+{
+    return fc_qsa_decode_available_ctx(ctx) && (kv_type == FC_KV_F16 || kv_type == FC_KV_Q8) &&
+           ctx->kern_qsa_attn_rows[kv_type] && ctx->kern_attn_flash_decode_combine_gated;
+}
+
+int fc_qsa_attn_decode_rows_ctx(fc_cuda_ctx *ctx, int n, fc_buffer *const *q,
+                                fc_buffer *const *k_cache, fc_buffer *const *v_cache,
+                                fc_buffer *const *sel, fc_buffer *const *pos, fc_buffer *m_scr,
+                                fc_buffer *l_scr, fc_buffer *acc_scr, fc_buffer *z,
+                                fc_buffer *out, int n_head, int n_head_kv, int head_dim,
+                                int max_seq, int cr, int budget_blocks, int split_len,
+                                float scale, int kv_type)
+{
+    if (!fc_qsa_attn_rows_available_ctx(ctx, kv_type) || n < 1 || n > FC_QSA_ROWS_MAX_HOST ||
+        !q || !k_cache || !v_cache || !sel || !pos || !m_scr || !l_scr || !acc_scr || !z || !out)
+        return -1;
+    const int splits = fc_qsa_attn_check(n_head, n_head_kv, head_dim, cr, budget_blocks,
+                                         split_len);
+    if (splits < 0)
+        return -1;
+    const size_t cache_bytes = (size_t)n_head_kv * (size_t)max_seq *
+                               fc_kv_row_bytes(kv_type, head_dim);
+    const size_t part = (size_t)n * (size_t)n_head * (size_t)splits * sizeof(float);
+    const size_t rowf = (size_t)n * (size_t)n_head * (size_t)head_dim * sizeof(float);
+    if (cache_bytes == 0 || m_scr->size < part || l_scr->size < part ||
+        acc_scr->size < part * (size_t)head_dim || z->size < rowf || out->size < rowf)
+        return -1;
+    struct { CUdeviceptr q[FC_QSA_ROWS_MAX_HOST], k[FC_QSA_ROWS_MAX_HOST],
+             v[FC_QSA_ROWS_MAX_HOST], sel[FC_QSA_ROWS_MAX_HOST], pos[FC_QSA_ROWS_MAX_HOST]; } rows;
+    memset(&rows, 0, sizeof(rows));
+    for (int r = 0; r < n; r++) {
+        if (!q[r] || !k_cache[r] || !v_cache[r] || !sel[r] || !pos[r] ||
+            k_cache[r]->size < cache_bytes || v_cache[r]->size < cache_bytes)
+            return -1;
+        rows.q[r] = q[r]->dptr;
+        rows.k[r] = k_cache[r]->dptr;
+        rows.v[r] = v_cache[r]->dptr;
+        rows.sel[r] = sel[r]->dptr;
+        rows.pos[r] = pos[r]->dptr;
+    }
+    int groups = n_head / n_head_kv;
+    void *args[] = { &rows, &m_scr->dptr, &l_scr->dptr, &acc_scr->dptr, &groups, &head_dim,
+                     &max_seq, &cr, &budget_blocks, &split_len, &scale };
+    if (fc_ctx_enter(ctx) != 0)
+        return -1;
+    CUresult err = fcw_cuLaunchKernel(ctx->kern_qsa_attn_rows[kv_type], (unsigned)splits,
+                                      (unsigned)n_head_kv, (unsigned)n, (unsigned)head_dim, 1, 1,
+                                      fc_qsa_attn_shared_bytes(groups, head_dim, 0), ctx->stream,
+                                      args, NULL);
+    int rc = err == CUDA_SUCCESS ? 0 : -1;
+    if (rc)
+        fprintf(stderr, "[fc_cuda] qsa_attn_decode_rows launch failed: %d\n", err);
+    else   /* row r's heads follow row r - 1's in the partials, z and out */
+        rc = fc_attn_decode_combine_gated_launch(ctx, m_scr, l_scr, acc_scr, z, out, n * n_head,
+                                                 head_dim, splits);
+    fc_ctx_leave();
+    return rc;
+}
+
 /* The decode megakernel's host side: part of this translation unit (see its header). */
 #include "cuda/fc_megak.c"
 #include "cuda/fc_cuda_encoder.c"
@@ -9587,4 +9833,6 @@ int fc_qsa_attn_decode_kvt_ctx(fc_cuda_ctx *ctx, fc_buffer *q, fc_buffer *z,
 #include "cuda/fc_cuda_vocoder.c"
 #include "cuda/fc_cuda_rife.c"
 #include "cuda/fc_cuda_rows.c"
+#include "cuda/fc_cuda_gemm.c"
 #include "cuda/fc_xboard.c"
+#include "cuda/fc_cuda_iq.c"

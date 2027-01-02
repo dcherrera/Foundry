@@ -57,7 +57,8 @@
  *
  * PTX symbols emitted (for embedding into ../cuda/fc_cuda_ptx.h):
  *   FC_PTX_FUSED_LAYER -> kernels fc_fused_multi, fc_attn_qknorm_rope,
- *                         fc_attn_qknorm_rope_dpos (position from a device int)
+ *                         fc_attn_qknorm_rope_dpos (position from a device int),
+ *                         fc_fused_gate_add (a + b * s[0], the fused shared-expert combine)
  *
  * Kepler notes: pure fp32; __shfl_down is the non-_sync Kepler variant.
  */
@@ -1089,3 +1090,27 @@ __global__ void fc_attn_qknorm_rope_dpos(float *q, float *k, const float *q_norm
 }
 
 } /* extern "C" */
+
+/*
+ * fc_fused_gate_add — out = a + b * s[0], the combine of a shared expert whose scalar gate
+ * (s[0] = sigmoid(gate . x)) came out of an fc_fused_multi segment (kind 1, ep 1). It replaces
+ * fc_moe_shexp_dot_gate (b *= s) + fc_add (a + b): the same two ops, pinned (__fmul_rn then
+ * __fadd_rn: no fma contraction), so the same bits; b is left unscaled. Not a megakernel op.
+ * FC_FUSED_GATE_ADD_RED 1 (red proof): one fma instead.
+ */
+#ifndef FC_FUSED_GATE_ADD_RED
+#define FC_FUSED_GATE_ADD_RED 0
+#endif
+#ifndef FC_MEGAK_PRELUDE_CUH
+extern "C" __global__ void fc_fused_gate_add(const float *a, const float *b, const float *s,
+                                             float *out, int n) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) {
+#if FC_FUSED_GATE_ADD_RED == 1
+        out[i] = __fmaf_rn(b[i], s[0], a[i]);
+#else
+        out[i] = __fadd_rn(a[i], __fmul_rn(b[i], s[0]));
+#endif
+    }
+}
+#endif

@@ -159,13 +159,17 @@ typedef struct ft_tt_op_eltwise_request {
     ft_tt_op_operand input_a;
     ft_tt_op_operand input_b; /**< ignored for a unary function */
     ft_tt_op_operand output;
-    /** Nonzero: silu/sigmoid compute ROW 0 of each tile only (a decode strip's live row);
+    /** Nonzero: silu/sigmoid and the tanh gates compute ROW 0 of each tile only (a decode strip's live row);
      *  rows 4-31 of the output are the input copied, not the function. FPU verbs ignore it. */
     uint32_t row0;
+    /** RED (must DIFFER): with row0, the tanh gates' row-0 form computes face 0 only (columns 16-31 of row 0 keep a). */
+    uint32_t red_row0_face1;
 } ft_tt_op_eltwise_request;
 
 /** Word-2 flag of an ELTWISE descriptor. Mirrors kVecEltwiseRow0 -- change both or neither. */
 #define FT_TT_OP_ELTWISE_FLAG_ROW0 1u
+/** Word-2 flag: the red above. Mirrors kVecEltwiseRedRow0Face1. */
+#define FT_TT_OP_ELTWISE_FLAG_RED_ROW0_FACE1 2u
 
 /**
  * Encode `request` into the sixteen words a FT_TT_QUEUE_OP_ELTWISE descriptor points at.

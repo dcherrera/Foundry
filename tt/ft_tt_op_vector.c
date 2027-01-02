@@ -102,7 +102,9 @@ int ft_tt_op_eltwise_parameters(const ft_tt_op_eltwise_request *request,
     memset(out_words, 0, FT_TT_OP_VECTOR_WORDS * sizeof(out_words[0]));
     out_words[FT_TT_OP_VECTOR_FUNCTION] = (uint32_t)request->function;
     out_words[FT_TT_OP_VECTOR_TILE_COUNT] = request->tile_count;
-    out_words[FT_TT_OP_VECTOR_TILE_COLS] = request->row0 ? FT_TT_OP_ELTWISE_FLAG_ROW0 : 0u;
+    out_words[FT_TT_OP_VECTOR_TILE_COLS] = (request->row0 ? FT_TT_OP_ELTWISE_FLAG_ROW0 : 0u) |
+                                           (request->row0 && request->red_row0_face1
+                                                ? FT_TT_OP_ELTWISE_FLAG_RED_ROW0_FACE1 : 0u);
     out_words[FT_TT_OP_VECTOR_DEPTH] =
         ft_tt_op_block_depth(request->tile_count, request->prefetch_tiles);
     out_words[FT_TT_OP_VECTOR_A_X] = request->input_a.x;

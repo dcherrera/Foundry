@@ -3,7 +3,9 @@
 /**
  * @file   fc_cuda_rows.h
  * @brief  Dense matvecs with one warp per row (matvec_rows.cu; one row of x or two), for short rows where the
- *         block-per-row fc_matvec_{f32,f16,bf16}_ctx are bound by their per-row reduction, not by bytes.
+ *         block-per-row fc_matvec_{f32,f16,bf16}_ctx are bound by their per-row reduction, not by bytes. The
+ *         tree kernels of the same module give the block-per-row kernels' bits: fc_matvec_{f32,f16,bf16}{,_nx}_ctx
+ *         take them whenever the shape fits (cols a multiple of 256), so every caller gets them with no change.
  *
  * @status complete
  * @issues None
@@ -39,5 +41,12 @@ int fc_matvec_f16_wr2_ctx(fc_cuda_ctx *ctx, fc_buffer *w, fc_buffer *x, fc_buffe
                           int row_stride);
 int fc_matvec_bf16_wr2_ctx(fc_cuda_ctx *ctx, fc_buffer *w, fc_buffer *x, fc_buffer *out, int rows, int cols,
                            int row_stride);
+
+/* Are the tree kernels (the block-per-row kernels' bits, one warp a row) loaded on ctx? */
+int fc_matvec_tree_available_ctx(fc_cuda_ctx *ctx);
+
+/* on = 0: fc_matvec_{f32,f16,bf16}{,_nx}_ctx launch the block-per-row kernels (tests, timing; FC_MATVEC_TREE=0
+ * at context load does the same); 1: the tree kernels where the shape fits (the default). */
+void fc_matvec_tree_set_ctx(fc_cuda_ctx *ctx, int on);
 
 #endif /* FC_CUDA_ROWS_H */

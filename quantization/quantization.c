@@ -360,7 +360,7 @@ fq_tensor* fq_quantize_ternary(const float* data, int64_t* shape, int ndim) {
     qt->scales[0] = gamma;
 
     /* Quantize: round(data[i] / γ), clamp to {-1, 0, +1} */
-    int8_t* temp = malloc(qt->numel);
+    int8_t* temp = malloc(qt->numel > 0 ? (size_t)qt->numel : 1);
     if (!temp) { fq_free(qt); return NULL; }
 
     float inv_gamma = 1.0f / gamma;
@@ -388,7 +388,7 @@ fq_tensor* fq_quantize_ternary_threshold(const float* data, int64_t* shape, int 
     qt->scales[0] = threshold; /* reconstruction: ternary_value * scale */
 
     /* Quantize to {-1, 0, +1} */
-    int8_t* temp = malloc(qt->numel);
+    int8_t* temp = malloc(qt->numel > 0 ? (size_t)qt->numel : 1);
     if (!temp) { fq_free(qt); return NULL; }
 
     for (int64_t i = 0; i < qt->numel; i++) {
@@ -433,7 +433,7 @@ fq_tensor* fq_quantize_ternary_per_channel(const float* data, int64_t* shape, in
     }
 
     /* Second pass: quantize */
-    int8_t* temp = malloc(qt->numel);
+    int8_t* temp = malloc(qt->numel > 0 ? (size_t)qt->numel : 1);
     if (!temp) { fq_free(qt); return NULL; }
 
     for (int64_t i = 0; i < qt->numel; i++) {
@@ -488,7 +488,7 @@ float* fq_dequantize(fq_tensor* qt) {
     if (!data) return NULL;
 
     if (qt->dtype == FQ_TERNARY) {
-        int8_t* temp = malloc(qt->numel);
+        int8_t* temp = malloc(qt->numel > 0 ? (size_t)qt->numel : 1);
         if (!temp) { free(data); return NULL; }
 
         unpack_ternary((const uint8_t*)qt->data, qt->numel, temp);
@@ -528,7 +528,7 @@ float* fq_dequantize(fq_tensor* qt) {
         }
     } else {
         /* INT4 */
-        int8_t* temp = malloc(qt->numel);
+        int8_t* temp = malloc(qt->numel > 0 ? (size_t)qt->numel : 1);
         if (!temp) {
             free(data);
             return NULL;

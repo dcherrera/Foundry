@@ -521,7 +521,7 @@ static bool compute_one_attention(ftq_context *ctx, volatile FTQ_L1_PTR uint32_t
 
         (void)attention_wait_front(ctx, cb_k, depth);
         (void)attention_wait_front(ctx, cb_b, kIkPieces * shape->block_tiles);
-        score_block(ctx, shape, spread, block);
+        score_block(ctx, shape, spread, ik.block0 + block); /* the window's block: its masks */
         FT_TENSIX_UNPACK(ft_tensix_compute_cb_pop_front(cb_k, depth));
         FT_TENSIX_UNPACK(ft_tensix_compute_cb_pop_front(cb_b, kIkPieces * shape->block_tiles));
         (void)attention_wait_front(ctx, cb_s, kIkPieces * spread * shape->block_tiles);

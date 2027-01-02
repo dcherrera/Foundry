@@ -128,6 +128,15 @@ __global__ void fc_xchg_2d(const uint4 *own, const uint4 *peer, uint4 *dst, int 
     }
 }
 
+} /* extern "C" */
+
+/* fc_xchg_post_2d (handshake posted into the waiter's memory); not a megakernel op. */
+#ifndef FC_MEGAK_PRELUDE_CUH
+#include "xchg_post.cuh"
+#endif
+
+extern "C" {
+
 /* The same, a row per blockIdx.y and four values a thread: w's rows stride8 uint2 apart, out's groups (cols / 4) uint4
  * a row. No division per value (fc_widen_bf16's 64-bit one runs slow on sm_37). The launcher takes it when the
  * shapes allow (cols % 4, stride % 8 bytes, w 8- and out 16-byte aligned, rows <= 65535). FC_WIDEN_RED (build flag,

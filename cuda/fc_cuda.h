@@ -426,6 +426,22 @@ int fc_xchg_2d_async(fc_buffer *dst, size_t own_off, size_t peer_off, size_t dst
                      size_t height, fc_buffer *sync, fc_buffer *peer_sync, int slot,
                      fc_cuda_ctx *stream_ctx);
 
+/* fc_xchg_2d with the handshake posted into the waiter's memory (slot word 3, written by the
+ * partner over the link), so the wait is a local read. The same slots and counters as
+ * fc_xchg_2d (FC_XCHG_SYNC_BYTES, zeroed together), so a slot may take either call, as long
+ * as both dies make the same call for an exchange. push 0: pull the partner's rows from peer
+ * (peer_dst unused, may be NULL) once the partner's launch has started. push 1: write the own
+ * rows into peer_dst (the partner's dst, the same layout: own rows at own_off in both) and
+ * end once the partner's rows have landed in dst (peer unused, may be NULL); the caller
+ * guarantees the partner does not read its dst between its previous exchange and this one.
+ * Decode shapes only: height <= FC_XCHG_POST_MAX_ROWS (the grid stays small). Returns -1
+ * (nothing queued) as fc_xchg_2d_async, or on a PTX without fc_xchg_post_2d. */
+#define FC_XCHG_POST_MAX_ROWS 64
+int fc_xchg_post_2d_async(fc_buffer *dst, fc_buffer *peer_dst, size_t own_off, size_t peer_off,
+                          size_t dst_pitch, fc_buffer *own, fc_buffer *peer, size_t src_pitch,
+                          size_t width, size_t height, fc_buffer *sync, fc_buffer *peer_sync,
+                          int slot, int push, fc_cuda_ctx *stream_ctx);
+
 /* ================================================================
  * Dispatch thresholds
  *
@@ -580,6 +596,12 @@ void fc_matvec_q80_ctx(fc_cuda_ctx *ctx, fc_buffer *w, fc_buffer *x,
 int fc_matvec_q80_multi_ctx(fc_cuda_ctx *ctx, int n_parts, fc_buffer *const *w,
                             fc_buffer *const *out, const int *rows, const int *row_stride,
                             fc_buffer *x, int cols);
+/* The same parts on n = 2 token-major rows of x (out[p]: 2 rows of rows[p] floats): every output
+ * has the bits of fc_matvec_q80_nx_ctx on its part at n = 2 (fc_matvec_q80_multi_nx2). 0, or -1
+ * for any other n, without the kernels or with bad arguments (nothing launched). */
+int fc_matvec_q80_multi_nx_ctx(fc_cuda_ctx *ctx, int n_parts, fc_buffer *const *w,
+                               fc_buffer *const *out, const int *rows, const int *row_stride,
+                               fc_buffer *x, int cols, int n);
 /* Bonsai native ternary (GGUF type 42, Q2_0_g128): conditional add/sub, no
  * dequant. Repack via fc_repack_weight(42, ...). Row pair per warp. */
 void fc_matvec_q2_0_ctx(fc_cuda_ctx *ctx, fc_buffer *w, fc_buffer *x,
@@ -975,6 +997,14 @@ fc_buffer *fc_fused_build_ctx(fc_cuda_ctx *ctx, const fc_fused_seg *segs,
  * kernel. desc/total_blocks/shared_bytes come from fc_fused_build_ctx. */
 void fc_fused_multi_ctx(fc_cuda_ctx *ctx, fc_buffer *desc, int nseg,
                         int total_blocks, int shared_bytes, fc_buffer *x);
+
+/* out = a + b * s[0] over n floats (s: one device float, e.g. a kind 1 / ep 1 segment's
+ * sigmoid gate): fc_moe_shexp_dot_gate's scale then fc_add in one launch, the same two ops
+ * (b is not scaled in place). Returns -1 (nothing queued) on a bad argument or an older PTX. */
+int fc_fused_gate_add_ctx(fc_cuda_ctx *ctx, fc_buffer *a, fc_buffer *b, fc_buffer *s,
+                          fc_buffer *out, int n);
+/* 1 when this context's PTX has fc_fused_gate_add, else 0. */
+int fc_fused_gate_add_available_ctx(fc_cuda_ctx *ctx);
 
 /* Fused per-head QK-RMSNorm + partial NEOX RoPE on Q and K in one launch
  * (replaces fc_qk_rms_norm x2 + fc_rope_neox_partial x2; per-head math
@@ -2322,13 +2352,28 @@ int fc_qsa_attn_decode_kvt_ctx(fc_cuda_ctx *ctx, fc_buffer *q, fc_buffer *z,
                                int head_dim, int max_seq, int cr, int budget_blocks,
                                int split_len, float scale, int kv_type);
 
+/* fc_qsa_attn_decode_kvt_ctx for n (1..4) decode rows of different sequences in one launch
+ * (f16 / Q8_0 KV): row r has its own q, caches, sel and pos; its partials are rows r of m / l /
+ * acc ([n][n_head][splits](, [head_dim])), z and out are [n][n_head * head_dim]. Each row gets the
+ * bits of its one-row launch. 0, or -1 with nothing launched. */
+int fc_qsa_attn_rows_available_ctx(fc_cuda_ctx *ctx, int kv_type);
+int fc_qsa_attn_decode_rows_ctx(fc_cuda_ctx *ctx, int n, fc_buffer *const *q,
+                                fc_buffer *const *k_cache, fc_buffer *const *v_cache,
+                                fc_buffer *const *sel, fc_buffer *const *pos, fc_buffer *m_scr,
+                                fc_buffer *l_scr, fc_buffer *acc_scr, fc_buffer *z,
+                                fc_buffer *out, int n_head, int n_head_kv, int head_dim,
+                                int max_seq, int cr, int budget_blocks, int split_len,
+                                float scale, int kv_type);
+
 #include "cuda/fc_cuda_encoder.h"
 #include "cuda/fc_cuda_dit.h"
 #include "cuda/fc_cuda_dit_audio.h"
 #include "cuda/fc_cuda_vocoder.h"
 #include "cuda/fc_cuda_rife.h"
 #include "cuda/fc_cuda_rows.h"
+#include "cuda/fc_cuda_gemm.h"
 #include "cuda/fc_xboard.h"
+#include "cuda/fc_cuda_iq.h"
 
 #ifdef __cplusplus
 }

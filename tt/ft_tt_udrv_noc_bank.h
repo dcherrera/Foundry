@@ -115,7 +115,8 @@
  *  measurement below, not from this number. Raising the ceiling costs nothing
  *  but `sizeof(ft_tt_udrv_noc_bank)`; claiming a window costs one file
  *  descriptor and one 2 MiB mapping of BAR0. */
-#define FT_TT_UDRV_NOC_BANK_MAX_WINDOWS 128u
+/*  160 since 2027-01 (FT_TT_UDRV_ONE_BANK: the bulk bank holds the whole pool but the register bank's few). */
+#define FT_TT_UDRV_NOC_BANK_MAX_WINDOWS 160u
 
 /** How deep the LRU reuse-distance instrument simulates.
  *

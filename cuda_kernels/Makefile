@@ -35,8 +35,9 @@ ARCH = sm_37
 # ResConv, sigmoid blend) live in rife_ops.cu; C references in ../cuda/fc_rife_ref.c.
 # Dense F32/F16/BF16 matvecs with one warp per row (short rows) live in matvec_rows.cu.
 # Tensor-parallel row gathers over dies on several boards (through mapped host memory) live in xboard.cu.
+# IngotQuant dequant + matvec (packed superblocks read as stored) live in matvec_iq.cu; C reference in ../cuda/fc_iq_ref.c.
 # The decode megakernel (megak_interp.cu) includes the kernel files whose bodies it runs.
-KERNELS = elementwise normalization matvec_q8 matvec_q3k matvec_kquants rope moe_routing moe_expert_group ssm_gated_delta fused_layer topk_logits attention ple_engram qsa_decode qsa_prefill hyper_conn moe_q80h ingot_decode megak_interp audio_encoder dit_audio vocoder_ops dit_ops rife_ops matvec_rows xboard
+KERNELS = elementwise normalization matvec_q8 matvec_q3k matvec_kquants rope moe_routing moe_expert_group ssm_gated_delta fused_layer topk_logits attention ple_engram qsa_decode qsa_prefill hyper_conn moe_q80h ingot_decode megak_interp audio_encoder dit_audio vocoder_ops dit_ops rife_ops matvec_rows xboard gemm_rows matvec_iq
 PTX_FILES = $(KERNELS:=.ptx)
 PTX_HEADER = ../cuda/fc_cuda_ptx.h
 
@@ -99,6 +100,7 @@ megak_interp_actldg.ptx: megak_interp.cu
 moe_q80h.ptx: moe_expert_group.cu
 ple_engram.ptx: $(INGOT_CUDA)/ingot_q80r.h
 qsa_decode.ptx moe_routing.ptx attention.ptx: megak_shared.cuh
+elementwise.ptx: xchg_post.cuh
 matvec_kquants.ptx matvec_q3k.ptx: matvec_nx_staging.cuh
 audio_encoder.ptx: encoder_math.h encoder_layer_norm.cuh encoder_gelu_bias.cuh encoder_im2col.cuh fc_udiv.h encoder_attn_window.cuh
 dit_audio.ptx: dit_audio_conv1d.cuh dit_audio_fsq.cuh dit_audio_f16.cuh dit_audio_im2col_cf.cuh

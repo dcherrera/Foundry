@@ -70,6 +70,23 @@
 enum { kPullSerial = 0x40000000u };  /* bit 30 of a3: poll one member at a time (control) */
 enum { kPullFlags = 0xC0000000u };   /* every a3 flag bit; the rest is the member count */
 enum { kPullSweepOffset = 0xFB00 };  /* 16-byte landing per member (1..63), to 0xFEF0 */
+#if defined(FT_RTRIAD_NVFP4) && FT_RTRIAD_NVFP4 && !(defined(FT_TIMELINE) && FT_TIMELINE)
+/* THE WIDE PULL (the expert members only, FT_TT_MOE_PULL_MAX_MEMBERS): members 64.. land past the pull scratch
+ * (0xFF10 + 16 (m - 64), segment 5 of the queue region, which only a timeline build uses) and the table runs on into
+ * segment 4 (2 + 72 words from 0xF900 end at 0xFA28). */
+#define PULL_MAX_MEMBERS FT_TT_MOE_PULL_MAX_MEMBERS
+_Static_assert(kPullScratchOffset + 16 + 16 * (FT_TT_MOE_PULL_MAX_MEMBERS - 64) <= 0x10000,
+               "the wide pull's landing lines end inside the queue region");
+#else
+#define PULL_MAX_MEMBERS kPullMaxMembers
+#endif
+#define PULL_PENDING_WORDS ((PULL_MAX_MEMBERS + 31) / 32)
+
+/** Member m's 16-byte landing line, from the control block. */
+static inline uint32_t pull_landing_offset(uint32_t member)
+{
+    return member < 64u ? kPullSweepOffset + 16u * member : kPullScratchOffset + 16u + 16u * (member - 64u);
+}
 
 #define CB_OUT ft_tensix_compile_time_arg(0)
 #define OUT_TILE_BYTES ft_tensix_compile_time_arg(1)
@@ -544,10 +561,8 @@ static bool pull_group_sweep(ftq_context *ctx, volatile FTQ_L1_PTR uint32_t *tab
                              uint32_t members, uint32_t sequence)
 {
     const uint32_t control = (uint32_t)(uintptr_t)ctx->control;
-    volatile FTQ_L1_PTR uint32_t *landing =
-        (volatile FTQ_L1_PTR uint32_t *)(uintptr_t)(control + kPullSweepOffset);
-    uint32_t pending[2] = { 0u, 0u };
-    uint32_t spins = 0u, sweeps = 0u, member;
+    uint32_t pending[PULL_PENDING_WORDS] = { 0u };
+    uint32_t spins = 0u, sweeps = 0u, member, left;
 
     for (member = 1u; member < members; member++)
         pending[member >> 5] |= 1u << (member & 31u);
@@ -559,15 +574,22 @@ static bool pull_group_sweep(ftq_context *ctx, volatile FTQ_L1_PTR uint32_t *tab
                 continue;
             ft_tensix_noc_read(ft_tensix_noc_address(xy & 0xFFFFu, xy >> 16,
                                                      control + kFieldGroupDone * 4u),
-                               (uint32_t)(uintptr_t)(landing + member * 4u), 16u);
+                               control + pull_landing_offset(member), 16u);
             spins++;
         }
         ft_tensix_noc_read_barrier();
         ft_bh_l1_cache_invalidate();
-        for (member = 1u; member < members; member++)
-            if ((int32_t)(landing[member * 4u] - sequence) >= 0)
+        left = 0u;
+        for (member = 1u; member < members; member++) {
+            volatile FTQ_L1_PTR uint32_t *landing =
+                (volatile FTQ_L1_PTR uint32_t *)(uintptr_t)(control + pull_landing_offset(member));
+
+            if ((int32_t)(landing[0] - sequence) >= 0)
                 pending[member >> 5] &= ~(1u << (member & 31u));
-        if ((pending[0] | pending[1]) == 0u)
+        }
+        for (uint32_t w = 0u; w < PULL_PENDING_WORDS; w++)
+            left |= pending[w];
+        if (left == 0u)
             return true;
         if ((++sweeps & 63u) == 0u && (ftq_stop_requested(ctx) || spins >= ctx->cb_spin_limit)) {
             ftq_abort(ctx, kErrSemWaitTimeout);
@@ -591,7 +613,7 @@ static bool pull_group(ftq_context *ctx, uint32_t members, uint32_t sequence, bo
         (volatile FTQ_L1_PTR uint32_t *)(uintptr_t)(control + kPullScratchOffset);
     uint32_t member;
 
-    if (table[0] != kPullMagic || members > table[1] || members > kPullMaxMembers) {
+    if (table[0] != kPullMagic || members > table[1] || members > PULL_MAX_MEMBERS) {
         ftq_abort(ctx, kErrBadParameters);
         return false;
     }
