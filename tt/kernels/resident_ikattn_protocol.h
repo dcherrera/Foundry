@@ -57,7 +57,7 @@
 #include "resident_attention_protocol.h"
 
 /** byte 0 q_rows (1..32), byte 1 query_row (position % 32), byte 2 q_first (the group's first
- *  Q head), byte 3 flags (kIkFlagGate; no other bit defined, must be 0). */
+ *  Q head), byte 3 flags (kIkFlag*; any other bit is refused). */
 enum { kIkHeads = 0 };
 /** Flag: the output gate fused. out = sigmoid(gate) x attention in fp32 before the one rounding;
  *  the gate's strip (Q's layout: head h's dims at flat columns h * head_dim ..) is at the
@@ -65,7 +65,24 @@ enum { kIkHeads = 0 };
  *  reader packs the group's gate tiles as the plain Q pack (row h), into CB_Q after the Q pieces. CB_Q
  *  cycles fik_q_pages pages a descriptor, gated or not (an ungated one pushes an empty gate). */
 enum { kIkFlagGate = 1 };
-/** byte 0 dim_tiles, byte 1 block_tiles. */
+/** Flag: only the blocks that hold a live position tile run, blocks = ceil(live_tiles / block_tiles): the padded
+ *  window's trailing all-dead blocks are neither read nor computed. Exact: such a block's scores sit at the dead mask,
+ *  so it leaves the running max, the sum and the output as they were (exp gives 0, the rescale exp(0) = 1); measured
+ *  byte-identical (build 28). CB_K / CB_V / CB_B hold whole blocks, so an odd block count keeps every ring aligned. */
+enum { kIkFlagLive = 2 };
+/** Flag (PRE): the pre-ops' input reads issued together under one barrier, and the constants' three likewise. */
+enum { kIkFlagBatch = 4 };
+/** Flag (PRE): CB_Q's and CB_R's zeros and CB_SEED's constant pages written by the residency's first such descriptor
+ *  only. Each of the three cycles exactly one descriptor's pages, so a descriptor's pages are the same L1 every time,
+ *  and every later descriptor writes the same positions (Q's and R's pieces, R's mask column, the sinks) with its own
+ *  values; nothing else writes them. */
+enum { kIkFlagOnce = 8 };
+/** Test-only reds, in byte 2 of word kIkTiles (zero otherwise): kIkRedLive reads the window one block late (the live
+ *  block's place taken by the next, all-dead one, when the padded window has one past the live blocks); kIkRedOnce
+ *  writes the sinks once with the constants (a per-descriptor value taken for a constant). */
+enum { kIkRedLive = 1, kIkRedOnce = 2 };
+enum { kIkFlagsKnown = 15, kIkRedsKnown = 3 };
+/** byte 0 dim_tiles, byte 1 block_tiles, byte 2 the test-only reds (kIkRed*). */
 enum { kIkTiles = 1 };
 enum { kIkKvPositions = 2 };
 enum { kIkCapacityTiles = 3 };
@@ -205,6 +222,12 @@ typedef struct fik_shape {
     uint32_t q_first;
     uint32_t bias_row0;
     bool gated;     /**< kIkFlagGate */
+    bool live;      /**< kIkFlagLive: base.blocks counts the live blocks only */
+    bool batch;     /**< kIkFlagBatch */
+    bool once;      /**< kIkFlagOnce */
+    uint32_t reds;  /**< kIkRed* (test only) */
+    bool red_once;
+    uint32_t block0; /**< the window's first block read (0; 1 under kIkRedLive) */
 } fik_shape;
 
 /** The gate's NoC x / y from the extension's flags word. */
@@ -227,8 +250,14 @@ FTQ_INLINE fik_shape fik_decode(volatile FTQ_L1_PTR uint32_t *parameters)
     shape.base.q_rows = fta_byte(heads, 0);
     shape.base.query_row = fta_byte(heads, 1);
     shape.q_first = fta_byte(heads, 2);
-    shape.base.flags = fta_byte(heads, 3) & ~(uint32_t)kIkFlagGate;
+    shape.base.flags = fta_byte(heads, 3) & ~(uint32_t)kIkFlagsKnown;
     shape.gated = (fta_byte(heads, 3) & (uint32_t)kIkFlagGate) != 0u;
+    shape.live = (fta_byte(heads, 3) & (uint32_t)kIkFlagLive) != 0u;
+    shape.batch = (fta_byte(heads, 3) & (uint32_t)kIkFlagBatch) != 0u;
+    shape.once = (fta_byte(heads, 3) & (uint32_t)kIkFlagOnce) != 0u;
+    shape.reds = fta_byte(tiles, 2);
+    shape.red_once = (shape.reds & (uint32_t)kIkRedOnce) != 0u;
+    shape.block0 = 0u;
     shape.base.positions = 1u;
     shape.base.dim_tiles = fta_byte(tiles, 0);
     shape.base.block_tiles = fta_byte(tiles, 1);
@@ -241,15 +270,23 @@ FTQ_INLINE fik_shape fik_decode(volatile FTQ_L1_PTR uint32_t *parameters)
                                   : fta_round_up(shape.base.live_tiles, 2u * shape.base.block_tiles);
     shape.base.blocks =
         shape.base.block_tiles == 0u ? 0u : shape.base.padded_tiles / shape.base.block_tiles;
+    if (shape.live && shape.base.block_tiles != 0u) {
+        const uint32_t window = shape.base.blocks;
+
+        shape.base.blocks = (shape.base.live_tiles + shape.base.block_tiles - 1u) / shape.base.block_tiles;
+        if ((shape.reds & (uint32_t)kIkRedLive) != 0u && shape.base.blocks < window) /* RED: one block late */
+            shape.block0 = 1u;
+    }
     shape.bias_row0 = parameters[kIkBiasRow0];
     return shape;
 }
 
-/** The plain decode descriptor's validity (no flags but kIkFlagGate), plus the group's heads
+/** The plain decode descriptor's validity (no flags but kIkFlagsKnown), plus the group's heads
  *  inside the aux operand's one sink tile. */
 FTQ_INLINE bool fik_shape_is_valid(const fik_shape *shape)
 {
-    return shape->base.flags == 0u && shape->q_first + shape->base.q_rows <= kAttnTileRows &&
+    return shape->base.flags == 0u && (shape->reds & ~(uint32_t)kIkRedsKnown) == 0u &&
+           shape->q_first + shape->base.q_rows <= kAttnTileRows &&
            fta_shape_is_valid(&shape->base);
 }
 

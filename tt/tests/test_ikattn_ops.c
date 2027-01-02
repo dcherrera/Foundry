@@ -92,9 +92,70 @@ static void test_words(void)
     r = request();
     r.keys.tile_bytes = FT_TT_OP_TILE_BYTES_BFP8_B;
     ft_tt_test_check("a block-float cache (bf16 only)", ft_tt_op_ikattn_parameters(&r, words) == FT_TT_EINVAL, "");
-    words[kIkHeads] |= 2u << 24;
+    words[kIkHeads] |= 64u << 24;
     shape = fik_decode(words);
     ft_tt_test_check("the device refuses an unknown flag", !fik_shape_is_valid(&shape), "");
+    r = request();
+    r.flags = 64u;
+    ft_tt_test_check("the host refuses an unknown flag", ft_tt_op_ikattn_parameters(&r, words) == FT_TT_EINVAL, "");
+    r.flags = FT_TT_OP_IKATTN_FLAG_GATE;
+    ft_tt_test_check("the gate is not a request flag", ft_tt_op_ikattn_parameters(&r, words) == FT_TT_EINVAL, "");
+}
+
+/* The live blocks (kIkFlagLive), the batch and once flags, their reds: what the kernels decode. */
+static void test_flags(void)
+{
+    ft_tt_op_ikattn_request r = request();
+    uint32_t words[FT_TT_OP_IKATTN_WORDS];
+    fik_shape shape;
+    int rc;
+
+    ft_tt_test_step("the flags: live blocks, batch, once");
+    r.block_tiles = 4u;
+    r.kv_positions = 41u; /* 2 live tiles; the padded window is 8 tiles, 2 blocks of 4 */
+    ft_tt_test_check("no flags: the padded window's blocks", ft_tt_op_ikattn_parameters(&r, words) == FT_TT_OK &&
+                                                              (shape = fik_decode(words), shape.base.blocks == 2u &&
+                                                               !shape.live && !shape.batch && !shape.once),
+                     "");
+    r.flags = FT_TT_OP_IKATTN_FLAG_LIVE;
+    rc = ft_tt_op_ikattn_parameters(&r, words);
+    shape = fik_decode(words);
+    ft_tt_test_check_fmt("live: one block (the trailing all-dead block skipped), the padded window unchanged",
+                         rc == FT_TT_OK && shape.live && shape.base.blocks == 1u && shape.base.padded_tiles == 8u &&
+                             fik_shape_is_valid(&shape),
+                         "blocks %u padded %u", shape.base.blocks, shape.base.padded_tiles);
+    r.kv_positions = 301u; /* 10 live tiles: 3 blocks of 4, the window 16 tiles */
+    rc = ft_tt_op_ikattn_parameters(&r, words);
+    shape = fik_decode(words);
+    ft_tt_test_check_fmt("live at 301 positions: 3 blocks of the window's 4 (an odd count)",
+                         rc == FT_TT_OK && shape.base.blocks == 3u && shape.base.padded_tiles == 16u,
+                         "blocks %u padded %u", shape.base.blocks, shape.base.padded_tiles);
+    r.reds = FT_TT_OP_IKATTN_RED_LIVE;
+    ft_tt_test_check("red live at 301: the window's 4 blocks, the red one block late",
+                     ft_tt_op_ikattn_parameters(&r, words) == FT_TT_OK &&
+                         (shape = fik_decode(words), shape.base.blocks == 3u && shape.block0 == 1u), "");
+    r.kv_positions = 256u; /* 8 live tiles, 2 blocks: no block past them in the window, so no red offset */
+    ft_tt_test_check("red live with every block live: no offset", ft_tt_op_ikattn_parameters(&r, words) == FT_TT_OK &&
+                                                                  (shape = fik_decode(words), shape.block0 == 0u), "");
+    r.reds = 4u;
+    ft_tt_test_check("the host refuses an unknown red", ft_tt_op_ikattn_parameters(&r, words) == FT_TT_EINVAL, "");
+    r.reds = 0u;
+    r.flags = FT_TT_OP_IKATTN_FLAG_BATCH | FT_TT_OP_IKATTN_FLAG_ONCE;
+    r.gated = 1u;
+    ft_tt_test_check("batch and once decode beside the gate, valid, the window's blocks (256 positions: 2)",
+                     ft_tt_op_ikattn_parameters(&r, words) == FT_TT_OK &&
+                         (shape = fik_decode(words), shape.batch && shape.once && shape.gated &&
+                          !shape.live && shape.reds == 0u && shape.base.blocks == 2u && fik_shape_is_valid(&shape)),
+                     "");
+    r.reds = FT_TT_OP_IKATTN_RED_ONCE;
+    ft_tt_test_check("the once red decodes, the block and dim tiles unchanged",
+                     ft_tt_op_ikattn_parameters(&r, words) == FT_TT_OK &&
+                         (shape = fik_decode(words), shape.red_once && shape.base.dim_tiles == 4u &&
+                          shape.base.block_tiles == 4u && fik_shape_is_valid(&shape)),
+                     "");
+    words[kIkTiles] |= 4u << 16;
+    shape = fik_decode(words);
+    ft_tt_test_check("the device refuses an unknown red", !fik_shape_is_valid(&shape), "");
 }
 
 static void test_gate(void)
@@ -233,6 +294,7 @@ static void test_table(void)
 int main(void)
 {
     test_words();
+    test_flags();
     test_gate();
     test_cbs();
     test_kv_layout();

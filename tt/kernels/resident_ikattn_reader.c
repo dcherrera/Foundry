@@ -113,6 +113,30 @@ static bool read_into(ftq_context *ctx, uint32_t x, uint32_t y, uint32_t address
     return true;
 }
 
+/** read_into's transfer with its barrier only when `alone`: a batched descriptor (kIkFlagBatch) issues several and
+ *  waits once (read_settle). A zero length is a refusal. */
+static bool read_part(ftq_context *ctx, bool alone, uint32_t x, uint32_t y, uint32_t address, uint32_t to,
+                      uint32_t bytes)
+{
+    if (!fta_length_is_issuable(bytes)) {
+        ftq_abort(ctx, kErrBadParameters);
+        return false;
+    }
+    if (!ctx->aborting) {
+        ft_tensix_noc_read(ft_tensix_noc_address(x, y, address), to, bytes);
+        if (alone)
+            ft_tensix_noc_read_barrier();
+    }
+    return true;
+}
+
+/** The one barrier after a batch of read_part()s (kIkFlagBatch); a no-op otherwise. */
+static void read_settle(const fik_shape *shape)
+{
+    if (shape->batch)
+        ft_tensix_noc_read_barrier();
+}
+
 /** `tiles` consecutive cache tiles at `base + first * TILE_BYTES` into `cb` as one block. */
 static bool read_block(ftq_context *ctx, uint32_t cb, uint32_t x, uint32_t y, uint32_t base,
                        uint32_t first, uint32_t tiles)
@@ -136,12 +160,15 @@ static bool read_constants(ftq_context *ctx, const fik_shape *shape, uint32_t x,
                                        WAIT_MODE))
         return false;
     write = ft_tensix_cb_write_pointer(CB_CONST);
-    if (!read_into(ctx, x, y, base + kAttnConstScalerTile * TILE_BYTES, write, 2u * TILE_BYTES) ||
-        !read_into(ctx, x, y, base + fta_tail_slot_source_tile(&shape->base) * TILE_BYTES,
+    if (!read_part(ctx, !shape->batch, x, y, base + kAttnConstScalerTile * TILE_BYTES, write, 2u * TILE_BYTES) ||
+        !read_part(ctx, !shape->batch, x, y, base + fta_tail_slot_source_tile(&shape->base) * TILE_BYTES,
                    write + kAttnCbConstTailMask * TILE_BYTES, TILE_BYTES) ||
-        !read_into(ctx, x, y, base + kAttnConstMaskTile * TILE_BYTES,
-                   write + kAttnCbConstDeadMask * TILE_BYTES, TILE_BYTES))
+        !read_part(ctx, !shape->batch, x, y, base + kAttnConstMaskTile * TILE_BYTES,
+                   write + kAttnCbConstDeadMask * TILE_BYTES, TILE_BYTES)) {
+        read_settle(shape);
         return false;
+    }
+    read_settle(shape);
     ft_tensix_cb_push_back(CB_CONST, kAttnCbConstPages);
     return true;
 }
@@ -386,7 +413,8 @@ static float tile_value(uint32_t tile, uint32_t col)
  * their CBs from the computed values (Q x the header's scale in fp32; three pieces, spread, §5; the raw sink is bf16,
  * so its pieces 1 and 2 are zero), and this position's K / V rows, three pieces, into the cache (a write barrier before any block is read).
  */
-static bool pre_ops(ftq_context *ctx, const fik_shape *shape, volatile FTQ_L1_PTR uint32_t *parameters)
+static bool pre_ops(ftq_context *ctx, const fik_shape *shape, volatile FTQ_L1_PTR uint32_t *parameters,
+                    bool *seeded)
 {
     volatile FTQ_L1_PTR uint32_t *ext = parameters + kIkWords;
     const fta_shape *b = &shape->base;
@@ -410,6 +438,8 @@ static bool pre_ops(ftq_context *ctx, const fik_shape *shape, volatile FTQ_L1_PT
     const float *hk[kIkConv - 1];
     float tk[kIkConv], qk_clip, rel_clip, scale, tau = ext_float(ext, kIkxTau);
     const uint32_t seq = ctx->cursor + 1u;
+    const bool alone = !shape->batch;
+    bool fill = false;
     uint32_t cq, cr, cs, seen;
 
     if (!fik_pre_layout_fits(&l, qst, TILE_BYTES) || conv != 4u) {
@@ -418,28 +448,30 @@ static bool pre_ops(ftq_context *ctx, const fik_shape *shape, volatile FTQ_L1_PT
         return false;
     }
     /* the raw projections and the constants */
-    if (!read_into(ctx, q_x, q_y, raw + shape->q_first * D * TILE_BYTES, t_q, rows * D * TILE_BYTES) ||
-        !read_into(ctx, q_x, q_y, raw + (ext[kIkxK] + g * D) * TILE_BYTES, t_k, D * TILE_BYTES) ||
-        !read_into(ctx, q_x, q_y, raw + (ext[kIkxV] + g * D) * TILE_BYTES, t_v, D * TILE_BYTES) ||
-        !read_into(ctx, q_x, q_y, raw + (ext[kIkxR] + r_first) * TILE_BYTES, t_r, r_tiles * TILE_BYTES) ||
-        !read_into(ctx, q_x, q_y, raw + ext[kIkxSink] * TILE_BYTES, t_sink, TILE_BYTES) ||
-        (global && (!read_into(ctx, q_x, q_y, raw + ext[kIkxTk] * TILE_BYTES, t_tk, TILE_BYTES) ||
-                    !read_into(ctx, q_x, q_y, raw + ext[kIkxTv] * TILE_BYTES, t_tv, TILE_BYTES))) ||
-        !read_into(ctx, c_x, c_y, pre, (uint32_t)(uintptr_t)hdr, kIkPreHeaderBytes) ||
-        !read_into(ctx, c_x, c_y, pre + kIkPreHeaderBytes + g * hd * conv * 4u, (uint32_t)(uintptr_t)kw,
+    if (!read_part(ctx, alone, q_x, q_y, raw + shape->q_first * D * TILE_BYTES, t_q, rows * D * TILE_BYTES) ||
+        !read_part(ctx, alone, q_x, q_y, raw + (ext[kIkxK] + g * D) * TILE_BYTES, t_k, D * TILE_BYTES) ||
+        !read_part(ctx, alone, q_x, q_y, raw + (ext[kIkxV] + g * D) * TILE_BYTES, t_v, D * TILE_BYTES) ||
+        !read_part(ctx, alone, q_x, q_y, raw + (ext[kIkxR] + r_first) * TILE_BYTES, t_r, r_tiles * TILE_BYTES) ||
+        !read_part(ctx, alone, q_x, q_y, raw + ext[kIkxSink] * TILE_BYTES, t_sink, TILE_BYTES) ||
+        (global && (!read_part(ctx, alone, q_x, q_y, raw + ext[kIkxTk] * TILE_BYTES, t_tk, TILE_BYTES) ||
+                    !read_part(ctx, alone, q_x, q_y, raw + ext[kIkxTv] * TILE_BYTES, t_tv, TILE_BYTES))) ||
+        !read_part(ctx, alone, c_x, c_y, pre, (uint32_t)(uintptr_t)hdr, kIkPreHeaderBytes) ||
+        !read_part(ctx, alone, c_x, c_y, pre + kIkPreHeaderBytes + g * hd * conv * 4u, (uint32_t)(uintptr_t)kw,
                    hd * conv * 4u) ||
-        !read_into(ctx, c_x, c_y, pre + kIkPreHeaderBytes + (kd + g * hd) * conv * 4u, (uint32_t)(uintptr_t)vw,
+        !read_part(ctx, alone, c_x, c_y, pre + kIkPreHeaderBytes + (kd + g * hd) * conv * 4u, (uint32_t)(uintptr_t)vw,
                    hd * conv * 4u) ||
-        !read_into(ctx, c_x, c_y, pre + kIkPreHeaderBytes + 2u * kd * conv * 4u + shape->q_first * hd * 4u,
+        !read_part(ctx, alone, c_x, c_y, pre + kIkPreHeaderBytes + 2u * kd * conv * 4u + shape->q_first * hd * 4u,
                    (uint32_t)(uintptr_t)qs, rows * hd * 4u) ||
-        !read_into(ctx, c_x, c_y, pre + kIkPreHeaderBytes + 2u * kd * conv * 4u + qd * 4u +
+        !read_part(ctx, alone, c_x, c_y, pre + kIkPreHeaderBytes + 2u * kd * conv * 4u + qd * 4u +
                                       shape->q_first * kIkRelDim * 4u,
                    (uint32_t)(uintptr_t)rs, rows * kIkRelDim * 4u) ||
-        (pos > 0u && !read_into(ctx, h_x, h_y, hist_base, (uint32_t)(uintptr_t)ring, 6u * hd * 4u))) {
+        (pos > 0u && !read_part(ctx, alone, h_x, h_y, hist_base, (uint32_t)(uintptr_t)ring, 6u * hd * 4u))) {
+        read_settle(shape);
         fik_pre_post(&l, 0u, seq | kIkPreSyncAbort);
         return false;
     }
-    /* the inputs are in L1 (each read barriered): the writer's V path starts on them (§4b) */
+    read_settle(shape); /* kIkFlagBatch: the reads above were issued together */
+    /* the inputs are in L1 (barriered): the writer's V path starts on them (§4b) */
     fik_pre_post(&l, 0u, ctx->aborting ? seq | kIkPreSyncAbort : seq);
     if (ctx->aborting) { /* as before the split: an aborting descriptor returns true; the writer acks it first */
         (void)fik_pre_wait(ctx, &l, 1u, seq, &seen);
@@ -520,9 +552,13 @@ static bool pre_ops(ftq_context *ctx, const fik_shape *shape, volatile FTQ_L1_PT
         cq = ft_tensix_cb_write_pointer(CB_Q);
         cr = ft_tensix_cb_write_pointer(CB_R);
         cs = ft_tensix_cb_write_pointer(CB_SEED);
-        zero_words(cq, qpages * TILE_BYTES);
-        zero_words(cr, kIkPieces * spread * TILE_BYTES);
-        seed_constants(cs, rows);
+        /* kIkFlagOnce: the zeros and the seed's constants stay from the residency's first fill (protocol §3) */
+        if (!shape->once || !*seeded) {
+            zero_words(cq, qpages * TILE_BYTES);
+            zero_words(cr, kIkPieces * spread * TILE_BYTES);
+            seed_constants(cs, rows);
+            fill = true;
+        }
         for (uint32_t h = 0; h < rows; h++) {
             const uint32_t t = fik_head_tile(h);
             /* the raw sink is the projection's bf16: its pieces 1 and 2 are zero, so the first sum is exp(0) = 1 */
@@ -544,8 +580,10 @@ static bool pre_ops(ftq_context *ctx, const fik_shape *shape, volatile FTQ_L1_PT
                     put_spread(cr + (t * kIkPieces + p) * TILE_BYTES, h, i, p3[p]);
             }
             put_spread(cr + t * kIkPieces * TILE_BYTES, h, kIkMaskColumn, BF16_ONE);
-            seed_sink(cs, rows, h, sink);
+            if (fill || !shape->red_once) /* RED kIkFlagRedOnce: the sinks kept from the first fill */
+                seed_sink(cs, rows, h, sink);
         }
+        *seeded = true;
         ft_tensix_cb_push_back(CB_Q, qpages);
         ft_tensix_cb_push_back(CB_R, kIkPieces * spread);
         ft_tensix_cb_push_back(CB_SEED, fik_seed_pages(rows));
@@ -556,7 +594,8 @@ static bool pre_ops(ftq_context *ctx, const fik_shape *shape, volatile FTQ_L1_PT
 #pragma GCC pop_options
 #endif
 
-static bool read_one_attention(ftq_context *ctx, volatile FTQ_L1_PTR uint32_t *parameters)
+/* `seeded`: the residency's CB_Q / CB_R / CB_SEED have been filled once (kIkFlagOnce); PRE only. */
+static bool read_one_attention(ftq_context *ctx, volatile FTQ_L1_PTR uint32_t *parameters, bool *seeded)
 {
     const fik_shape shape = fik_decode(parameters);
     const uint32_t q_x = fta_coord_x(parameters[kIkQCoord]);
@@ -575,9 +614,10 @@ static bool read_one_attention(ftq_context *ctx, volatile FTQ_L1_PTR uint32_t *p
         return false;
     }
 #ifdef IKATTN_PRE
-    if (!pre_ops(ctx, &shape, parameters) || !read_constants(ctx, &shape, c_x, c_y, parameters[kIkConstBase]))
+    if (!pre_ops(ctx, &shape, parameters, seeded) || !read_constants(ctx, &shape, c_x, c_y, parameters[kIkConstBase]))
         return false;
 #else
+    (void)seeded;
     if (!read_and_spread_q(ctx, &shape, q_x, q_y, parameters[kIkQBase]) ||
         !read_aux(ctx, &shape, q_x, q_y, parameters[kIkAuxBase]) ||
         !read_constants(ctx, &shape, c_x, c_y, parameters[kIkConstBase]))
@@ -598,10 +638,12 @@ static bool read_one_attention(ftq_context *ctx, volatile FTQ_L1_PTR uint32_t *p
         ft_tensix_cb_push_back(CB_Q, shape.base.dim_tiles);
     }
     for (uint32_t block = 0; block < shape.base.blocks; block++) {
-        if (!read_block(ctx, CB_K, k_x, k_y, parameters[kIkKBase], block * depth, depth) ||
+        const uint32_t at = shape.block0 + block; /* the window's block (block0: the kIkRedLive red only) */
+
+        if (!read_block(ctx, CB_K, k_x, k_y, parameters[kIkKBase], at * depth, depth) ||
             !read_bias_block(ctx, &shape, c_x, c_y, table,
-                             shape.bias_row0 + block * shape.base.block_tiles * kAttnTileRows) ||
-            !read_block(ctx, CB_V, v_x, v_y, parameters[kIkVBase], block * depth, depth))
+                             shape.bias_row0 + at * shape.base.block_tiles * kAttnTileRows) ||
+            !read_block(ctx, CB_V, v_x, v_y, parameters[kIkVBase], at * depth, depth))
             return false;
     }
     return !ctx->aborting;
@@ -610,7 +652,7 @@ static bool read_one_attention(ftq_context *ctx, volatile FTQ_L1_PTR uint32_t *p
 void kernel_main(void)
 {
     ftq_context ctx;
-    bool running = true;
+    bool running = true, seeded = false;
 
     ftq_context_init(&ctx);
     ftq_status_set(&ctx, kStateBoot);
@@ -652,7 +694,7 @@ void kernel_main(void)
 
         if (opcode == kOpAttention) {
             ftq_status_set(&ctx, kStateCbReserveBack);
-            done = read_one_attention(&ctx, ftq_parameters(descriptor));
+            done = read_one_attention(&ctx, ftq_parameters(descriptor), &seeded);
             ftq_status_set(&ctx, kStateExec);
             if (!done)
                 running = false;
