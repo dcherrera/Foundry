@@ -239,7 +239,11 @@ __device__ __forceinline__ void fc_qsa_k_lane_chunk(const void *k_head, const __
  * tile's V is staged in shared as raw words (gathered per row, loads issued before the q.k
  * work) and decoded per element in the PV loop, thread tid owning output dim tid. An empty
  * split leaves m = -inf, l = 0, acc = 0, which the combine weights to zero. */
-template <int KT>
+/* PIN (the rows launch): the PV update in explicit roundings, the form nvcc contracts the one-row
+ * kernels' source to (their PTX): at a tile's first key acc = fma(corr, acc, v * p), then
+ * acc = fma(v, p, acc). Inlined into another kernel, the plain source may contract the other way
+ * (fma(p, v, corr * acc)): a different rounding. */
+template <int KT, bool PIN = false>
 __device__ void fc_qsa_attn_decode_body(const float *q, const void *k_cache,
                                         const void *v_cache, const __half *k_sink,
                                         const __half *v_sink, const __half *k_win,
@@ -405,7 +409,10 @@ __device__ void fc_qsa_attn_decode_body(const float *q, const void *k_cache,
             const float *pj_s = p_s + j * G;
 #pragma unroll
             for (int g = 0; g < FC_QSA_MAX_GROUPS; g++) {
-                if (g < G) {
+                if (g < G && PIN) {
+                    acc[g] = j == 0 ? __fmaf_rn(corr_s[g], acc[g], __fmul_rn(vv, pj_s[g]))
+                                    : __fmaf_rn(vv, pj_s[g], acc[g]);
+                } else if (g < G) {
                     if (j == 0)
                         acc[g] *= corr_s[g];
                     acc[g] += pj_s[g] * vv;
@@ -499,7 +506,8 @@ typedef struct {
 } fc_qsa_rows;
 
 /* fc_qsa_attn_decode_f16 / _q8 for row blockIdx.z of rows: grid (splits, n_head_kv, n). Each
- * row runs the one-row kernel's body on its own pointers, so its partials have its bits. */
+ * row runs the one-row kernel's body on its own pointers (the PV update pinned to the one-row
+ * kernels' contraction), so its partials have their bits. */
 template <int KT>
 __device__ __forceinline__ void fc_qsa_attn_rows_body(const fc_qsa_rows &rows, float *m_out,
                                                       float *l_out, float *acc_out,
@@ -508,7 +516,7 @@ __device__ __forceinline__ void fc_qsa_attn_rows_body(const fc_qsa_rows &rows, f
                                                       float scale) {
     const int r = blockIdx.z;
     const size_t per = (size_t)gridDim.y * kv_groups * gridDim.x;   /* n_head * splits */
-    fc_qsa_attn_decode_body<KT>(rows.q[r], rows.k[r], rows.v[r], NULL, NULL, NULL, NULL,
+    fc_qsa_attn_decode_body<KT, true>(rows.q[r], rows.k[r], rows.v[r], NULL, NULL, NULL, NULL,
                                 rows.sel[r], rows.pos[r], m_out + r * per, l_out + r * per,
                                 acc_out + r * per * head_dim, kv_groups, head_dim, max_seq, cr,
                                 budget_blocks, split_len, 0, 0, scale);
