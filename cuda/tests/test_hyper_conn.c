@@ -30,7 +30,8 @@
  * at n = N (1, 2, 3, 4, 8, 16, 64 or 256). `--direct N` makes 20 direct Q8_0 mixer calls at
  * n = N and nothing else, for a profiler. `--dump FILE` writes every output of a fixed set of
  * calls (Q8_0, BF16, F32; n = 1 to 37) from a fixed seed, so two builds' files compare byte
- * for byte (a kernel change that must not move a bit).
+ * for byte (a kernel change that must not move a bit); lanes layout included. A one-token Q8_0 /
+ * lanes mixer runs the norm by stream + nx4 tile unless FC_HC_NX4_ONE=0: both dumps must be equal.
  */
 
 #include "lib/test.h"
@@ -738,6 +739,34 @@ static void test_launch_count(void) {
     ASSERT_INT_EQ((long)(l3 - l2), 3);
 }
 
+/* One-token lanes mixer: 3 launches (norm by stream, nx4 [D;J], U); 2 with FC_HC_NX4_ONE=0. */
+static void test_launch_count_q8l_one(void) {
+    if (!fc_hc_q8l_available_ctx(g_ctx))
+        return;
+    const char *e = getenv("FC_HC_NX4_ONE");   /* fc_cuda.c reads it once per process */
+    const long want = e && e[0] == '0' ? 2 : 3;
+    const hc_shape s = { 2048, 4, 256, HC_GGUF_Q80, 1 };
+    hc_model q, md;
+    hc_call c;
+    model_init(&q, &s);
+    model_lanes(&q, &md);
+    model_free(&q);
+    call_init(&c, &s, 1, 1);
+    const fc_hc_dims d = { s.e, s.hc, s.lr, HC_EPS };
+    const fc_hc_io io = call_io(&c);
+    fc_call_census_enable(1);
+    const unsigned long long l0 = launches_now();
+    const int rc = fc_hc_mix_ctx(g_ctx, &d, &md.w, &io, 1);
+    const unsigned long long l1 = launches_now();
+    fc_call_census_enable(0);
+    fc_sync_ctx(g_ctx);
+    printf("    launches: one-token lanes mixer %llu (want %ld)\n", l1 - l0, want);
+    call_free(&c);
+    model_free(&md);
+    ASSERT_INT_EQ(rc, 0);
+    ASSERT_INT_EQ((long)(l1 - l0), want);
+}
+
 /* Bad shapes, types and buffers are refused before anything launches. */
 static void test_refusals(void) {
     const hc_shape s = { 64, 4, 8, HC_GGUF_BF16, 1 };
@@ -859,15 +888,22 @@ static void time_mixer(int wtype, const char *tname) {
 /* --dump: the outputs of a fixed list of calls, in order, to f. Inputs come from the fixed
  * seed, so the file depends only on the kernels and the host launcher. */
 static int dump_calls(FILE *f) {
-    const int wts[3] = { HC_GGUF_Q80, HC_GGUF_BF16, HC_GGUF_F32 };
+    const int wts[4] = { HC_GGUF_Q80, HC_Q8L, HC_GGUF_BF16, HC_GGUF_F32 };
     const int ns[9] = { 1, 2, 3, 4, 5, 8, 9, 16, 37 };
     int rc = 0;
-    for (int w = 0; w < 3; w++) {
+    for (int w = 0; w < 4; w++) {
+        if (wts[w] == HC_Q8L && !fc_hc_q8l_available_ctx(g_ctx))
+            continue;
         for (int inject = 1; inject >= 0; inject--) {
-            const hc_shape s = { 2048, 4, 256, wts[w], inject };
+            const hc_shape s = { 2048, 4, 256, wts[w] == HC_Q8L ? HC_GGUF_Q80 : wts[w], inject };
             const size_t hcd = (size_t)s.hc * s.e;
             hc_model md;
             model_init(&md, &s);
+            if (wts[w] == HC_Q8L) {   /* the same Q8_0 weights in the lanes layout */
+                hc_model q = md;
+                model_lanes(&q, &md);
+                model_free(&q);
+            }
             for (int k = 0; k < 9; k++) {
                 for (int with_y = 1; with_y >= 0; with_y--) {
                     const int n = ns[k];
@@ -954,6 +990,7 @@ int main(int argc, char **argv) {
     RUN_TEST(tiny_model_shape);
     RUN_TEST(standalone_combine);
     RUN_TEST(launch_count);
+    RUN_TEST(launch_count_q8l_one);
     RUN_TEST(refusals);
     RUN_TEST(report_timing);
     TEST_REPORT();
