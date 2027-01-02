@@ -47,6 +47,13 @@
 #define CB_STAGE ft_tensix_compile_time_arg(11)
 
 #define HALF_ROW 32u /* bytes of one row's half (16 bf16) */
+/* TIMING PROBE ONLY (never in a shipped program): IKR_PROBE_SKIP a mask of read / write classes whose NoC traffic is
+ * skipped (the CB protocol kept), so the card test's PRICE shows what each class costs. 1 the constants, 2 the conv
+ * taps, 4 the conv's x gather, 8 the output vector and strip writes, 16 the MIX rows, 32 the conv history + cur. */
+#ifndef IKR_PROBE_SKIP
+#define IKR_PROBE_SKIP 0u
+#endif
+#define IKR_SKIP(bit) ((IKR_PROBE_SKIP & (bit)) != 0u)
 /* Progress in the status slot's state word while a descriptor runs (a stuck core says where). */
 #define IKR_MARK(ctx, n) ftq_status_set((ctx), 0x5101A000u + (n))
 
@@ -64,9 +71,10 @@ static void zero_words(uint32_t address, uint32_t bytes)
 }
 
 /** `pages` pages of `cb` from `count` contiguous tiles at (coord, address); one read each 32 tiles. */
-static bool read_pages(ftq_context *ctx, uint32_t cb, uint32_t coord, uint32_t address, uint32_t pages)
+static bool read_pages_as(ftq_context *ctx, uint32_t cb, uint32_t coord, uint32_t address, uint32_t pages,
+                          bool skip)
 {
-    uint32_t done = 0;
+    uint32_t done = skip ? pages : 0u;
 
     if (!ftq_cb_reserve_back_stoppable(ctx, (int32_t)cb, (int32_t)pages, WAIT_MODE))
         return false;
@@ -82,6 +90,11 @@ static bool read_pages(ftq_context *ctx, uint32_t cb, uint32_t coord, uint32_t a
     return true;
 }
 
+static bool read_pages(ftq_context *ctx, uint32_t cb, uint32_t coord, uint32_t address, uint32_t pages)
+{
+    return read_pages_as(ctx, cb, coord, address, pages, false);
+}
+
 /** CB_CONST, the same kIrConstPushed pages every descriptor (resident_ikres_protocol.h §4): ONES, ZERO, IDENT, the
  *  mask of `nr` rows, the five scalars' pieces, the ROW / COL selectors. One block the size of the CB, so it never
  *  straddles its end. */
@@ -93,6 +106,10 @@ static bool read_consts(ftq_context *ctx, volatile FTQ_L1_PTR uint32_t *w, uint3
     if (!ftq_cb_reserve_back_stoppable(ctx, (int32_t)CB_CONST, (int32_t)kIrConstPushed, WAIT_MODE))
         return false;
     to = ft_tensix_cb_write_pointer(CB_CONST);
+    if (IKR_SKIP(1u)) {
+        ft_tensix_cb_push_back(CB_CONST, (int32_t)kIrConstPushed);
+        return true;
+    }
     ft_tensix_noc_read(at(coord, base + kIrConstOnes * TILE_BYTES), to, 3u * TILE_BYTES);
     ft_tensix_noc_read(at(coord, base + (kIrConstMask + nr - 1u) * TILE_BYTES), to + 3u * TILE_BYTES, TILE_BYTES);
     ft_tensix_noc_read(at(coord, base + kIrConstScalars * TILE_BYTES), to + kIrCbScalars * TILE_BYTES,
@@ -121,6 +138,8 @@ static void gather_dense(const fir_shape *s, uint32_t coord, uint32_t strip, uin
 {
     const uint32_t stage = ft_tensix_cb_write_pointer(CB_STAGE);
 
+    if (IKR_SKIP(4u))
+        return;
     for (uint32_t t = 0; t < s->strip_tiles; t++)
         for (uint32_t half = 0; half < 2u; half++)
             ft_tensix_noc_read(at(coord, strip + t * TILE_BYTES + fir_row_offset(0u, half)),
@@ -148,7 +167,7 @@ static bool write_vector(ftq_context *ctx, volatile FTQ_L1_PTR uint32_t *w, cons
         IKR_MARK(ctx, 0x10u + d);
         if (!ftq_cb_wait_front_stoppable(ctx, (int32_t)CB_OUT, 3, WAIT_MODE))
             return false;
-        for (uint32_t p = 0; p < 3u; p++)
+        for (uint32_t p = 0; p < (IKR_SKIP(8u) ? 0u : 3u); p++)
             ft_tensix_noc_write(ft_tensix_cb_read_pointer(CB_OUT) + p * TILE_BYTES,
                                 at(w[kIrPoolCoord], base + (p * s->dense_tiles + d) * TILE_BYTES), TILE_BYTES);
         ft_tensix_noc_write_barrier();
@@ -173,7 +192,7 @@ static bool read_stream(ftq_context *ctx, volatile FTQ_L1_PTR uint32_t *w, const
         /* the history first: x then overwrites its oldest row */
         if (!ftq_cb_reserve_back_stoppable(ctx, (int32_t)CB_H, (int32_t)(3u * dt), WAIT_MODE))
             return false;
-        for (uint32_t k = 0; k < 3u; k++)
+        for (uint32_t k = 0; k < (IKR_SKIP(32u) ? 0u : 3u); k++)
             ft_tensix_noc_read(at(w[kIrCCoord], hist + fta_byte(w[kIrOrder], k) * dt * TILE_BYTES),
                                ft_tensix_cb_write_pointer(CB_H) + k * dt * TILE_BYTES, dt * TILE_BYTES);
         ft_tensix_noc_read_barrier();
@@ -186,13 +205,14 @@ static bool read_stream(ftq_context *ctx, volatile FTQ_L1_PTR uint32_t *w, const
         ft_tensix_noc_write_barrier();
         ft_tensix_cb_push_back(CB_X, (int32_t)dt);
         IKR_MARK(ctx, 3);
-        if (!read_pages(ctx, CB_W, w[kIrBCoord], w[kIrBBase], 12u * dt))
+        if (!read_pages_as(ctx, CB_W, w[kIrBCoord], w[kIrBBase], 12u * dt, IKR_SKIP(2u)))
             return false;
     } else if (!read_pages(ctx, CB_H, w[kIrACoord], w[kIrABase], vt)) { /* ADD's v: CB_H's 3 x dense pages */
         return false;
     }
     IKR_MARK(ctx, 4);
-    if ((!conv || (s->flags & kIrFlagResidual)) && !read_pages(ctx, CB_CUR, w[kIrPoolCoord], pool_vector(w, s, cur), vt))
+    if ((!conv || (s->flags & kIrFlagResidual)) &&
+        !read_pages_as(ctx, CB_CUR, w[kIrPoolCoord], pool_vector(w, s, cur), vt, IKR_SKIP(32u)))
         return false;
     IKR_MARK(ctx, 5);
     return write_vector(ctx, w, s, out);
@@ -209,7 +229,7 @@ static bool stage_rows(ftq_context *ctx, volatile FTQ_L1_PTR uint32_t *w, const 
     if (!ftq_cb_reserve_back_stoppable(ctx, (int32_t)CB_STAGE, (int32_t)(3u * dt * kIrMaxRows), WAIT_MODE))
         return false;
     stage = ft_tensix_cb_write_pointer(CB_STAGE);
-    for (uint32_t r = 0; r < s->nr; r++)
+    for (uint32_t r = 0; r < (IKR_SKIP(16u) ? 0u : s->nr); r++)
         ft_tensix_noc_read(at(w[kIrPoolCoord], pool_vector(w, s, fir_row(w, r))), stage + r * 3u * dt * TILE_BYTES,
                            pieces * dt * TILE_BYTES);
     ft_tensix_noc_read_barrier();
@@ -258,7 +278,7 @@ static bool read_gamma(ftq_context *ctx, volatile FTQ_L1_PTR uint32_t *w, const 
 static void scatter_strip(uint32_t T, uint32_t d, uint32_t copies, const uint32_t *dx, const uint32_t *dy,
                           const uint32_t *dbase, uint32_t offset)
 {
-    for (uint32_t c = 0; c < copies; c++)
+    for (uint32_t c = 0; c < (IKR_SKIP(8u) ? 0u : copies); c++)
         for (uint32_t p = 0; p < 32u && 32u * d + p < T; p++)
             for (uint32_t half = 0; half < 2u; half++)
                 ft_tensix_noc_write(ft_tensix_cb_read_pointer(CB_OUT) + fir_row_offset(p, half),

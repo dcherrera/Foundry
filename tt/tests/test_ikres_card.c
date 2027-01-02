@@ -13,7 +13,8 @@
  *
  * Environment: FT_TT_TENSIX_INDEX (the core), FT_TT_FIRMWARE_DIR (the program directory's fw_*.elf).
  * Usage: FT_TT_FIRMWARE_DIR=<prog>/ikres FT_TT_TENSIX_INDEX=76 ./build-ikres-card/test_ikres_card <prog>/ikres
- *   FT_TT_IKRES_MODEL_ONLY=1: the model against fp64 alone, no card.
+ *   FT_TT_IKRES_MODEL_ONLY=1: the model against fp64 alone, no card. FT_TT_IKRES_PRICE_ONLY=1: the pool seeded
+ *   and the PRICE lines alone (a NOP descriptor's first: the host's round trip), no checks (timing probes).
  *   FT_TT_IKRES_DUMP=<file>: the card's MIX outputs to <file> (the MIX inputs are seeded alone, so a model-only run
  *   regenerates them). FT_TT_IKRES_RANK=<file> (model only): every step-model variant (tests/ft_tt_ikres_steps_model.h)
  *   against that dump, the share of outputs each reproduces (FT_TT_IKRES_OLD=1: a build-14 kernel's dump).
@@ -257,7 +258,8 @@ static void dump_status(const ft_tt_hardware_session *session)
     }
 }
 
-static int run(const ft_tt_hardware_session *session, const uint32_t words[FT_TT_OP_IKRES_WORDS])
+static int run_opcode(const ft_tt_hardware_session *session, const uint32_t words[FT_TT_OP_IKRES_WORDS],
+                      uint32_t opcode)
 {
     ft_tt_queue_descriptor d;
     uint32_t parameter_address = 0u, completed = 0u;
@@ -270,7 +272,7 @@ static int run(const ft_tt_hardware_session *session, const uint32_t words[FT_TT
     if (rc != FT_TT_OK)
         return rc;
     memset(&d, 0, sizeof(d));
-    d.opcode = FT_TT_QUEUE_OP_ATTENTION;
+    d.opcode = opcode;
     d.a0 = parameter_address;
     rc = ft_tt_queue_enqueue(&session->noc, &g_queue, &d, 1u);
     if (rc != FT_TT_OK)
@@ -284,6 +286,11 @@ static int run(const ft_tt_hardware_session *session, const uint32_t words[FT_TT
         g_stuck = true;
     }
     return rc;
+}
+
+static int run(const ft_tt_hardware_session *session, const uint32_t words[FT_TT_OP_IKRES_WORDS])
+{
+    return run_opcode(session, words, FT_TT_QUEUE_OP_ATTENTION);
 }
 
 static int put_vector(const ft_tt_hardware_session *s, uint32_t v)
@@ -655,6 +662,15 @@ static void timing(const ft_tt_hardware_session *s)
           ft_tt_op_ikres_mix_words(&c, rows, 7u, 1u, &q, &g, &out, T * TILE_BYTES, cases[5].words) |
           ft_tt_op_ikres_mix_words(&c, rows, 6u, 4u, &q, NULL, &out, T * TILE_BYTES, cases[6].words);
     ft_tt_test_step("timing — ms a descriptor (one core, host wall: enqueue + wait)");
+    if (rc == FT_TT_OK) { /* the host's round trip alone: a NOP descriptor */
+        double t0;
+
+        rc = run_opcode(s, cases[0].words, FT_TT_QUEUE_OP_NOP);
+        t0 = now_ms();
+        for (unsigned r = 0; r < 20u && rc == FT_TT_OK; r++)
+            rc = run_opcode(s, cases[0].words, FT_TT_QUEUE_OP_NOP);
+        printf("      PRICE %-30s %.4f ms\n", "NOP", (now_ms() - t0) / 20.0);
+    }
     for (unsigned k = 0; k < 7u && rc == FT_TT_OK; k++) {
         double t0;
 
@@ -778,7 +794,15 @@ int main(int argc, char **argv)
     if (rc != FT_TT_OK)
         goto release_program;
 
-    run_all(&session);
+    if (getenv("FT_TT_IKRES_PRICE_ONLY")) { /* the prices alone (timing probes): the pool seeded, no checks */
+        for (uint32_t v = 0; v < NVEC && rc == FT_TT_OK; v++) {
+            for (uint32_t i = 0; i < E; i++)
+                g_vec[v][i] = (0.5f + (float)(v % 5u)) * uni();
+            rc = put_vector(&session, v);
+        }
+    } else {
+        run_all(&session);
+    }
     timing(&session);
     ctl_timing(&session);
 
