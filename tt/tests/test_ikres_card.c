@@ -14,6 +14,10 @@
  * Environment: FT_TT_TENSIX_INDEX (the core), FT_TT_FIRMWARE_DIR (the program directory's fw_*.elf).
  * Usage: FT_TT_FIRMWARE_DIR=<prog>/ikres FT_TT_TENSIX_INDEX=76 ./build-ikres-card/test_ikres_card <prog>/ikres
  *   FT_TT_IKRES_MODEL_ONLY=1: the model against fp64 alone, no card.
+ *   FT_TT_IKRES_CONST_RESIDENT=1: every descriptor with the constants resident in L1 (kIrTilesConstResident);
+ *   FT_TT_IKRES_RED_STALE_MASK=1 with it: the MIX mask never rewritten (its checks must fail).
+ *   FT_TT_IKRES_GATHER_NOC=1: every descriptor with the conv gather's copies as L1 NoC reads (kIrTilesGatherNoc);
+ *   FT_TT_IKRES_RED_GATHER=1 with it: each row's halves swapped (its CONV checks must fail).
  *   FT_TT_IKRES_DUMP=<file>: the card's MIX outputs to <file> (the MIX inputs are seeded alone, so a model-only run
  *   regenerates them). FT_TT_IKRES_RANK=<file> (model only): every step-model variant (tests/ft_tt_ikres_steps_model.h)
  *   against that dump, the share of outputs each reproduces (FT_TT_IKRES_OLD=1: a build-14 kernel's dump).
@@ -95,6 +99,9 @@ static unsigned char g_cb_buffer[FT_TT_NUM_CIRCULAR_BUFFERS * FT_TT_WORDS_PER_LO
 static uint32_t g_done;
 static uint16_t g_self_x, g_self_y;
 static bool g_model_only;
+/* FT_TT_IKRES_CONST_RESIDENT=1: every descriptor with the constants resident (kIrTilesConstResident), so every check
+ * proves that form; FT_TT_IKRES_RED_STALE_MASK=1 with it: the mask never rewritten (the MIX checks must fail). */
+static uint32_t g_const_resident, g_red_extra, g_gather_noc;
 static uint32_t g_mix32; /* the MIX cases at three pieces throughout (kIrFlagMix32) */
 static size_t g_f32_same, g_f32_total; /* the non-red cases' outputs equal to the fp32 mix's, pooled */
 static FILE *g_dump, *g_dump32, *g_rank;
@@ -182,8 +189,10 @@ static ft_tt_op_ikres_common common(uint32_t red)
     c.pool = operand(BANK_POOL, POOL_BASE);
     c.self_x = g_self_x;
     c.self_y = g_self_y;
-    c.red = red;
+    c.red = red | g_red_extra;
     c.mix32 = g_mix32;
+    c.const_resident = g_const_resident;
+    c.gather_noc = g_gather_noc;
     return c;
 }
 
@@ -731,6 +740,11 @@ int main(int argc, char **argv)
         if (!g_rank)
             return 1;
     }
+    g_const_resident = getenv("FT_TT_IKRES_CONST_RESIDENT") && strcmp(getenv("FT_TT_IKRES_CONST_RESIDENT"), "0") ? 1u : 0u;
+    g_red_extra = getenv("FT_TT_IKRES_RED_STALE_MASK") ? (uint32_t)kIrRedStaleMask : 0u;
+    g_gather_noc = getenv("FT_TT_IKRES_GATHER_NOC") && strcmp(getenv("FT_TT_IKRES_GATHER_NOC"), "0") ? 1u : 0u;
+    if (getenv("FT_TT_IKRES_RED_GATHER"))
+        g_red_extra |= (uint32_t)kIrRedGatherHalf;
     if (getenv("FT_TT_IKRES_MODEL_ONLY") || g_rank) {
         g_model_only = true;
         memset(&session, 0, sizeof(session));

@@ -68,8 +68,16 @@
 enum { kIrMode = 0 };
 enum { kIrModeConv = 1, kIrModeAdd = 2, kIrModeMix = 3, kIrModeCtl = 4 };
 enum { kIrFlagResidual = 1, kIrFlagNorm = 2, kIrFlagMix32 = 4, kIrFlagPool = 8 };
-/** byte 0 strip_tiles, byte 1 dense_tiles. */
+/** byte 0 strip_tiles, byte 1 dense_tiles, byte 2 bit 0 kIrTilesConstResident: CB_CONST is read and pushed by the
+ *  first descriptor alone and never popped (the same on every descriptor of a residency); a later MIX whose mask
+ *  differs rewrites that one page in place (the compute has used the earlier mask before its outputs, which the
+ *  reader waits for). */
 enum { kIrTiles = 1 };
+enum { kIrTilesConstResident = 1 << 16 };
+/** byte 2 bit 1: the conv x gather's 32-byte row copies (CB_STAGE to the dense rows) as L1 NoC reads over this core's
+ *  own coordinate (word kIrRed bits 16-31), issued together and barriered once, in place of the RISC-V's copies: the
+ *  same bytes to the same places. */
+enum { kIrTilesGatherNoc = 1 << 17 };
 /** The constants operand (part 4 below). */
 enum { kIrConstCoord = 2, kIrConstBase = 3 };
 /** The pool of stream vectors. */
@@ -94,6 +102,8 @@ enum { kIrRedNoTap3 = 2 }; /* CONV: x's tap dropped */
 enum { kIrRedMask = 4 };   /* MIX: the mask of kIrMaxRows rows whatever nr (the stale rows past nr mixed in) */
 enum { kIrRedNoL = 8 };    /* MIX + kIrFlagMix32: the rows' l pieces read as zero (A at hi / lo) */
 enum { kIrRedCtlGain = 16 }; /* CTL: the gain gate dropped (ctl = x - tanh(forget) x) */
+enum { kIrRedStaleMask = 32 }; /* kIrTilesConstResident: the mask page never rewritten (the first descriptor's) */
+enum { kIrRedGatherHalf = 64 }; /* kIrTilesGatherNoc: each row's two halves swapped */
 enum { kIrWords = 16 };
 
 enum { kIrMaxRows = 8, kIrMaxQueries = 4 };
@@ -126,7 +136,7 @@ enum { kIrConstPushed = kIrCbCols + kIrMaxQueries };
 static inline uint32_t kIrCbScalar(uint32_t scalar) { return (uint32_t)kIrCbScalars + 3u * scalar; }
 
 typedef struct {
-    uint32_t mode, flags, nq, nr, strip_tiles, dense_tiles, red, pool_out, self_x, self_y;
+    uint32_t mode, flags, nq, nr, strip_tiles, dense_tiles, red, pool_out, self_x, self_y, const_resident, gather_noc;
 } fir_shape;
 
 static inline fir_shape fir_decode(volatile const uint32_t *w)
@@ -139,6 +149,8 @@ static inline fir_shape fir_decode(volatile const uint32_t *w)
     s.nr = (w[kIrMode] >> 24) & 0xFFu;
     s.strip_tiles = w[kIrTiles] & 0xFFu;
     s.dense_tiles = (w[kIrTiles] >> 8) & 0xFFu;
+    s.const_resident = (w[kIrTiles] & (uint32_t)kIrTilesConstResident) != 0u ? 1u : 0u;
+    s.gather_noc = (w[kIrTiles] & (uint32_t)kIrTilesGatherNoc) != 0u ? 1u : 0u;
     s.red = w[kIrRed] & 0xFFu;
     s.pool_out = (w[kIrRed] >> 8) & 0xFFu;
     s.self_x = (w[kIrRed] >> 16) & 0xFFu;
