@@ -17,7 +17,8 @@
 static int __ft_total = 0;
 static int __ft_passed = 0;
 static int __ft_failed = 0;
-static int __ft_current_failed = 0;
+/* unused: a file whose every test is behind a build flag may run none (gcc 15 -Werror) */
+static int __ft_current_failed __attribute__((unused)) = 0;
 
 /* Colors */
 #define FT_GREEN  "\x1b[92m"
