@@ -98,14 +98,31 @@ static bool read_pages(ftq_context *ctx, uint32_t cb, uint32_t coord, uint32_t a
 /** CB_CONST, the same kIrConstPushed pages every descriptor (resident_ikres_protocol.h §4): ONES, ZERO, IDENT, the
  *  mask of `nr` rows, the five scalars' pieces, the ROW / COL selectors. One block the size of the CB, so it never
  *  straddles its end. */
+/* kIrTilesConstResident: CB_CONST's pages in L1 (0: not pushed yet this residency) and the mask they hold. */
+static uint32_t g_const_l1, g_const_mask;
+
 static bool read_consts(ftq_context *ctx, volatile FTQ_L1_PTR uint32_t *w, uint32_t nr)
 {
     const uint32_t base = w[kIrConstBase], coord = w[kIrConstCoord];
+    const bool resident = (w[kIrTiles] & (uint32_t)kIrTilesConstResident) != 0u;
     uint32_t to;
 
+    if (resident && g_const_l1 != 0u) { /* pushed already: only a different row count's mask, in place */
+        if (nr != g_const_mask && !((w[kIrRed] & 0xFFu) & (uint32_t)kIrRedStaleMask)) {
+            ft_tensix_noc_read(at(coord, base + (kIrConstMask + nr - 1u) * TILE_BYTES),
+                               g_const_l1 + kIrCbMask * TILE_BYTES, TILE_BYTES);
+            ft_tensix_noc_read_barrier();
+            g_const_mask = nr;
+        }
+        return true;
+    }
     if (!ftq_cb_reserve_back_stoppable(ctx, (int32_t)CB_CONST, (int32_t)kIrConstPushed, WAIT_MODE))
         return false;
     to = ft_tensix_cb_write_pointer(CB_CONST);
+    if (resident) {
+        g_const_l1 = to;
+        g_const_mask = nr;
+    }
     if (IKR_SKIP(1u)) {
         ft_tensix_cb_push_back(CB_CONST, (int32_t)kIrConstPushed);
         return true;
@@ -389,6 +406,8 @@ void kernel_main(void)
     ftq_context_init(&ctx);
     ftq_status_set(&ctx, kStateBoot);
     ctx.control[kFieldState] = kStateBoot;
+    g_const_l1 = 0u; /* a fresh residency (an arm or a re-arm): the constants are read again */
+    g_const_mask = 0u;
 
     if (!ftq_check_control(&ctx)) {
         ctx.control[kFieldError] = ctx.error;

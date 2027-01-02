@@ -115,7 +115,8 @@ static int common_words(const ft_tt_op_ikres_common *c, uint32_t mode, uint32_t 
         return FT_TT_EINVAL;
     memset(w, 0, FT_TT_OP_IKRES_WORDS * sizeof(w[0]));
     w[kIrMode] = mode | (flags << 8) | (nq << 16) | (nr << 24);
-    w[kIrTiles] = c->strip_tiles | (ft_tt_op_ikres_dense_tiles(c->strip_tiles) << 8);
+    w[kIrTiles] = c->strip_tiles | (ft_tt_op_ikres_dense_tiles(c->strip_tiles) << 8) |
+                  (c->const_resident ? (uint32_t)kIrTilesConstResident : 0u);
     w[kIrConstCoord] = coord(&c->constants);
     w[kIrConstBase] = c->constants.address;
     w[kIrPoolCoord] = coord(&c->pool);

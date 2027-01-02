@@ -100,6 +100,15 @@ int main(void)
                              encoded && s.flags == kIrFlagMix32 && fir_shape_is_valid(&s), "flags %u", s.flags);
     }
     c.mix32 = 0u;
+    c.const_resident = 1u;
+    ft_tt_test_check("resident constants encode", ft_tt_op_ikres_mix_words(&c, rows, 7, 1, &a, &h, &b, T * 2048u, w) == FT_TT_OK, "");
+    s = fir_decode(w);
+    ft_tt_test_check_fmt("resident constants decode (the MIX's shape unchanged)",
+                         s.const_resident == 1u && s.strip_tiles == T && s.dense_tiles == 3u && fir_shape_is_valid(&s),
+                         "resident %u tiles %u / %u", s.const_resident, s.strip_tiles, s.dense_tiles);
+    c.const_resident = 0u;
+    s = (ft_tt_op_ikres_conv_words(&c, 3, 4, 1, &a, &b, &h, order, w), fir_decode(w));
+    ft_tt_test_check_fmt("constants re-read by default", s.const_resident == 0u, "resident %u", s.const_resident);
     ft_tt_test_check("a CTL with the norm flag is invalid",
                      (ft_tt_op_ikres_ctl_words(&c, 30u, 31u, &a, &h, &b, w), w[kIrMode] |= (uint32_t)kIrFlagNorm << 8,
                       s = fir_decode(w), !fir_shape_is_valid(&s)), "");

@@ -317,7 +317,8 @@ static bool compute_stream(ftq_context *ctx, const fir_shape *s)
         IKR_MARK(ctx, 0x20u + d);
         commit_same(ctx, cb_out, 3);
     }
-    pop(cb_const, kIrConstPushed);
+    if (!s->const_resident) /* kIrTilesConstResident: pushed once a residency, never popped */
+        pop(cb_const, kIrConstPushed);
     pop(cb_h, 3u * dt);
     if (conv) {
         pop(cb_x, dt);
@@ -774,7 +775,8 @@ values:
         pop(cb_y, 3u * kIrMaxRows);
         pop(cb_stage, 3u * dt * kIrMaxRows);
     }
-    pop(cb_const, kIrConstPushed);
+    if (!s->const_resident) /* kIrTilesConstResident: pushed once a residency, never popped */
+        pop(cb_const, kIrConstPushed);
     return !ctx->aborting;
 }
 

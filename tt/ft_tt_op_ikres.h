@@ -56,6 +56,8 @@ typedef struct ft_tt_op_ikres_common {
     uint32_t self_x, self_y;
     uint32_t red;               /**< tests only: kIrRed* bits */
     uint32_t mix32;             /**< 1: MIX at three pieces throughout (kIrFlagMix32) */
+    uint32_t const_resident;    /**< 1: the constants stay in L1 from the first descriptor on (kIrTilesConstResident;
+                                     the same on every descriptor of a residency) */
 } ft_tt_op_ikres_common;
 
 /**
