@@ -2357,6 +2357,7 @@ int fc_qsa_attn_decode_kvt_ctx(fc_cuda_ctx *ctx, fc_buffer *q, fc_buffer *z,
 #include "cuda/fc_cuda_rows.h"
 #include "cuda/fc_cuda_gemm.h"
 #include "cuda/fc_xboard.h"
+#include "cuda/fc_cuda_iq.h"
 
 #ifdef __cplusplus
 }
