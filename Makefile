@@ -812,6 +812,18 @@ test-matvec-q80-g4: cuda/tests/test_matvec_q80_g4
 cuda/tests/test_matvec_q80_g4: cuda/tests/test_matvec_q80_g4.c cuda/fc_cuda.c cuda/fc_cuda.h cuda/fc_cuda_ptx.h
 	$(CC) $(CFLAGS) -o $@ cuda/tests/test_matvec_q80_g4.c cuda/fc_cuda.c -lm -ldl
 
+# The IngotQuant kernels vs the host reference (fc_iq_ref.c, strict FP) bit for bit, then GB/s; the red PTX must
+# fail it (cuda/tests/run_iq_matvec_gate.sh).
+test-iq-matvec: cuda/tests/test_iq_matvec
+	./cuda/tests/test_iq_matvec
+
+cuda/tests/test_iq_matvec: cuda/tests/test_iq_matvec.c cuda/fc_iq_ref.c cuda/fc_iq_ref.h cuda/fc_cuda.c cuda/fc_cuda.h cuda/fc_cuda_iq.c cuda/fc_cuda_iq.h cuda/fc_cuda_ptx.h
+	$(CC) $(ENC_REF_CFLAGS) -c -o cuda/tests/test_iq_matvec.o cuda/tests/test_iq_matvec.c
+	$(CC) $(ENC_REF_CFLAGS) -c -o cuda/tests/fc_iq_ref.o cuda/fc_iq_ref.c
+	$(CC) $(CFLAGS) -c -o cuda/tests/fc_cuda_iq_test.o cuda/fc_cuda.c
+	$(CC) $(ENC_REF_CFLAGS) -o $@ cuda/tests/test_iq_matvec.o cuda/tests/fc_iq_ref.o cuda/tests/fc_cuda_iq_test.o -lm -ldl
+	rm -f cuda/tests/test_iq_matvec.o cuda/tests/fc_iq_ref.o cuda/tests/fc_cuda_iq_test.o
+
 # Several Q8_0 matvecs of one x in one launch, byte-exact vs the parts launched alone.
 test-matvec-q80-multi: cuda/tests/test_matvec_q80_multi
 	./cuda/tests/test_matvec_q80_multi
@@ -954,6 +966,13 @@ cuda/tests/test_hyper_conn: cuda/tests/test_hyper_conn.c cuda/fc_cuda.c cuda/fc_
 	$(CC) $(CFLAGS) -o $@ cuda/tests/test_hyper_conn.c cuda/fc_cuda.c -lm -ldl
 
 # A mixer split by U columns over a board pair vs the whole mixer on one die, bits and timing (TWO dies of one board).
+.PHONY: test-qsa-attn-rows
+test-qsa-attn-rows: cuda/tests/test_qsa_attn_rows
+	./cuda/tests/test_qsa_attn_rows
+
+cuda/tests/test_qsa_attn_rows: cuda/tests/test_qsa_attn_rows.c cuda/fc_cuda.c cuda/fc_cuda.h cuda/fc_cuda_ptx.h
+	$(CC) $(CFLAGS) -o $@ cuda/tests/test_qsa_attn_rows.c cuda/fc_cuda.c -lm -ldl
+
 test-hc-pair: cuda/tests/test_hc_pair
 	./cuda/tests/test_hc_pair
 
@@ -1065,6 +1084,8 @@ test-moe-expert-quants:
 test-kvq4-scale:
 	@echo "CUDA disabled. Build with USE_CUDA=1 to enable."
 test-hyper-conn:
+	@echo "CUDA disabled. Build with USE_CUDA=1 to enable."
+test-qsa-attn-rows:
 	@echo "CUDA disabled. Build with USE_CUDA=1 to enable."
 test-hc-pair:
 	@echo "CUDA disabled. Build with USE_CUDA=1 to enable."

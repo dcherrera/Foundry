@@ -239,7 +239,11 @@ __device__ __forceinline__ void fc_qsa_k_lane_chunk(const void *k_head, const __
  * tile's V is staged in shared as raw words (gathered per row, loads issued before the q.k
  * work) and decoded per element in the PV loop, thread tid owning output dim tid. An empty
  * split leaves m = -inf, l = 0, acc = 0, which the combine weights to zero. */
-template <int KT>
+/* PIN (the rows launch): the PV update in explicit roundings, the form nvcc contracts the one-row
+ * kernels' source to (their PTX): at a tile's first key acc = fma(corr, acc, v * p), then
+ * acc = fma(v, p, acc). Inlined into another kernel, the plain source may contract the other way
+ * (fma(p, v, corr * acc)): a different rounding. */
+template <int KT, bool PIN = false>
 __device__ void fc_qsa_attn_decode_body(const float *q, const void *k_cache,
                                         const void *v_cache, const __half *k_sink,
                                         const __half *v_sink, const __half *k_win,
@@ -405,7 +409,10 @@ __device__ void fc_qsa_attn_decode_body(const float *q, const void *k_cache,
             const float *pj_s = p_s + j * G;
 #pragma unroll
             for (int g = 0; g < FC_QSA_MAX_GROUPS; g++) {
-                if (g < G) {
+                if (g < G && PIN) {
+                    acc[g] = j == 0 ? __fmaf_rn(corr_s[g], acc[g], __fmul_rn(vv, pj_s[g]))
+                                    : __fmaf_rn(vv, pj_s[g], acc[g]);
+                } else if (g < G) {
                     if (j == 0)
                         acc[g] *= corr_s[g];
                     acc[g] += pj_s[g] * vv;
@@ -486,6 +493,33 @@ __device__ void fc_qsa_radix_pick(const unsigned *hist, int shift, unsigned *pre
         *prefix |= (unsigned)d << shift;
         *mask |= (unsigned)(FC_QSA_RADIX_BINS - 1) << shift;
     }
+}
+
+/* Up to FC_QSA_ROWS_MAX decode rows of different sequences in one launch (by value: a graph
+ * records it). Row r's partials sit at m / l + r * n_head * splits and acc + r * n_head * splits
+ * * head_dim, so the combine takes all rows as n * n_head heads. */
+#define FC_QSA_ROWS_MAX 4
+typedef struct {
+    const float *q[FC_QSA_ROWS_MAX];
+    const void *k[FC_QSA_ROWS_MAX], *v[FC_QSA_ROWS_MAX];
+    const int *sel[FC_QSA_ROWS_MAX], *pos[FC_QSA_ROWS_MAX];
+} fc_qsa_rows;
+
+/* fc_qsa_attn_decode_f16 / _q8 for row blockIdx.z of rows: grid (splits, n_head_kv, n). Each
+ * row runs the one-row kernel's body on its own pointers (the PV update pinned to the one-row
+ * kernels' contraction), so its partials have their bits. */
+template <int KT>
+__device__ __forceinline__ void fc_qsa_attn_rows_body(const fc_qsa_rows &rows, float *m_out,
+                                                      float *l_out, float *acc_out,
+                                                      int kv_groups, int head_dim, int max_seq,
+                                                      int cr, int budget_blocks, int split_len,
+                                                      float scale) {
+    const int r = blockIdx.z;
+    const size_t per = (size_t)gridDim.y * kv_groups * gridDim.x;   /* n_head * splits */
+    fc_qsa_attn_decode_body<KT, true>(rows.q[r], rows.k[r], rows.v[r], NULL, NULL, NULL, NULL,
+                                rows.sel[r], rows.pos[r], m_out + r * per, l_out + r * per,
+                                acc_out + r * per * head_dim, kv_groups, head_dim, max_seq, cr,
+                                budget_blocks, split_len, 0, 0, scale);
 }
 
 extern "C" {
@@ -837,5 +871,24 @@ __global__ void fc_qsa_kv_append_kvt_dpos(const float *k_new, const float *v_new
     kv_append_kvt_body(k_new, v_new, k_cache, v_cache, k_sink, v_sink, k_win, v_win, n_head_kv,
                        head_dim, max_seq, pos[0], sink, win, kv_type);
 }
+
+/* The rows launches (fc_qsa_attn_decode_rows_ctx); not megakernel ops. */
+#ifndef FC_MEGAK_PRELUDE_CUH
+__global__ void fc_qsa_attn_decode_f16_rows(fc_qsa_rows rows, float *m_out, float *l_out,
+                                            float *acc_out, int kv_groups, int head_dim,
+                                            int max_seq, int cr, int budget_blocks,
+                                            int split_len, float scale) {
+    fc_qsa_attn_rows_body<FC_KV_F16>(rows, m_out, l_out, acc_out, kv_groups, head_dim, max_seq,
+                                     cr, budget_blocks, split_len, scale);
+}
+
+__global__ void fc_qsa_attn_decode_q8_rows(fc_qsa_rows rows, float *m_out, float *l_out,
+                                           float *acc_out, int kv_groups, int head_dim,
+                                           int max_seq, int cr, int budget_blocks,
+                                           int split_len, float scale) {
+    fc_qsa_attn_rows_body<FC_KV_Q8>(rows, m_out, l_out, acc_out, kv_groups, head_dim, max_seq,
+                                    cr, budget_blocks, split_len, scale);
+}
+#endif
 
 } /* extern "C" */

@@ -489,6 +489,7 @@ struct fc_cuda_ctx {
     CUmodule   mod_rows;    /* matvec_rows.ptx (fc_cuda_rows.c) */
     CUmodule   mod_gemm;    /* gemm_rows.ptx (fc_cuda_gemm.c) */
     CUmodule   mod_xboard;  /* xboard.ptx (fc_xboard.c) */
+    CUmodule   mod_iq;      /* matvec_iq.ptx (fc_cuda_iq.c) */
 
     /* Kernel function handles (resolved from this context's modules) */
     CUfunction kern_add;
@@ -636,6 +637,7 @@ struct fc_cuda_ctx {
     CUfunction kern_qsa_select_topk;
     CUfunction kern_qsa_attn_decode_q4;
     CUfunction kern_qsa_attn_decode;
+    CUfunction kern_qsa_attn_rows[5];        /* [FC_KV_*]: f16 / Q8_0 rows launches (optional) */
     CUfunction kern_qsa_attn_decode_kvt[5];  /* [FC_KV_*]: [0] unused, f16, Q8_0; NULL when the
                                                 PTX predates them */
     CUfunction kern_qsa_kv_append_kvt;
@@ -766,6 +768,9 @@ struct fc_cuda_ctx {
     int wt_off;
     /* Cross-board row gathers (xboard.ptx, fc_xboard.c); NULL on an older PTX header. */
     CUfunction kern_xb_gather;
+    /* IngotQuant (matvec_iq.ptx, fc_cuda_iq.c): [N - 4][aligned, bytes] matvecs and the dequant; NULL on an older
+     * PTX header. */
+    CUfunction kern_iq_mv[5][2], kern_iq_dq[5];
 
     /* Lazily-allocated device scratch for fc_topk_logits_slots_ctx: the
      * fast path's chunk maxima and candidates, the fallback tree's two
@@ -1105,6 +1110,7 @@ static int fc_wt_launch(fc_cuda_ctx *ctx, int type, fc_buffer *w, fc_buffer *x, 
                         int cols, int row_stride, int n);   /* fc_cuda_rows.c */
 static void fc_gemm_load_kernels(fc_cuda_ctx *ctx);      /* fc_cuda_gemm.c */
 static void fc_xb_load_kernels(fc_cuda_ctx *ctx);        /* fc_xboard.c */
+static void fc_iq_load_kernels(fc_cuda_ctx *ctx);        /* fc_cuda_iq.c */
 
 static void fc_ctx_load_kernels(fc_cuda_ctx *ctx)
 {
@@ -1116,6 +1122,7 @@ static void fc_ctx_load_kernels(fc_cuda_ctx *ctx)
     fc_rows_load_kernels(ctx);
     fc_gemm_load_kernels(ctx);
     fc_xb_load_kernels(ctx);
+    fc_iq_load_kernels(ctx);
     {
         const char *elem_names[] = { "fc_add", "fc_mul", "fc_silu" };
         CUfunction *elem_funcs[] = {
@@ -1572,6 +1579,12 @@ static void fc_ctx_load_kernels(fc_cuda_ctx *ctx)
             for (int i = 0; i < 5; i++)
                 if (p_cuModuleGetFunction(kvt_funcs[i], ctx->mod_qsa, kvt_names[i]) != CUDA_SUCCESS)
                     *kvt_funcs[i] = NULL;
+            if (p_cuModuleGetFunction(&ctx->kern_qsa_attn_rows[FC_KV_F16], ctx->mod_qsa,
+                                      "fc_qsa_attn_decode_f16_rows") != CUDA_SUCCESS)
+                ctx->kern_qsa_attn_rows[FC_KV_F16] = NULL;
+            if (p_cuModuleGetFunction(&ctx->kern_qsa_attn_rows[FC_KV_Q8], ctx->mod_qsa,
+                                      "fc_qsa_attn_decode_q8_rows") != CUDA_SUCCESS)
+                ctx->kern_qsa_attn_rows[FC_KV_Q8] = NULL;
         }
     }
     {
@@ -1824,6 +1837,7 @@ void fc_cuda_ctx_free(fc_cuda_ctx *ctx)
     if (ctx->mod_rows && p_cuModuleUnload) p_cuModuleUnload(ctx->mod_rows);
     if (ctx->mod_gemm && p_cuModuleUnload) p_cuModuleUnload(ctx->mod_gemm);
     if (ctx->mod_xboard && p_cuModuleUnload) p_cuModuleUnload(ctx->mod_xboard);
+    if (ctx->mod_iq && p_cuModuleUnload) p_cuModuleUnload(ctx->mod_iq);
 
     if (ctx->topk_scratch && p_cuMemFree)
         p_cuMemFree(ctx->topk_scratch);
@@ -9247,6 +9261,20 @@ static int fc_hc_norm_streams(void)
     return on;
 }
 
+/* FC_HC_NX4_ONE (default on; 0 = the fused launch): a one-token Q8_0 / lanes mixer takes the
+ * batched path too, the norm by stream then the nx4 tile with one token in it. Same sums and
+ * bits per token as the fused launch (a batched token already equals a one-token call); the
+ * norm runs once instead of in each of the 33 row blocks. Process-constant. */
+static int fc_hc_nx4_one(void)
+{
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("FC_HC_NX4_ONE");
+        on = !(e && e[0] == '0');
+    }
+    return on;
+}
+
 /* Kernel arguments of one mixer call, in device form. */
 typedef struct {
     CUdeviceptr X, y, injp, Xo, gamma, wd, wj, wu, lo, inj, xn, m;
@@ -9255,15 +9283,19 @@ typedef struct {
 } fc_hc_args;
 
 /* Launch 1 for the whole batch: fused (one token, or rows without vector loads), else the norm
- * then the token-tiled [D;J] (2-token tiles for Q8_0 / lanes n = 2..4). */
+ * then the token-tiled [D;J] (2-token tiles for Q8_0 / lanes n = 1..4). */
 static int fc_hc_launch_down(fc_cuda_ctx *ctx, int wt, fc_hc_args *a, size_t norm_shared)
 {
     const int rows = a->lr + (a->wj ? a->hc : 0);
     const unsigned row_blocks = (unsigned)((rows + FC_HC_WARPS - 1) / FC_HC_WARPS);
     /* Q8_0 / lanes n = 2..4: the norm then 2-token tiles (lanes us at n = 2 / 3 / 4: 63.7 / 78.6 /
-     * 79.8 vs 87.1 fused / 128.1 / 144.7 below; same sums, same bits) */
-    const int nx4 = wt >= 2 && ctx->kern_hc_down_nx4[wt] && a->n >= 2 && a->n <= FC_HC_NX4_MAX &&
-                    a->dvec && (a->hc * a->e) % FC_HC_NX4_STAGE == 0;
+     * 79.8 vs 87.1 fused / 128.1 / 144.7 below; same sums, same bits). n = 1 too with
+     * FC_HC_NX4_ONE and the norm by stream, outside a megakernel recording (a recorded
+     * one-token chain keeps the fused launch). */
+    const int one = a->n == 1 && fc_hc_nx4_one() && fc_hc_norm_streams() && ctx->kern_hc_norm_s &&
+                    a->e <= FC_HC_NORM_PT_HOST * FC_HC_THREADS && !fc_mk_rec_cur;
+    const int nx4 = wt >= 2 && ctx->kern_hc_down_nx4[wt] && (a->n >= 2 || one) &&
+                    a->n <= FC_HC_NX4_MAX && a->dvec && (a->hc * a->e) % FC_HC_NX4_STAGE == 0;
     if (!nx4 && (a->n <= fc_hc_fused_max(wt) || !a->dvec || (a->hc * a->e) % FC_HC_STAGE != 0)) {
         void *args[] = { &a->X, &a->y, &a->injp, &a->Xo, &a->gamma, &a->wd, &a->wj, &a->ds,
                          &a->lo, &a->inj, &a->xn, &a->e, &a->hc, &a->lr, &a->eps, &a->dvec };
@@ -9767,6 +9799,68 @@ int fc_qsa_attn_decode_kvt_ctx(fc_cuda_ctx *ctx, fc_buffer *q, fc_buffer *z,
     return rc;
 }
 
+#define FC_QSA_ROWS_MAX_HOST 4   /* qsa_decode.cu FC_QSA_ROWS_MAX */
+
+int fc_qsa_attn_rows_available_ctx(fc_cuda_ctx *ctx, int kv_type)
+{
+    return fc_qsa_decode_available_ctx(ctx) && (kv_type == FC_KV_F16 || kv_type == FC_KV_Q8) &&
+           ctx->kern_qsa_attn_rows[kv_type] && ctx->kern_attn_flash_decode_combine_gated;
+}
+
+int fc_qsa_attn_decode_rows_ctx(fc_cuda_ctx *ctx, int n, fc_buffer *const *q,
+                                fc_buffer *const *k_cache, fc_buffer *const *v_cache,
+                                fc_buffer *const *sel, fc_buffer *const *pos, fc_buffer *m_scr,
+                                fc_buffer *l_scr, fc_buffer *acc_scr, fc_buffer *z,
+                                fc_buffer *out, int n_head, int n_head_kv, int head_dim,
+                                int max_seq, int cr, int budget_blocks, int split_len,
+                                float scale, int kv_type)
+{
+    if (!fc_qsa_attn_rows_available_ctx(ctx, kv_type) || n < 1 || n > FC_QSA_ROWS_MAX_HOST ||
+        !q || !k_cache || !v_cache || !sel || !pos || !m_scr || !l_scr || !acc_scr || !z || !out)
+        return -1;
+    const int splits = fc_qsa_attn_check(n_head, n_head_kv, head_dim, cr, budget_blocks,
+                                         split_len);
+    if (splits < 0)
+        return -1;
+    const size_t cache_bytes = (size_t)n_head_kv * (size_t)max_seq *
+                               fc_kv_row_bytes(kv_type, head_dim);
+    const size_t part = (size_t)n * (size_t)n_head * (size_t)splits * sizeof(float);
+    const size_t rowf = (size_t)n * (size_t)n_head * (size_t)head_dim * sizeof(float);
+    if (cache_bytes == 0 || m_scr->size < part || l_scr->size < part ||
+        acc_scr->size < part * (size_t)head_dim || z->size < rowf || out->size < rowf)
+        return -1;
+    struct { CUdeviceptr q[FC_QSA_ROWS_MAX_HOST], k[FC_QSA_ROWS_MAX_HOST],
+             v[FC_QSA_ROWS_MAX_HOST], sel[FC_QSA_ROWS_MAX_HOST], pos[FC_QSA_ROWS_MAX_HOST]; } rows;
+    memset(&rows, 0, sizeof(rows));
+    for (int r = 0; r < n; r++) {
+        if (!q[r] || !k_cache[r] || !v_cache[r] || !sel[r] || !pos[r] ||
+            k_cache[r]->size < cache_bytes || v_cache[r]->size < cache_bytes)
+            return -1;
+        rows.q[r] = q[r]->dptr;
+        rows.k[r] = k_cache[r]->dptr;
+        rows.v[r] = v_cache[r]->dptr;
+        rows.sel[r] = sel[r]->dptr;
+        rows.pos[r] = pos[r]->dptr;
+    }
+    int groups = n_head / n_head_kv;
+    void *args[] = { &rows, &m_scr->dptr, &l_scr->dptr, &acc_scr->dptr, &groups, &head_dim,
+                     &max_seq, &cr, &budget_blocks, &split_len, &scale };
+    if (fc_ctx_enter(ctx) != 0)
+        return -1;
+    CUresult err = fcw_cuLaunchKernel(ctx->kern_qsa_attn_rows[kv_type], (unsigned)splits,
+                                      (unsigned)n_head_kv, (unsigned)n, (unsigned)head_dim, 1, 1,
+                                      fc_qsa_attn_shared_bytes(groups, head_dim, 0), ctx->stream,
+                                      args, NULL);
+    int rc = err == CUDA_SUCCESS ? 0 : -1;
+    if (rc)
+        fprintf(stderr, "[fc_cuda] qsa_attn_decode_rows launch failed: %d\n", err);
+    else   /* row r's heads follow row r - 1's in the partials, z and out */
+        rc = fc_attn_decode_combine_gated_launch(ctx, m_scr, l_scr, acc_scr, z, out, n * n_head,
+                                                 head_dim, splits);
+    fc_ctx_leave();
+    return rc;
+}
+
 /* The decode megakernel's host side: part of this translation unit (see its header). */
 #include "cuda/fc_megak.c"
 #include "cuda/fc_cuda_encoder.c"
@@ -9777,3 +9871,4 @@ int fc_qsa_attn_decode_kvt_ctx(fc_cuda_ctx *ctx, fc_buffer *q, fc_buffer *z,
 #include "cuda/fc_cuda_rows.c"
 #include "cuda/fc_cuda_gemm.c"
 #include "cuda/fc_xboard.c"
+#include "cuda/fc_cuda_iq.c"

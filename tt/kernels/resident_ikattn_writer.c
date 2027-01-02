@@ -40,9 +40,11 @@
 #include "resident_ikattn_pre.h"
 
 /**
- * The V path of this PRE descriptor (§4b), beside the reader's K / Q / R: wait for the reader's staged inputs, run it
- * (unless the reader aborted the descriptor first), post V-done with its writes acked. false: the wait was stopped
- * or ran out of its bound (the descriptor is aborted).
+ * The writer's part of this PRE descriptor beside the reader's: wait for the reader's staged inputs, run it (unless
+ * the reader aborted the descriptor first), post it done (sync word 1) with its writes acked. Its part: the V path
+ * (§4b), or under §4c's roles the V member's V path (then the V row's ticket in its sync word 3), the K member's
+ * Q / R (fik_pre_q), nothing on the Q member. false: the wait was stopped or ran out of its bound (the descriptor is
+ * aborted).
  */
 static bool pre_v(ftq_context *ctx, volatile FTQ_L1_PTR uint32_t *parameters)
 {
@@ -56,8 +58,16 @@ static bool pre_v(ftq_context *ctx, volatile FTQ_L1_PTR uint32_t *parameters)
     if (!fik_pre_wait(ctx, &l, 0u, seq, &seen))
         return false;
     if ((seen & kIkPreSyncAbort) == 0u && fik_pre_layout_fits(&l, qst, TILE_BYTES)) {
+        const uint32_t role = fik_pre_role(&shape, parameters);
+        volatile FTQ_L1_PTR uint32_t *const roles = parameters + 2u * kIkWords;
+
         ft_bh_l1_cache_invalidate(); /* the reader's NoC reads landed in L1 after any line this processor holds */
-        fik_pre_v(&l, &shape, parameters, TILE_BYTES);
+        if (role == kIkRoleAll || role == kIkRoleV)
+            fik_pre_v(&l, &shape, parameters, TILE_BYTES);
+        if (role == kIkRoleV) /* the V row is in the cache (fik_pre_v acked it): the K and Q members may read it */
+            fik_pre_post(&l, 3u, roles[kIkyTicket]);
+        if (role == kIkRoleK)
+            fik_pre_q(&l, &shape, parameters, TILE_BYTES);
     }
     fik_pre_post(&l, 1u, seq);
     return true;

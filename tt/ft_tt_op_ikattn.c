@@ -68,7 +68,8 @@ static void page_counts(const ft_tt_op_ikattn_residency *r, uint32_t pages[FT_TT
     IKATTN_CB(FT_TT_OP_IKATTN_CB_R, 3u * spread);
     IKATTN_CB(FT_TT_OP_IKATTN_CB_B, IKATTN_KV_BLOCKS * 3u * r->block_tiles);
     IKATTN_CB(FT_TT_OP_IKATTN_CB_SEED, FT_TT_OP_IKATTN_SEED_PAGES(r->q_rows));
-    IKATTN_CB(FT_TT_OP_IKATTN_CB_BSTAGE, 3u * r->block_tiles);
+    /* the bias staging, then one page for the PRE sync words and their poll scratch (nothing else writes it) */
+    IKATTN_CB(FT_TT_OP_IKATTN_CB_BSTAGE, 3u * r->block_tiles + 1u);
 #undef IKATTN_CB
 }
 
@@ -130,8 +131,8 @@ uint32_t ft_tt_op_ikattn_pre_sync_address(const ft_tt_launch_cb_entry entries[FT
     if (!entries)
         return 0u;
     for (unsigned i = 0; i < FT_TT_OP_IKATTN_CB_COUNT; i++)
-        if (entries[i].index == FT_TT_OP_IKATTN_CB_BSTAGE && entries[i].size_bytes >= 8u)
-            return entries[i].address + entries[i].size_bytes - 8u;
+        if (entries[i].index == FT_TT_OP_IKATTN_CB_BSTAGE && entries[i].size_bytes >= FT_TT_OP_IKATTN_PRE_SYNC_BYTES)
+            return entries[i].address + entries[i].size_bytes - FT_TT_OP_IKATTN_PRE_SYNC_BYTES;
     return 0u;
 }
 
@@ -146,7 +147,9 @@ int ft_tt_op_ikattn_parameters(const ft_tt_op_ikattn_request *request,
     if (request->q_rows == 0u || request->q_first + request->q_rows > FT_TT_OP_TILE_DIM ||
         request->dim_tiles == 0u || request->dim_tiles > 0xFFu || request->block_tiles == 0u ||
         request->block_tiles > 0xFFu || request->kv_positions == 0u ||
-        request->query_row >= FT_TT_OP_TILE_DIM || request->aux_address == 0u)
+        request->query_row >= FT_TT_OP_TILE_DIM || request->aux_address == 0u ||
+        (request->flags & ~FT_TT_OP_IKATTN_FLAGS) != 0u ||
+        (request->reds & ~(FT_TT_OP_IKATTN_RED_LIVE | FT_TT_OP_IKATTN_RED_ONCE | FT_TT_OP_IKATTN_RED_ROLES)) != 0u)
         return FT_TT_EINVAL;
     if (request->keys.tile_bytes != tile_bytes || request->values.tile_bytes != tile_bytes ||
         request->constants.tile_bytes != tile_bytes || request->output.tile_bytes != tile_bytes)
@@ -157,8 +160,8 @@ int ft_tt_op_ikattn_parameters(const ft_tt_op_ikattn_request *request,
 
     memset(out_words, 0, FT_TT_OP_IKATTN_WORDS * sizeof(out_words[0]));
     out_words[FT_TT_OP_IKATTN_HEADS] = request->q_rows | (request->query_row << 8) | (request->q_first << 16) |
-                                       (request->gated ? FT_TT_OP_IKATTN_FLAG_GATE << 24 : 0u);
-    out_words[FT_TT_OP_IKATTN_TILES] = request->dim_tiles | (request->block_tiles << 8);
+                                       ((request->gated ? FT_TT_OP_IKATTN_FLAG_GATE : 0u) | request->flags) << 24;
+    out_words[FT_TT_OP_IKATTN_TILES] = request->dim_tiles | (request->block_tiles << 8) | (request->reds << 16);
     out_words[FT_TT_OP_IKATTN_KV_POSITIONS] = request->kv_positions;
     out_words[FT_TT_OP_IKATTN_CAPACITY_TILES] = request->capacity_tiles;
     out_words[FT_TT_OP_IKATTN_BIAS_ROW0] = request->bias_row0;
@@ -251,6 +254,20 @@ int ft_tt_op_ikattn_pre_extension(const ft_tt_op_ikattn_pre *pre, uint32_t out_w
     out_words[12] = tau.u;
     out_words[13] = pre->position;
     out_words[14] = pre->global ? 1u : 0u;
+    return FT_TT_OK;
+}
+
+int ft_tt_op_ikattn_roles_extension(const ft_tt_op_ikattn_roles *roles, uint32_t out_words[FT_TT_OP_IKATTN_WORDS])
+{
+    if (!roles || !out_words || roles->role == FT_TT_OP_IKATTN_ROLE_ALL || roles->role > FT_TT_OP_IKATTN_ROLE_Q ||
+        roles->ticket == 0u)
+        return FT_TT_EINVAL;
+    memset(out_words, 0, FT_TT_OP_IKATTN_WORDS * sizeof(out_words[0]));
+    out_words[0] = roles->role;
+    out_words[1] = roles->ticket;
+    out_words[2] = ((uint32_t)roles->k_y << 16) | roles->k_x;
+    out_words[3] = ((uint32_t)roles->v_y << 16) | roles->v_x;
+    out_words[4] = ((uint32_t)roles->q_y << 16) | roles->q_x;
     return FT_TT_OK;
 }
 

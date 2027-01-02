@@ -2366,6 +2366,19 @@ int fc_qsa_attn_decode_kvt_ctx(fc_cuda_ctx *ctx, fc_buffer *q, fc_buffer *z,
                                int head_dim, int max_seq, int cr, int budget_blocks,
                                int split_len, float scale, int kv_type);
 
+/* fc_qsa_attn_decode_kvt_ctx for n (1..4) decode rows of different sequences in one launch
+ * (f16 / Q8_0 KV): row r has its own q, caches, sel and pos; its partials are rows r of m / l /
+ * acc ([n][n_head][splits](, [head_dim])), z and out are [n][n_head * head_dim]. Each row gets the
+ * bits of its one-row launch. 0, or -1 with nothing launched. */
+int fc_qsa_attn_rows_available_ctx(fc_cuda_ctx *ctx, int kv_type);
+int fc_qsa_attn_decode_rows_ctx(fc_cuda_ctx *ctx, int n, fc_buffer *const *q,
+                                fc_buffer *const *k_cache, fc_buffer *const *v_cache,
+                                fc_buffer *const *sel, fc_buffer *const *pos, fc_buffer *m_scr,
+                                fc_buffer *l_scr, fc_buffer *acc_scr, fc_buffer *z,
+                                fc_buffer *out, int n_head, int n_head_kv, int head_dim,
+                                int max_seq, int cr, int budget_blocks, int split_len,
+                                float scale, int kv_type);
+
 #include "cuda/fc_cuda_encoder.h"
 #include "cuda/fc_cuda_dit.h"
 #include "cuda/fc_cuda_dit_audio.h"
@@ -2374,6 +2387,7 @@ int fc_qsa_attn_decode_kvt_ctx(fc_cuda_ctx *ctx, fc_buffer *q, fc_buffer *z,
 #include "cuda/fc_cuda_rows.h"
 #include "cuda/fc_cuda_gemm.h"
 #include "cuda/fc_xboard.h"
+#include "cuda/fc_cuda_iq.h"
 
 #ifdef __cplusplus
 }

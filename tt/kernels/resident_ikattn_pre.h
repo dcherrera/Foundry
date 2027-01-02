@@ -30,8 +30,10 @@ typedef struct fik_pre_layout {
     /* CB_BSTAGE */
     float *hdr, *kw, *vw, *qs, *rs, *ring, *kp, *vp, *ko, *vo, *q, *r;
     uint16_t *row16; /* k, v: piece 0, then 1, then 2 */
-    uint32_t end;    /* the first byte past row16 */
-    uint32_t sync;   /* the two sync words: the last kIkPreSyncBytes of CB_BSTAGE */
+    uint16_t *qp;    /* fik_pre_q's pieces: q x scale, piece p of head h at (p rows + h) hd, then r's at rp */
+    uint16_t *rp;
+    uint32_t end;    /* the first byte past rp */
+    uint32_t sync;   /* the four sync words (§4b, §4c): the last kIkPreSyncBytes of CB_BSTAGE */
     uint32_t qstage_bytes, bstage_bytes;
 } fik_pre_layout;
 
@@ -65,17 +67,19 @@ FTQ_INLINE fik_pre_layout fik_pre_layout_of(const fik_shape *shape, uint32_t qst
     l.q = l.vo + l.hd;
     l.r = l.q + rows * l.hd;
     l.row16 = (uint16_t *)(uintptr_t)(l.r + rows * kIkRelDim);
-    l.end = (uint32_t)(uintptr_t)(l.row16 + 6u * l.hd);
+    l.qp = l.row16 + 6u * l.hd;
+    l.rp = l.qp + kIkPieces * rows * l.hd;
+    l.end = (uint32_t)(uintptr_t)(l.rp + kIkPieces * rows * kIkRelDim);
     l.sync = bst + bstage_bytes - (uint32_t)kIkPreSyncBytes;
     l.qstage_bytes = qstage_bytes;
     l.bstage_bytes = bstage_bytes;
     return l;
 }
 
-/** Does the layout fit its two CBs (the work rows below the sync words)? */
+/** Does the layout fit its two CBs (the work rows below the poll scratch and the sync words)? */
 FTQ_INLINE bool fik_pre_layout_fits(const fik_pre_layout *l, uint32_t qst, uint32_t tile_bytes)
 {
-    return l->end <= l->sync && l->t_tv + tile_bytes - qst <= l->qstage_bytes;
+    return l->end + (uint32_t)kIkPreSyncBytes <= l->sync && l->t_tv + tile_bytes - qst <= l->qstage_bytes;
 }
 
 FTQ_INLINE uint32_t fik_pre_get_bf16(uint32_t tile, uint32_t row, uint32_t col, uint32_t tile_bytes)
@@ -96,6 +100,37 @@ FTQ_INLINE void fik_pre_split3(float x, uint16_t p[kIkPieces])
 
     p[1] = ftp_to_bf16(r1);
     p[2] = ftp_to_bf16(ftp_fadd(r1, -ftp_from_bf16(p[1])));
+}
+
+/**
+ * §4c: wait until sync word `word` of the member at coordinate word `coord` (its sync block at this member's own
+ * address) reaches `ticket`, each poll a 16-byte NoC read of the block into the scratch below this member's sync words
+ * (the read barrier drops stale cached lines). Stoppable and bounded as fik_pre_wait: false (the descriptor aborted)
+ * on a stop request or the bound.
+ */
+FTQ_INLINE bool fik_pre_wait_peer(ftq_context *ctx, const fik_pre_layout *l, uint32_t coord, uint32_t word,
+                                  uint32_t ticket)
+{
+    const uint32_t scratch = l->sync - (uint32_t)kIkPreSyncBytes;
+    uint32_t spins = 0u;
+
+    for (;;) {
+        ft_tensix_noc_read(ft_tensix_noc_address(fta_coord_x(coord), fta_coord_y(coord), l->sync), scratch,
+                           (uint32_t)kIkPreSyncBytes);
+        ft_tensix_noc_read_barrier();
+        if (*(volatile uint32_t *)(uintptr_t)(scratch + 4u * word) >= ticket)
+            return true;
+        if ((++spins & 63u) != 0u)
+            continue;
+        if (ftq_stop_requested(ctx)) {
+            ftq_abort(ctx, kErrNone);
+            return false;
+        }
+        if (spins >= ctx->cb_spin_limit) {
+            ftq_abort(ctx, kErrCbWaitTimeout);
+            return false;
+        }
+    }
 }
 
 /** Post `value` in sync word `word` (0 the reader's staged sequence, 1 the writer's V-done sequence). */
@@ -187,6 +222,55 @@ FTQ_INLINE void fik_pre_v(const fik_pre_layout *l, const fik_shape *shape, volat
                                     ft_tensix_noc_address(v_x, v_y, parameters[kIkVBase] + at), chunk);
             }
     ft_tensix_noc_write_barrier();
+}
+
+/**
+ * One member's Q / R pre-ops on the staged inputs (§4): q and r widened, clipped with their per-channel scales [x tau
+ * on a global layer], then q x the header's scale and r as three pieces each into l->qp / l->rp. The reader's own
+ * path and, under §4c, the K member's writer: the same values, the same operations in the same order.
+ */
+FTQ_INLINE void fik_pre_q(const fik_pre_layout *l, const fik_shape *shape, volatile FTQ_L1_PTR uint32_t *parameters,
+                          uint32_t tile_bytes)
+{
+    volatile FTQ_L1_PTR uint32_t *ext = parameters + kIkWords;
+    const uint32_t hd = l->hd, D = shape->base.dim_tiles, rows = l->rows;
+    const uint32_t global = ext[kIkxFlags] & (uint32_t)kIkFlagGlobal;
+    const float qk_clip = l->hdr[0], rel_clip = l->hdr[1], scale = l->hdr[4];
+    union { uint32_t u; float f; } tau;
+
+    tau.u = ext[kIkxTau];
+    for (uint32_t h = 0; h < rows; h++) {
+        const uint32_t head = shape->q_first + h, rt = l->t_r + (head / 2u - l->r_first) * tile_bytes;
+        float *const q = l->q + h * hd, *const r = l->r + h * kIkRelDim;
+
+        for (uint32_t i = 0; i < hd; i++)
+            q[i] = fik_pre_tile_value(l->t_q + (h * D + i / kAttnTileRows) * tile_bytes, i % kAttnTileRows,
+                                      tile_bytes);
+        for (uint32_t i = 0; i < kIkRelDim; i++)
+            r[i] = fik_pre_tile_value(rt, (head % 2u) * kIkRelDim + i, tile_bytes);
+        ftp_clip(q, l->qs + h * hd, hd, qk_clip);
+        ftp_clip(r, l->rs + h * kIkRelDim, kIkRelDim, rel_clip);
+        if (global) {
+            for (uint32_t i = 0; i < hd; i++)
+                q[i] = ftp_fmul(q[i], tau.f);
+            for (uint32_t i = 0; i < kIkRelDim; i++)
+                r[i] = ftp_fmul(r[i], tau.f);
+        }
+        for (uint32_t i = 0; i < hd; i++) {
+            uint16_t p3[kIkPieces];
+
+            fik_pre_split3(ftp_fmul(q[i], scale), p3);
+            for (uint32_t p = 0; p < kIkPieces; p++)
+                l->qp[(p * rows + h) * hd + i] = p3[p];
+        }
+        for (uint32_t i = 0; i < kIkRelDim; i++) {
+            uint16_t p3[kIkPieces];
+
+            fik_pre_split3(r[i], p3);
+            for (uint32_t p = 0; p < kIkPieces; p++)
+                l->rp[(p * rows + h) * kIkRelDim + i] = p3[p];
+        }
+    }
 }
 
 #endif /* RESIDENT_IKATTN_PRE_H */

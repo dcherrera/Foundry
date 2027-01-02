@@ -356,8 +356,17 @@ static void test_eltwise_parameters(void)
                          rc == FT_TT_OK && words[FT_TT_OP_VECTOR_TILE_COLS] ==
                                                FT_TT_OP_ELTWISE_FLAG_ROW0,
                          "rc %d word2 %u", rc, words[FT_TT_OP_VECTOR_TILE_COLS]);
+    request.red_row0_face1 = 1u;
+    rc = ft_tt_op_eltwise_parameters(&request, words);
+    ft_tt_test_check_fmt("the row-0 face-1 red adds its own word-2 flag beside row 0",
+                         rc == FT_TT_OK && words[FT_TT_OP_VECTOR_TILE_COLS] ==
+                                               (FT_TT_OP_ELTWISE_FLAG_ROW0 | FT_TT_OP_ELTWISE_FLAG_RED_ROW0_FACE1),
+                         "rc %d word2 %u", rc, words[FT_TT_OP_VECTOR_TILE_COLS]);
     request.row0 = 0u;
     rc = ft_tt_op_eltwise_parameters(&request, words);
+    ft_tt_test_check_fmt("the red without row 0 sets nothing", rc == FT_TT_OK && words[FT_TT_OP_VECTOR_TILE_COLS] == 0u,
+                         "rc %d word2 %u", rc, words[FT_TT_OP_VECTOR_TILE_COLS]);
+    request.red_row0_face1 = 0u;
     ft_tt_test_check_fmt("A operand round-trips",
                          words[FT_TT_OP_VECTOR_A_X] == 3u && words[FT_TT_OP_VECTOR_A_Y] == 4u &&
                              words[FT_TT_OP_VECTOR_A_BASE] == 0x100000u,
