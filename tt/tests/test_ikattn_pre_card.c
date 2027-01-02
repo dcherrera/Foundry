@@ -279,7 +279,7 @@ static int start_residency(const ft_tt_hardware_session *session, uint16_t x, ui
     rc = ft_tt_queue_init(&session->noc, x, y, FT_TT_OP_QUEUE_BASE, QUEUE_CAPACITY,
                           ft_tt_queue_make_nonce(), &g_queue);
     if (rc == FT_TT_OK) { /* the PRE split's sync words zero before the boot (resident_ikattn_protocol.h §4b) */
-        const uint32_t zero[2] = {0u, 0u};
+        const uint32_t zero[FT_TT_OP_IKATTN_PRE_SYNC_BYTES / 4u] = {0u};
         const uint32_t sync = ft_tt_op_ikattn_pre_sync_address(g_cb_placed);
 
         rc = sync ? session->noc.write(session->noc.user, x, y, sync, zero, sizeof(zero)) : FT_TT_EINVAL;

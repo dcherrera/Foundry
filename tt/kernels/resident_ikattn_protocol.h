@@ -77,11 +77,15 @@ enum { kIkFlagBatch = 4 };
  *  and every later descriptor writes the same positions (Q's and R's pieces, R's mask column, the sinks) with its own
  *  values; nothing else writes them. */
 enum { kIkFlagOnce = 8 };
+/** Flag (PRE): the group's pre-ops split by role (§4c): the second extension block (the parameter slot after the
+ *  extension) names this member's role, the run's ticket and its group's K, V and Q members. */
+enum { kIkFlagRoles = 16 };
 /** Test-only reds, in byte 2 of word kIkTiles (zero otherwise): kIkRedLive reads the window one block late (the live
  *  block's place taken by the next, all-dead one, when the padded window has one past the live blocks); kIkRedOnce
- *  writes the sinks once with the constants (a per-descriptor value taken for a constant). */
-enum { kIkRedLive = 1, kIkRedOnce = 2 };
-enum { kIkFlagsKnown = 15, kIkRedsKnown = 3 };
+ *  writes the sinks once with the constants (a per-descriptor value taken for a constant); kIkRedRoles (§4c): the K
+ *  member does not write its K row into the cache (every member reads the stale row). */
+enum { kIkRedLive = 1, kIkRedOnce = 2, kIkRedRoles = 4 };
+enum { kIkFlagsKnown = 31, kIkRedsKnown = 7 };
 /** byte 0 dim_tiles, byte 1 block_tiles, byte 2 the test-only reds (kIkRed*). */
 enum { kIkTiles = 1 };
 enum { kIkKvPositions = 2 };
@@ -146,9 +150,24 @@ enum { kIkConv = 4 };        /* the short conv's length (3 past inputs + this on
 // CB_BSTAGE, zeroed by the host before the residency boots (ft_tt_op_ikattn_pre_sync_address): [0] the reader's staged
 // sequence (its cursor + 1 once the descriptor's inputs are in L1; | kIkPreSyncAbort when the descriptor aborted
 // first: no V work), [1] the writer's V-done sequence (its writes acked). The reader waits for [1] before its
-// descriptor goes on (CB_QSTAGE is reused by the gate's read), so the two stay in lockstep.
-enum { kIkPreSyncBytes = 8 };
+// descriptor goes on (CB_QSTAGE is reused by the gate's read), so the two stay in lockstep. CB_BSTAGE is one page
+// longer than the bias staging (3 block_tiles pages), so the sync words and §4c's poll scratch (the 16 bytes below
+// them) sit in a page nothing else writes.
+enum { kIkPreSyncBytes = 16 };
 #define kIkPreSyncAbort 0x80000000u
+// 4c. THE ROLES (kIkFlagRoles, build 28): a group's three members split its pre-ops so the K and V rows are computed
+// once a group, not once a member. The K member's reader runs K (its ring's k rows, this position's K row) and its
+// writer the member's own Q / R (fik_pre_q); the V member's writer runs V (as §4b, its ring's v rows) and its reader
+// its Q / R; the Q member's reader its Q / R and its writer nothing. Sync words 2 and 3 (after §4b's two, zeroed by
+// the host before the boot like them): [2] the K row's ticket, posted by the K member's reader in its own L1 once
+// its row is acked, [3] the V row's, posted likewise by the V member's writer. A reader that needs a row polls the
+// writer's sync words by NoC reads (as a precondition gate polls a producer), so no member writes another's L1 and
+// no member reads a block before both rows are in the cache. The ticket is the host's, nonzero and rising a
+// residency, the same for the group's three descriptors; a posted ticket stays until the next. Every member is armed
+// with the same residency shape, so the sync words sit at the same L1 address on each.
+// The second extension block:
+enum { kIkyRole = 0, kIkyTicket = 1, kIkyKCoord = 2, kIkyVCoord = 3, kIkyQCoord = 4, kIkyWords = 16 };
+enum { kIkRoleAll = 0, kIkRoleK = 1, kIkRoleV = 2, kIkRoleQ = 3 };
 
 // ===========================================================================
 // 5. THREE PIECES, SPREAD SUMS (2026-12-24, Inkling p150 build 17)
@@ -226,9 +245,16 @@ typedef struct fik_shape {
     bool batch;     /**< kIkFlagBatch */
     bool once;      /**< kIkFlagOnce */
     uint32_t reds;  /**< kIkRed* (test only) */
-    bool red_once;
+    bool roles;     /**< kIkFlagRoles (§4c) */
+    bool red_once, red_roles;
     uint32_t block0; /**< the window's first block read (0; 1 under kIkRedLive) */
 } fik_shape;
+
+/** This member's role (§4c) from the second extension block; kIkRoleAll without kIkFlagRoles. */
+FTQ_INLINE uint32_t fik_pre_role(const fik_shape *shape, volatile FTQ_L1_PTR uint32_t *parameters)
+{
+    return shape->roles ? parameters[2u * kIkWords + kIkyRole] : (uint32_t)kIkRoleAll;
+}
 
 /** The gate's NoC x / y from the extension's flags word. */
 FTQ_INLINE uint32_t fik_gate_x(uint32_t flags_word)
@@ -257,6 +283,8 @@ FTQ_INLINE fik_shape fik_decode(volatile FTQ_L1_PTR uint32_t *parameters)
     shape.once = (fta_byte(heads, 3) & (uint32_t)kIkFlagOnce) != 0u;
     shape.reds = fta_byte(tiles, 2);
     shape.red_once = (shape.reds & (uint32_t)kIkRedOnce) != 0u;
+    shape.roles = (fta_byte(heads, 3) & (uint32_t)kIkFlagRoles) != 0u;
+    shape.red_roles = (shape.reds & (uint32_t)kIkRedRoles) != 0u;
     shape.block0 = 0u;
     shape.base.positions = 1u;
     shape.base.dim_tiles = fta_byte(tiles, 0);

@@ -92,11 +92,11 @@ static void test_words(void)
     r = request();
     r.keys.tile_bytes = FT_TT_OP_TILE_BYTES_BFP8_B;
     ft_tt_test_check("a block-float cache (bf16 only)", ft_tt_op_ikattn_parameters(&r, words) == FT_TT_EINVAL, "");
-    words[kIkHeads] |= 64u << 24;
+    words[kIkHeads] |= 32u << 24;
     shape = fik_decode(words);
     ft_tt_test_check("the device refuses an unknown flag", !fik_shape_is_valid(&shape), "");
     r = request();
-    r.flags = 64u;
+    r.flags = 32u;
     ft_tt_test_check("the host refuses an unknown flag", ft_tt_op_ikattn_parameters(&r, words) == FT_TT_EINVAL, "");
     r.flags = FT_TT_OP_IKATTN_FLAG_GATE;
     ft_tt_test_check("the gate is not a request flag", ft_tt_op_ikattn_parameters(&r, words) == FT_TT_EINVAL, "");
@@ -137,7 +137,7 @@ static void test_flags(void)
     r.kv_positions = 256u; /* 8 live tiles, 2 blocks: no block past them in the window, so no red offset */
     ft_tt_test_check("red live with every block live: no offset", ft_tt_op_ikattn_parameters(&r, words) == FT_TT_OK &&
                                                                   (shape = fik_decode(words), shape.block0 == 0u), "");
-    r.reds = 4u;
+    r.reds = 8u;
     ft_tt_test_check("the host refuses an unknown red", ft_tt_op_ikattn_parameters(&r, words) == FT_TT_EINVAL, "");
     r.reds = 0u;
     r.flags = FT_TT_OP_IKATTN_FLAG_BATCH | FT_TT_OP_IKATTN_FLAG_ONCE;
@@ -153,9 +153,54 @@ static void test_flags(void)
                          (shape = fik_decode(words), shape.red_once && shape.base.dim_tiles == 4u &&
                           shape.base.block_tiles == 4u && fik_shape_is_valid(&shape)),
                      "");
-    words[kIkTiles] |= 4u << 16;
+    words[kIkTiles] |= 8u << 16;
     shape = fik_decode(words);
     ft_tt_test_check("the device refuses an unknown red", !fik_shape_is_valid(&shape), "");
+}
+
+/* §4c: the roles flag and block, what the kernels read of them; the sync words' place. */
+static void test_roles(void)
+{
+    ft_tt_op_ikattn_request r = request();
+    ft_tt_op_ikattn_roles roles;
+    uint32_t words[3u * FT_TT_OP_IKATTN_WORDS];
+    fik_shape shape;
+    int rc;
+
+    ft_tt_test_step("the roles (§4c)");
+    memset(words, 0, sizeof(words));
+    r.flags = FT_TT_OP_IKATTN_FLAG_ROLES;
+    r.reds = FT_TT_OP_IKATTN_RED_ROLES;
+    rc = ft_tt_op_ikattn_parameters(&r, words);
+    shape = fik_decode(words);
+    ft_tt_test_check("the roles flag and its red decode, valid", rc == FT_TT_OK && shape.roles && shape.red_roles &&
+                                                                  fik_shape_is_valid(&shape), "");
+    memset(&roles, 0, sizeof(roles));
+    roles.role = FT_TT_OP_IKATTN_ROLE_V, roles.ticket = 77u;
+    roles.k_x = 1, roles.k_y = 2, roles.v_x = 3, roles.v_y = 4, roles.q_x = 5, roles.q_y = 6;
+    rc = ft_tt_op_ikattn_roles_extension(&roles, words + 2u * FT_TT_OP_IKATTN_WORDS);
+    ft_tt_test_check_fmt("the block: role, ticket, the K / V / Q coordinates as the kernels read them",
+                         rc == FT_TT_OK && fik_pre_role(&shape, words) == (uint32_t)kIkRoleV &&
+                             words[2u * kIkWords + kIkyTicket] == 77u &&
+                             fta_coord_x(words[2u * kIkWords + kIkyKCoord]) == 1u &&
+                             fta_coord_y(words[2u * kIkWords + kIkyKCoord]) == 2u &&
+                             fta_coord_x(words[2u * kIkWords + kIkyVCoord]) == 3u &&
+                             fta_coord_y(words[2u * kIkWords + kIkyQCoord]) == 6u,
+                         "role %u", fik_pre_role(&shape, words));
+    r.flags = 0u, r.reds = 0u;
+    (void)ft_tt_op_ikattn_parameters(&r, words);
+    shape = fik_decode(words);
+    ft_tt_test_check("without the flag every member is ROLE_ALL", fik_pre_role(&shape, words) == (uint32_t)kIkRoleAll,
+                     "");
+    roles.role = FT_TT_OP_IKATTN_ROLE_ALL;
+    ft_tt_test_check("ROLE_ALL needs no block: refused",
+                     ft_tt_op_ikattn_roles_extension(&roles, words) == FT_TT_EINVAL, "");
+    roles.role = 4u;
+    ft_tt_test_check("a role past Q refused", ft_tt_op_ikattn_roles_extension(&roles, words) == FT_TT_EINVAL, "");
+    roles.role = FT_TT_OP_IKATTN_ROLE_K, roles.ticket = 0u;
+    ft_tt_test_check("a zero ticket refused", ft_tt_op_ikattn_roles_extension(&roles, words) == FT_TT_EINVAL, "");
+    ft_tt_test_check("four sync words, the host's and the kernel's size agree",
+                     FT_TT_OP_IKATTN_PRE_SYNC_BYTES == (unsigned)kIkPreSyncBytes, "");
 }
 
 static void test_gate(void)
@@ -296,6 +341,7 @@ int main(void)
     test_words();
     test_flags();
     test_gate();
+    test_roles();
     test_cbs();
     test_kv_layout();
     test_spread();
