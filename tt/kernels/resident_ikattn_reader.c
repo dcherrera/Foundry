@@ -418,7 +418,8 @@ static bool pre_ops(ftq_context *ctx, const fik_shape *shape, volatile FTQ_L1_PT
         return false;
     }
     /* the raw projections and the constants */
-    if (!read_into(ctx, q_x, q_y, raw + shape->q_first * D * TILE_BYTES, t_q, rows * D * TILE_BYTES) ||
+    if ((IKA_PROBE_SKIP & 8u) == 0u &&
+        (!read_into(ctx, q_x, q_y, raw + shape->q_first * D * TILE_BYTES, t_q, rows * D * TILE_BYTES) ||
         !read_into(ctx, q_x, q_y, raw + (ext[kIkxK] + g * D) * TILE_BYTES, t_k, D * TILE_BYTES) ||
         !read_into(ctx, q_x, q_y, raw + (ext[kIkxV] + g * D) * TILE_BYTES, t_v, D * TILE_BYTES) ||
         !read_into(ctx, q_x, q_y, raw + (ext[kIkxR] + r_first) * TILE_BYTES, t_r, r_tiles * TILE_BYTES) ||
@@ -435,7 +436,7 @@ static bool pre_ops(ftq_context *ctx, const fik_shape *shape, volatile FTQ_L1_PT
         !read_into(ctx, c_x, c_y, pre + kIkPreHeaderBytes + 2u * kd * conv * 4u + qd * 4u +
                                       shape->q_first * kIkRelDim * 4u,
                    (uint32_t)(uintptr_t)rs, rows * kIkRelDim * 4u) ||
-        (pos > 0u && !read_into(ctx, h_x, h_y, hist_base, (uint32_t)(uintptr_t)ring, 6u * hd * 4u))) {
+        (pos > 0u && !read_into(ctx, h_x, h_y, hist_base, (uint32_t)(uintptr_t)ring, 6u * hd * 4u)))) {
         fik_pre_post(&l, 0u, seq | kIkPreSyncAbort);
         return false;
     }
@@ -449,9 +450,9 @@ static bool pre_ops(ftq_context *ctx, const fik_shape *shape, volatile FTQ_L1_PT
     rel_clip = hdr[1];
     scale = hdr[4];
     /* the inputs, widened: k of this group, q / r of its heads, the taps (v is the writer's) */
-    for (uint32_t c = 0; c < hd; c++)
+    for (uint32_t c = 0; (IKA_PROBE_SKIP & 1u) == 0u && c < hd; c++)
         kp[c] = tile_value(t_k + (c / kAttnTileRows) * TILE_BYTES, c % kAttnTileRows);
-    for (uint32_t h = 0; h < rows; h++) {
+    for (uint32_t h = 0; (IKA_PROBE_SKIP & 4u) == 0u && h < rows; h++) {
         const uint32_t head = shape->q_first + h, rt = t_r + (head / 2u - r_first) * TILE_BYTES;
 
         for (uint32_t i = 0; i < hd; i++)
@@ -468,9 +469,11 @@ static bool pre_ops(ftq_context *ctx, const fik_shape *shape, volatile FTQ_L1_PT
 
         hk[k] = present ? ring + phys * hd : 0;
     }
-    ftp_conv(kp, kw, hk, conv, hd, global ? tk : 0, ko);
-    ftp_clip(ko, 0, hd, qk_clip);
-    for (uint32_t h = 0; h < rows; h++) {
+    if ((IKA_PROBE_SKIP & 1u) == 0u) {
+        ftp_conv(kp, kw, hk, conv, hd, global ? tk : 0, ko);
+        ftp_clip(ko, 0, hd, qk_clip);
+    }
+    for (uint32_t h = 0; (IKA_PROBE_SKIP & 4u) == 0u && h < rows; h++) {
         ftp_clip(q + h * hd, qs + h * hd, hd, qk_clip);
         ftp_clip(r + h * kIkRelDim, rs + h * kIkRelDim, kIkRelDim, rel_clip);
         if (global) {
@@ -486,10 +489,11 @@ static bool pre_ops(ftq_context *ctx, const fik_shape *shape, volatile FTQ_L1_PT
         const uint32_t k_x = fta_coord_x(parameters[kIkKCoord]), k_y = fta_coord_y(parameters[kIkKCoord]);
         const uint32_t chunk = fta_chunk_bytes(TILE_BYTES);
 
-        ft_tensix_noc_write((uint32_t)(uintptr_t)kp, ft_tensix_noc_address(h_x, h_y, hist_base + phys * hd * 4u),
-                            hd * 4u);
+        if ((IKA_PROBE_SKIP & 2u) == 0u)
+            ft_tensix_noc_write((uint32_t)(uintptr_t)kp,
+                                ft_tensix_noc_address(h_x, h_y, hist_base + phys * hd * 4u), hd * 4u);
         /* row16: piece p of k at 2 p hd (v's at (2 p + 1) hd are the writer's) */
-        for (uint32_t c = 0; c < hd; c++) {
+        for (uint32_t c = 0; (IKA_PROBE_SKIP & 1u) == 0u && c < hd; c++) {
             uint16_t pk[kIkPieces];
 
             split3(ko[c], pk);
@@ -497,7 +501,7 @@ static bool pre_ops(ftq_context *ctx, const fik_shape *shape, volatile FTQ_L1_PT
                 row16[2u * p * hd + c] = pk[p];
         }
         /* a position tile holds its D dim tiles of piece 0, then of piece 1, then of piece 2 */
-        for (uint32_t p = 0; p < kIkPieces; p++)
+        for (uint32_t p = 0; (IKA_PROBE_SKIP & 2u) == 0u && p < kIkPieces; p++)
             for (uint32_t d = 0; d < D; d++)
                 for (uint32_t half = 0; half < 2u; half++) {
                     const uint32_t at = ((rel / kAttnTileRows) * kIkPieces * D + p * D + d) * TILE_BYTES +
@@ -520,10 +524,12 @@ static bool pre_ops(ftq_context *ctx, const fik_shape *shape, volatile FTQ_L1_PT
         cq = ft_tensix_cb_write_pointer(CB_Q);
         cr = ft_tensix_cb_write_pointer(CB_R);
         cs = ft_tensix_cb_write_pointer(CB_SEED);
-        zero_words(cq, qpages * TILE_BYTES);
-        zero_words(cr, kIkPieces * spread * TILE_BYTES);
-        seed_constants(cs, rows);
-        for (uint32_t h = 0; h < rows; h++) {
+        if ((IKA_PROBE_SKIP & 64u) == 0u) {
+            zero_words(cq, qpages * TILE_BYTES);
+            zero_words(cr, kIkPieces * spread * TILE_BYTES);
+            seed_constants(cs, rows);
+        }
+        for (uint32_t h = 0; (IKA_PROBE_SKIP & 4u) == 0u && h < rows; h++) {
             const uint32_t t = fik_head_tile(h);
             /* the raw sink is the projection's bf16: its pieces 1 and 2 are zero, so the first sum is exp(0) = 1 */
             const uint32_t sink[kIkPieces] = {get_bf16(t_sink, 0u, shape->q_first + h), 0u, 0u};

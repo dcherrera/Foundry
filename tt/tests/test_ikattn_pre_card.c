@@ -12,6 +12,10 @@
  *   card's rows.
  * Usage: FT_TT_FIRMWARE_DIR=<prog>/ikattn_pre FT_TT_TENSIX_INDEX=76 ./build-ikattn-card/test_ikattn_pre_card
  *   <prog>/ikattn_pre
+ *   Timing probes (build 28): FT_TT_IKATTN_ROWS=<1..3> the group's first heads on the core (the live split runs 1; the
+ *   checks then fail by construction), FT_TT_ATTN_BLOCK_TILES=<n>, FT_TT_IKATTN_PRICE_POS="<pos> ..." the positions
+ *   priced (default 5; a NOP's price first: the host's round trip), FT_TT_IKATTN_DUMP=<file> every step's outputs
+ *   (fp32, the group's rows) for a byte compare between two programs.
  * @status New 2026-12-18; hi / lo 2026-12-23; three pieces and the h3 model 2026-12-24.
  * @issues None
  * @todo None
@@ -94,6 +98,8 @@ static unsigned char g_cb_buffer[FT_TT_NUM_CIRCULAR_BUFFERS * FT_TT_WORDS_PER_LO
 static ft_tt_kv_cache_layout g_cache;
 static uint32_t g_descriptors_done;
 static uint32_t g_block_tiles = BLOCK_TILES_DEFAULT;
+static uint32_t g_rows = GROUP; /* FT_TT_IKATTN_ROWS: heads on the core (q_first = the group's first) */
+static FILE *g_dump;            /* FT_TT_IKATTN_DUMP */
 
 static float g_rel_bias[2048u * REL];
 static uint16_t g_table[TABLE_ROWS * FT_TT_OP_IKATTN_BIAS_ROW_VALUES];
@@ -249,7 +255,7 @@ static int start_residency(const ft_tt_hardware_session *session, uint16_t x, ui
     uint64_t mask = 0;
     int rc;
 
-    residency.q_rows = GROUP;
+    residency.q_rows = g_rows;
     residency.dim_tiles = DIM_TILES;
     residency.block_tiles = g_block_tiles;
     residency.tile_bytes = TILE_BYTES;
@@ -300,7 +306,7 @@ static int run_pre(const ft_tt_hardware_session *session, uint32_t pos, int glob
     int rc;
 
     memset(&r, 0, sizeof(r));
-    r.q_rows = GROUP;
+    r.q_rows = g_rows;
     r.q_first = TEST_GROUP * GROUP;
     r.dim_tiles = DIM_TILES;
     r.block_tiles = g_block_tiles;
@@ -515,6 +521,8 @@ static void run_sequence(const ft_tt_hardware_session *session, const char *labe
         for (uint32_t h = 0; h < GROUP; h++)
             row_from_tiles(g_output_tiles, TEST_GROUP * GROUP * DIM_TILES + h * DIM_TILES, DIM_TILES, 0u,
                            g_actual + h * HEAD_DIM);
+        if (g_dump)
+            (void)fwrite(g_actual, sizeof(float), GROUP * HEAD_DIM, g_dump);
         model_attention(pos, g_rel_bias, 1024u, 0, g_expected);
         model_attention(pos, g_rel_bias, 1024u, 1, g_h3);
         model_attention(pos, g_rel_bias, 1024u, 2, g_points);
@@ -564,21 +572,52 @@ static void run_sequence(const ft_tt_hardware_session *session, const char *labe
            near16 / (double)STEPS);
 }
 
+/* One NOP descriptor: the host's round trip alone. */
+static int run_nop(const ft_tt_hardware_session *session)
+{
+    ft_tt_queue_descriptor descriptor;
+    uint32_t completed = 0u;
+    int rc;
+
+    memset(&descriptor, 0, sizeof(descriptor));
+    descriptor.opcode = FT_TT_QUEUE_OP_NOP;
+    rc = ft_tt_queue_enqueue(&session->noc, &g_queue, &descriptor, 1u);
+    if (rc != FT_TT_OK)
+        return rc;
+    g_descriptors_done++;
+    return ft_tt_queue_wait_completed(&session->noc, &g_queue, g_descriptors_done, RUN_TIMEOUT_MS, &completed);
+}
+
 static void stage_timing(const ft_tt_hardware_session *session)
 {
     const uint32_t pre_offset = (uint32_t)(((size_t)FT_TT_OP_ATTENTION_CONST_TILES * TILE_BYTES +
                                             (size_t)TABLE_ROWS * FT_TT_OP_IKATTN_BIAS_ROW_BYTES + 63u) & ~(size_t)63u);
+    const char *list = getenv("FT_TT_IKATTN_PRICE_POS");
     double t0, ms;
     int rc = FT_TT_OK;
 
-    ft_tt_test_step("timing — ms per PRE descriptor (one group, one core, position 5, global)");
+    ft_tt_test_step("timing — ms per PRE descriptor (one group, one core, global), %u heads", g_rows);
     t0 = now_milliseconds();
     for (unsigned r = 0; rc == FT_TT_OK && r < 20u; r++)
-        rc = run_pre(session, 5u, 1, 1.37f, (int64_t)MAX_KV, pre_offset);
-    ms = (now_milliseconds() - t0) / 20.0;
+        rc = run_nop(session);
+    printf("      PRICE NOP: %.4f ms a descriptor (host wall, enqueue + wait)\n", (now_milliseconds() - t0) / 20.0);
+    for (const char *at = list && *list ? list : "5"; rc == FT_TT_OK && *at;) {
+        char *end;
+        const unsigned long pos = strtoul(at, &end, 10);
+
+        if (end == at || pos + 1u >= MAX_KV)
+            break;
+        t0 = now_milliseconds();
+        for (unsigned r = 0; rc == FT_TT_OK && r < 20u; r++)
+            rc = run_pre(session, (uint32_t)pos, 1, 1.37f, (int64_t)MAX_KV, pre_offset);
+        ms = (now_milliseconds() - t0) / 20.0;
+        printf("      PRICE pre kv=%lu: %.4f ms a descriptor (host wall, enqueue + wait), block_tiles %u, %u heads\n",
+               pos + 1u, ms, g_block_tiles, g_rows);
+        at = end;
+        while (*at == ' ')
+            at++;
+    }
     ft_tt_test_check_fmt("timing runs", rc == FT_TT_OK, "rc=%d", rc);
-    printf("      PRICE pre kv=6: %.4f ms a descriptor (host wall, enqueue + wait), block_tiles %u\n", ms,
-           g_block_tiles);
 }
 
 int main(int argc, char **argv)
@@ -592,6 +631,17 @@ int main(int argc, char **argv)
     if (argc < 2) {
         fprintf(stderr, "usage: %s <ikattn_pre-program-dir>\n", argv[0]);
         return 2;
+    }
+    if (getenv(BLOCK_TILES_ENVIRONMENT))
+        g_block_tiles = (uint32_t)strtoul(getenv(BLOCK_TILES_ENVIRONMENT), NULL, 10);
+    if (getenv("FT_TT_IKATTN_ROWS"))
+        g_rows = (uint32_t)strtoul(getenv("FT_TT_IKATTN_ROWS"), NULL, 10);
+    if (g_block_tiles == 0u || g_block_tiles > 7u || g_rows == 0u || g_rows > GROUP)
+        return 2;
+    if (getenv("FT_TT_IKATTN_DUMP")) {
+        g_dump = fopen(getenv("FT_TT_IKATTN_DUMP"), "wb");
+        if (!g_dump)
+            return 2;
     }
     ft_tt_test_step("ikattn_pre — the pre-ops in the reader ON THE CARD, block_tiles=%u", g_block_tiles);
     rc = ft_tt_op_ikattn_kv_layout_init(1u, HEAD_DIM, MAX_KV, &g_cache);
@@ -645,6 +695,8 @@ int main(int argc, char **argv)
 release_program:
     ft_tt_program_directory_release(&g_program);
 release:
+    if (g_dump)
+        (void)fclose(g_dump);
     ft_tt_firmware_set_release(&firmware);
     ft_tt_hardware_session_close(&session);
     return ft_tt_test_finish();

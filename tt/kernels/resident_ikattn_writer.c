@@ -55,7 +55,8 @@ static bool pre_v(ftq_context *ctx, volatile FTQ_L1_PTR uint32_t *parameters)
 
     if (!fik_pre_wait(ctx, &l, 0u, seq, &seen))
         return false;
-    if ((seen & kIkPreSyncAbort) == 0u && fik_pre_layout_fits(&l, qst, TILE_BYTES)) {
+    if ((IKA_PROBE_SKIP & 32u) == 0u && (seen & kIkPreSyncAbort) == 0u &&
+        fik_pre_layout_fits(&l, qst, TILE_BYTES)) {
         ft_bh_l1_cache_invalidate(); /* the reader's NoC reads landed in L1 after any line this processor holds */
         fik_pre_v(&l, &shape, parameters, TILE_BYTES);
     }

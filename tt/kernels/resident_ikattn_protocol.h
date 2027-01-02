@@ -56,6 +56,15 @@
 
 #include "resident_attention_protocol.h"
 
+/* TIMING PROBE (build 28; never in a shipped program): each bit of IKA_PROBE_SKIP skips one class of the PRE
+ * descriptor's work so its price shows (outputs are garbage under any bit but 16): 1 the K pre-op's arithmetic (widen,
+ * conv, clip, split3), 2 the K ring and cache-row writes, 4 the Q / R arithmetic and spread, 8 the pre-ops' input
+ * reads, 16 the trailing all-dead blocks (reader and compute: blocks = the live tiles' blocks), 32 the writer's V path,
+ * 64 the Q / R / seed CB zeroing and seeding. */
+#ifndef IKA_PROBE_SKIP
+#define IKA_PROBE_SKIP 0u
+#endif
+
 /** byte 0 q_rows (1..32), byte 1 query_row (position % 32), byte 2 q_first (the group's first
  *  Q head), byte 3 flags (kIkFlagGate; no other bit defined, must be 0). */
 enum { kIkHeads = 0 };
@@ -241,6 +250,8 @@ FTQ_INLINE fik_shape fik_decode(volatile FTQ_L1_PTR uint32_t *parameters)
                                   : fta_round_up(shape.base.live_tiles, 2u * shape.base.block_tiles);
     shape.base.blocks =
         shape.base.block_tiles == 0u ? 0u : shape.base.padded_tiles / shape.base.block_tiles;
+    if ((IKA_PROBE_SKIP & 16u) != 0u && shape.base.block_tiles != 0u)
+        shape.base.blocks = (shape.base.live_tiles + shape.base.block_tiles - 1u) / shape.base.block_tiles;
     shape.bias_row0 = parameters[kIkBiasRow0];
     return shape;
 }
