@@ -9,7 +9,8 @@
  *
  * Every kernel is bit-exact by contract: the order and grouping of every rounding is
  * fixed (see the comments on each body), so a batched kernel reproduces the single-column
- * kernel per column. Single-column kernels are the batched bodies at NC = 1 with a
+ * kernel per column. The fc_matvec_q80_run* kernels use another order (matvec_q80_run.cuh):
+ * bit-exact among themselves, not with the exact Q8_0 kernels. Single-column kernels are the batched bodies at NC = 1 with a
  * 2048-float x chunk; batched ones use a 512-float chunk per column.
  *
  * @status None
@@ -529,6 +530,21 @@ __device__ __forceinline__ void fc_q80_block(unsigned word, float d, const float
     }
 }
 
+#include "matvec_q80_run.cuh"
+
+/* One 32-weight block for NC columns in the run order (matvec_q80_run.cuh): word is the
+ * lane's 4 bytes of the block, d its scale, slot the block's index mod 4 in its G4 group
+ * (a literal after unroll). Each byte is decoded once for all NC columns. */
+template <int NC, int CHUNK>
+__device__ __forceinline__ void fc_q80_run_block(unsigned word, float d, const float *xp,
+                                                 float (&p)[NC][4], int slot) {
+    const fc_q80_run_q q = fc_q80_run_decode(word);
+
+    #pragma unroll
+    for (int c = 0; c < NC; c++)
+        p[c][slot] = fc_q80_run_acc(q, *(const float4 *)(xp + c * CHUNK), d, p[c][slot]);
+}
+
 /* nblk blocks of one staged chunk for NC columns, FC_Q80_UNROLL blocks per step.
  * lane_q = row_blk + 4 + 4s; xp = staged x + 4s. */
 template <int NC, int CHUNK>
@@ -561,8 +577,9 @@ __device__ __forceinline__ void fc_q80_chunk(const unsigned char *row_blk,
  * writes when cols % 128 == 0: per 4 blocks (144 B), [f32 d0..d3] then lane s's 16 bytes
  * (bytes 4s..4s+3 of blocks 0..3). One 128-bit quant load and one 128-bit scale load per
  * lane per 4 blocks instead of 4 + 4 32-bit loads; same chains, same block order.
- * grp = row's first group of the chunk; xp = staged x + 4s. */
-template <int NC, int CHUNK>
+ * grp = row's first group of the chunk; xp = staged x + 4s. RUN: the run order
+ * (matvec_q80_run.cuh), block j of the group into chain slot j. */
+template <int NC, int CHUNK, bool RUN>
 __device__ __forceinline__ void fc_q80_chunk_g4(const unsigned char *grp, int sub,
                                                 const float *xp, int nblk,
                                                 float (&p)[NC][4]) {
@@ -570,6 +587,15 @@ __device__ __forceinline__ void fc_q80_chunk_g4(const unsigned char *grp, int su
     for (int b = 0; b < nblk; b += 4) {
         const uint4 q = __ldg((const uint4 *)(grp + 16 + 16 * sub));
         const float4 d = __ldg((const float4 *)grp);
+        if (RUN) {
+            fc_q80_run_block<NC, CHUNK>(q.x, d.x, xp, p, 0);
+            fc_q80_run_block<NC, CHUNK>(q.y, d.y, xp + 32, p, 1);
+            fc_q80_run_block<NC, CHUNK>(q.z, d.z, xp + 64, p, 2);
+            fc_q80_run_block<NC, CHUNK>(q.w, d.w, xp + 96, p, 3);
+            grp += 4 * FC_Q80_BLOCK_BYTES;
+            xp += 128;
+            continue;
+        }
         fc_q80_block<NC, CHUNK>(q.x, d.x, xp, p);
 #ifdef FC_Q80_G4_RED
         /* Gate red build only: blocks 1 and 2 accumulated in swapped order. */
@@ -606,8 +632,9 @@ __device__ __forceinline__ void fc_q80_store_row(float *out, float (&p)[NC][4], 
     }
 }
 
-/* bx: the row block (blockIdx.x, or a block's index inside its part of fc_matvec_q80_multi). */
-template <int NC, int CHUNK>
+/* bx: the row block (blockIdx.x, or a block's index inside its part of fc_matvec_q80_multi).
+ * RUN: the run order on the G4 layout (the exact order on any other). */
+template <int NC, int CHUNK, bool RUN = false>
 __device__ __forceinline__ void fc_q80_body_at(const unsigned char *w, const float *x, float *out,
                                                int rows, int cols, int row_stride, int col0,
                                                int nc, int bx) {
@@ -632,7 +659,7 @@ __device__ __forceinline__ void fc_q80_body_at(const unsigned char *w, const flo
             continue;
         const int nblk = cend >> 5;
         if (g4)
-            fc_q80_chunk_g4<NC, CHUNK>(row_blk, sub, sx + 4 * sub, nblk, p);
+            fc_q80_chunk_g4<NC, CHUNK, RUN>(row_blk, sub, sx + 4 * sub, nblk, p);
         else
             fc_q80_chunk<NC, CHUNK>(row_blk, row_blk + 4 + 4 * sub, sx + 4 * sub, nblk, p);
         row_blk += nblk * FC_Q80_BLOCK_BYTES;
@@ -645,6 +672,15 @@ __device__ __forceinline__ void fc_q80_body(const unsigned char *w, const float 
                                             int rows, int cols, int row_stride, int col0,
                                             int nc) {
     fc_q80_body_at<NC, CHUNK>(w, x, out, rows, cols, row_stride, col0, nc, (int)blockIdx.x);
+}
+
+/* fc_q80_body in the run order (matvec_q80_run.cuh). */
+template <int NC, int CHUNK>
+__device__ __forceinline__ void fc_q80_run_body(const unsigned char *w, const float *x,
+                                                float *out, int rows, int cols, int row_stride,
+                                                int col0, int nc) {
+    fc_q80_body_at<NC, CHUNK, true>(w, x, out, rows, cols, row_stride, col0, nc,
+                                    (int)blockIdx.x);
 }
 
 /* ---------------------------------------------------------------------------------------
@@ -661,9 +697,10 @@ __device__ __forceinline__ void fc_q80_body(const unsigned char *w, const float 
  * rounded, the G4 group loop), and fc_q80_store_row runs the same 4/2/1 shuffle tree and
  * (v0+v2)+(v1+v3) per row. Only which thread holds which outputs changes.
  * Requires cols % 128 == 0 (the launcher falls back otherwise). A row past `rows` reads
- * row 0 and is never stored.
+ * row 0 and is never stored. RUN: the run order (matvec_q80_run.cuh), the bits of
+ * fc_q80_run_body per output.
  * ------------------------------------------------------------------------------------- */
-template <int R, int NC, int CHUNK>
+template <int R, int NC, int CHUNK, bool RUN = false>
 __device__ __forceinline__ void fc_q80_tile_body(const unsigned char *w, const float *x,
                                                  float *out, int rows, int cols,
                                                  int row_stride, int col0, int nc) {
@@ -701,7 +738,18 @@ __device__ __forceinline__ void fc_q80_tile_body(const unsigned char *w, const f
                 grp[i] += 4 * FC_Q80_BLOCK_BYTES;
             }
             #pragma unroll
-            for (int j = 0; j < 4; j++) {
+            for (int j = 0; RUN && j < 4; j++) {
+                #pragma unroll
+                for (int i = 0; i < R; i++) {
+                    const unsigned word = j == 0 ? q[i].x : j == 1 ? q[i].y
+                                        : j == 2 ? q[i].z : q[i].w;
+                    const float dj = j == 0 ? d[i].x : j == 1 ? d[i].y
+                                   : j == 2 ? d[i].z : d[i].w;
+                    fc_q80_run_block<NC, CHUNK>(word, dj, xp + 32 * j, p[i], j);
+                }
+            }
+            #pragma unroll
+            for (int j = 0; !RUN && j < 4; j++) {
                 float t[R][4];
                 #pragma unroll
                 for (int i = 0; i < R; i++) {
@@ -739,25 +787,27 @@ __device__ __forceinline__ void fc_q80_tile_body(const unsigned char *w, const f
     }
 }
 
-#define FC_Q80_TILE(NAME, R, NC)                                                           \
+#define FC_Q80_TILE_RUNOPT(NAME, R, NC, RUN)                                               \
     extern "C" __global__ void __launch_bounds__(FC_KQ_THREADS)                            \
     NAME(const unsigned char *w, const float *x, float *out, int rows, int cols,          \
          int row_stride, int n) {                                                          \
         const int col0 = (NC) * blockIdx.y;                                                \
-        fc_q80_tile_body<R, NC, FC_NX_CHUNK>(w, x, out, rows, cols, row_stride, col0,      \
-                                             min((NC), n - col0));                         \
+        fc_q80_tile_body<R, NC, FC_NX_CHUNK, RUN>(w, x, out, rows, cols, row_stride, col0, \
+                                                  min((NC), n - col0));                    \
     }
+#define FC_Q80_TILE(NAME, R, NC) FC_Q80_TILE_RUNOPT(NAME, R, NC, false)
 
 /* The same tile with __launch_bounds__(FC_KQ_THREADS, MINB): ptxas caps the registers so
  * MINB blocks fit a SMX. Same code, so the same bits. */
-#define FC_Q80_TILE_MINB(NAME, R, NC, MINB)                                                \
+#define FC_Q80_TILE_MINB_RUNOPT(NAME, R, NC, MINB, RUN)                                    \
     extern "C" __global__ void __launch_bounds__(FC_KQ_THREADS, MINB)                      \
     NAME(const unsigned char *w, const float *x, float *out, int rows, int cols,          \
          int row_stride, int n) {                                                          \
         const int col0 = (NC) * blockIdx.y;                                                \
-        fc_q80_tile_body<R, NC, FC_NX_CHUNK>(w, x, out, rows, cols, row_stride, col0,      \
-                                             min((NC), n - col0));                         \
+        fc_q80_tile_body<R, NC, FC_NX_CHUNK, RUN>(w, x, out, rows, cols, row_stride, col0, \
+                                                  min((NC), n - col0));                    \
     }
+#define FC_Q80_TILE_MINB(NAME, R, NC, MINB) FC_Q80_TILE_MINB_RUNOPT(NAME, R, NC, MINB, false)
 
 /* Shipped: r4c3 / r4c4 / r4c5 for batches of exactly 3 / 4 / 5 columns (the speculative
  * verify widths: the _nx tiles compute 4 or 8 columns there) and r4c8 for n >= 6, prefill
@@ -791,6 +841,12 @@ FC_Q80_TILE_MINB(fc_matvec_q80_r4c5, 4, 5, 3)
 FC_Q80_TILE(fc_matvec_q80_r4c5, 4, 5)
 #endif
 FC_Q80_TILE(fc_matvec_q80_r4c8, 4, 8)
+/* The same shipped tiles in the run order (matvec_q80_run.cuh; fc_cuda.c picks them on a
+ * context with fc_cuda_set_q80_run). r4c4 / r4c5 held at 3 blocks/SMX like the exact ones. */
+FC_Q80_TILE_RUNOPT(fc_matvec_q80_run_r4c3, 4, 3, true)
+FC_Q80_TILE_MINB_RUNOPT(fc_matvec_q80_run_r4c4, 4, 4, 3, true)
+FC_Q80_TILE_MINB_RUNOPT(fc_matvec_q80_run_r4c5, 4, 5, 3, true)
+FC_Q80_TILE_RUNOPT(fc_matvec_q80_run_r4c8, 4, 8, true)
 
 /* ---------------------------------------------------------------------------------------
  * Q8_0 PARITY matvec: one half of a K-split that is bit-exact with the full kernel.
@@ -1136,6 +1192,9 @@ FC_KQ_FAMILY(fc_matvec_q6k, fc_q6k_body)
  * FC_MK_REG(fc_matvec_q80_nx, SYNC, const unsigned char *w, const float *x, float *out,
  *           int rows, int cols, int row_stride, int n) */
 FC_KQ_FAMILY(fc_matvec_q80, fc_q80_body)
+/* The family in the run order (matvec_q80_run.cuh): fc_matvec_q80_run, _run_nx2, _run_nx,
+ * _run_nx8. Not megakernel bodies. */
+FC_KQ_FAMILY(fc_matvec_q80_run, fc_q80_run_body)
 
 /* Up to FC_Q80_MULTI parts in one launch: independent Q8_0 matvecs of one x (same cols, own
  * weights, rows, stride and output). Part p owns the row blocks [end[p-1], end[p]) of grid.x,
@@ -1172,6 +1231,15 @@ extern "C" __global__ void fc_matvec_q80_multi(fc_q80_multi_parts m, int n_parts
                                           bx);
 }
 
+/* fc_matvec_q80_multi in the run order: each part has fc_matvec_q80_run's bits. */
+extern "C" __global__ void fc_matvec_q80_multi_run(fc_q80_multi_parts m, int n_parts,
+                                                   const float *x, int cols) {
+    int bx = (int)blockIdx.x;
+    const int p = fc_q80_multi_part(m, n_parts, &bx);
+    fc_q80_body_at<1, FC_KQ_SINGLE_CHUNK, true>(m.w[p], x, m.out[p], m.rows[p], cols,
+                                                m.stride[p], 0, 1, bx);
+}
+
 /* The same parts on 2 token-major rows of x: each part's rows run fc_matvec_q80_nx2's code (the
  * 2-wide tile, columns 0 and 1 of grid.y 0) on its own block index, so every output has the bits
  * of fc_matvec_q80_nx2 on its part. Not a megakernel body. */
@@ -1181,6 +1249,15 @@ extern "C" __global__ void fc_matvec_q80_multi_nx2(fc_q80_multi_parts m, int n_p
     const int p = fc_q80_multi_part(m, n_parts, &bx);
     fc_q80_body_at<2, FC_NX_CHUNK>(m.w[p], x, m.out[p], m.rows[p], cols, m.stride[p], 0, min(2, n),
                                    bx);
+}
+
+/* fc_matvec_q80_multi_nx2 in the run order: each part has fc_matvec_q80_run_nx2's bits. */
+extern "C" __global__ void fc_matvec_q80_multi_run_nx2(fc_q80_multi_parts m, int n_parts,
+                                                       const float *x, int cols, int n) {
+    int bx = (int)blockIdx.x;
+    const int p = fc_q80_multi_part(m, n_parts, &bx);
+    fc_q80_body_at<2, FC_NX_CHUNK, true>(m.w[p], x, m.out[p], m.rows[p], cols, m.stride[p], 0,
+                                         min(2, n), bx);
 }
 
 /* FC_MK_REG(fc_matvec_f32, SYNC, const unsigned char *w, const float *x, float *out, int rows,

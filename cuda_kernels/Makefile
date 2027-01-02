@@ -103,6 +103,7 @@ qsa_decode.ptx moe_routing.ptx attention.ptx: megak_shared.cuh
 elementwise.ptx: xchg_post.cuh
 ssm_gated_delta.ptx: ssm_gdn_fused.cuh
 matvec_kquants.ptx matvec_q3k.ptx: matvec_nx_staging.cuh
+matvec_kquants.ptx fused_layer.ptx: matvec_q80_run.cuh
 audio_encoder.ptx: encoder_math.h encoder_layer_norm.cuh encoder_gelu_bias.cuh encoder_im2col.cuh fc_udiv.h encoder_attn_window.cuh
 dit_audio.ptx: dit_audio_conv1d.cuh dit_audio_fsq.cuh dit_audio_f16.cuh
 vocoder_ops.ptx: encoder_math.h vocoder_math.h vocoder_shapes.h vocoder_conv1d.cuh vocoder_instance_norm.cuh vocoder_elementwise.cuh vocoder_lstm.cuh vocoder_sinegen.cuh vocoder_stft.cuh vocoder_attn_relpos.cuh vocoder_aux.cuh
@@ -114,7 +115,7 @@ MEGAK_SRC = elementwise.cu normalization.cu rope.cu matvec_kquants.cu matvec_q3k
 	hyper_conn.cu moe_routing.cu moe_expert_group.cu qsa_decode.cu attention.cu fused_layer.cu ple_engram.cu \
 	megak_interp.cu
 megak_interp.ptx megak_interp_actldg.ptx: megak_prelude.cuh megak_abi.h megak_reg.h megak_cases.cuh megak_shared.cuh \
-	$(MEGAK_SRC) matvec_nx_staging.cuh moe_dedup_shx_staging.cuh kv_format.cuh kvq4_format.cuh \
+	$(MEGAK_SRC) matvec_nx_staging.cuh matvec_q80_run.cuh moe_dedup_shx_staging.cuh kv_format.cuh kvq4_format.cuh \
 	attention_prefill_g8.cuh attention_decode_rows.cuh attention_decode_fast.cuh $(INGOT_CUDA)/ingot_q80r.h
 
 # The body registry (megak_reg.h, megak_cases.cuh) from the FC_MK_REG lines: host cc, no nvcc.

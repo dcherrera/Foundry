@@ -585,6 +585,15 @@ void fc_matvec_q6k_ctx(fc_cuda_ctx *ctx, fc_buffer *w, fc_buffer *x,
                        fc_buffer *out, int rows, int cols, int row_stride);
 void fc_matvec_q80_ctx(fc_cuda_ctx *ctx, fc_buffer *w, fc_buffer *x,
                        fc_buffer *out, int rows, int cols, int row_stride);
+/* The Q8_0 run order on one context (cuda_kernels/matvec_q80_run.cuh): on = 1 makes every
+ * Q8_0 matvec of ctx (fc_matvec_q80_ctx, _nx_ctx, _multi_ctx, _multi_nx_ctx, and the Q8_0
+ * segments of descriptors fc_fused_build_ctx builds afterwards) apply the block scale once
+ * per lane's 4-weight run. NOT bit-exact with the default order (G3 band, ~1e-5 on logits);
+ * the same bits in every one of those paths per output. G4-layout weights only (cols % 128
+ * == 0); other layouts keep the exact order. 0, or -1 without the run kernels (unchanged).
+ * fc_cuda_q80_run reads it back. Off by default. */
+int fc_cuda_set_q80_run(fc_cuda_ctx *ctx, int on);
+int fc_cuda_q80_run(const fc_cuda_ctx *ctx);
 /* Up to FC_MATVEC_Q80_MULTI independent Q8_0 matvecs of one x (same cols; each part its own
  * weight, rows, row_stride and output) in ONE launch: every output has the bits of
  * fc_matvec_q80_ctx on its part (matvec_kquants.cu fc_matvec_q80_multi). One token. 0, or -1

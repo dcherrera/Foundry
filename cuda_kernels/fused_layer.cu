@@ -63,6 +63,8 @@
  * Kepler notes: pure fp32; __shfl_down is the non-_sync Kepler variant.
  */
 
+#include "matvec_q80_run.cuh"
+
 extern "C" {
 
 /* Repacked block sizes (bytes) — must match fc_repack_weight. */
@@ -106,8 +108,13 @@ typedef struct {
     int qtype;                /* GGUF id: 8, 11, 12, 13, 14 (kind 0/2) */
     int ep;                   /* epilogue code (see header comment) */
     int block_base;           /* first grid block of this segment */
-    int pad;
+    int flags;                /* FC_FU_* bits */
 } fc_fused_seg_dev;
+
+/* fc_fused_seg_dev.flags: the Q8_0 segment's G4 groups in the run order
+ * (matvec_q80_run.cuh), fc_matvec_q80_run's bits; set by fc_fused_build_ctx on a
+ * context with fc_cuda_set_q80_run. */
+#define FC_FU_RUN 1
 
 /* Byte-aligned fields decode fastest through Kepler's 128/clk 8-bit cvt
  * (single I2F.F32.U8 with byte select — cheaper than the magic FMA, which
@@ -562,6 +569,19 @@ __device__ __forceinline__ void fc_fu_q80_group(const unsigned char *grp, int su
     }
 }
 
+/* The same four blocks in the run order: block j into chain j (matvec_q80_run.cuh). */
+__device__ __forceinline__ void fc_fu_q80_group_run(const unsigned char *grp, int sub,
+                                                    const float *xb, float (&p)[4]) {
+    const uint4 q = __ldg((const uint4 *)(grp + 16 + 16 * sub));
+    const float4 d4 = __ldg((const float4 *)grp);
+    const unsigned w[4] = { q.x, q.y, q.z, q.w };
+    const float d[4] = { d4.x, d4.y, d4.z, d4.w };
+#pragma unroll
+    for (int j = 0; j < 4; j++)
+        p[j] = fc_q80_run_acc(fc_q80_run_decode(w[j]), *(const float4 *)(xb + 32 * j + 4 * sub),
+                              d[j], p[j]);
+}
+
 /* The row's 32 chains -> one sum on every lane of its group (lane 0 used). */
 __device__ __forceinline__ float fc_fu_q80_sum(float (&p)[4]) {
 #pragma unroll
@@ -600,7 +620,15 @@ __device__ __forceinline__ void fc_fu_q80_seg(const fc_fused_seg_dev *sg, int br
          * (the stand-alone kernel's unroll; same per-chain block order). */
         const int nb = cend >> 5;
         int b = 0;
-        if (g4) {                        /* nb is a multiple of 4 */
+        if (g4 && (sg->flags & FC_FU_RUN)) {
+            for (; b < nb; b += 4) {
+                fc_fu_q80_group_run(g, sub, sh + 32 * b, pg);
+                if (kind == 2)
+                    fc_fu_q80_group_run(u, sub, sh + 32 * b, pu);
+                g += 4 * FC_FU_Q80_RB;
+                u += 4 * FC_FU_Q80_RB;
+            }
+        } else if (g4) {                 /* nb is a multiple of 4 */
             for (; b < nb; b += 4) {
                 fc_fu_q80_group(g, sub, sh + 32 * b, pg);
                 if (kind == 2)

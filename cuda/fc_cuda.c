@@ -438,6 +438,17 @@ static const struct { int r, nc, chunk; } fc_q80p_tiles[] = {
 };
 #define FC_Q80P_NKERN ((int)(sizeof(fc_q80p_tiles) / sizeof(fc_q80p_tiles[0])))
 
+/* The Q8_0 run-order kernels (matvec_kquants.cu, matvec_q80_run.cuh) by path. */
+enum {
+    FC_Q80R_SINGLE, FC_Q80R_NX2, FC_Q80R_NX, FC_Q80R_NX8, FC_Q80R_MULTI, FC_Q80R_MULTI_NX2,
+    FC_Q80R_R4C3, FC_Q80R_R4C4, FC_Q80R_R4C5, FC_Q80R_R4C8, FC_Q80R_N
+};
+static const char *const fc_q80r_names[FC_Q80R_N] = {
+    "fc_matvec_q80_run", "fc_matvec_q80_run_nx2", "fc_matvec_q80_run_nx", "fc_matvec_q80_run_nx8",
+    "fc_matvec_q80_multi_run", "fc_matvec_q80_multi_run_nx2", "fc_matvec_q80_run_r4c3",
+    "fc_matvec_q80_run_r4c4", "fc_matvec_q80_run_r4c5", "fc_matvec_q80_run_r4c8",
+};
+
 /* FC_TOPK_OPT_GRAPH: one cached top-k graph and the call shape it was captured for. */
 #define FC_TOPK_GRAPHS 8
 typedef struct {
@@ -544,6 +555,10 @@ struct fc_cuda_ctx {
     CUfunction kern_matvec_q80_r4c4;
     CUfunction kern_matvec_q80_r4c5;
     CUfunction kern_q80p[FC_Q80P_NKERN]; /* Q8_0 parity (K-split) tiles, fc_q80p_tiles order */
+    /* The Q8_0 family in the run order (matvec_q80_run.cuh), FC_Q80R_* order; q80_run = 1
+     * (fc_cuda_set_q80_run) launches them in place of the exact ones. */
+    CUfunction kern_q80_run[FC_Q80R_N];
+    int q80_run;
     /* F16 dense rows (gguf type 1) — attn q/k/v/o, shared expert, router,
      * LM head of an F16 model. OPTIONAL symbols: an fc_cuda_ptx.h from
      * before F16 leaves them NULL and gpu_matvec keeps its host fallback. */
@@ -1258,6 +1273,10 @@ static void fc_ctx_load_kernels(fc_cuda_ctx *ctx)
                                           opt[i].name) != CUDA_SUCCESS)
                     *opt[i].fn = NULL;
             }
+            for (int i = 0; i < FC_Q80R_N; i++)
+                if (p_cuModuleGetFunction(&ctx->kern_q80_run[i], ctx->mod_kq,
+                                          fc_q80r_names[i]) != CUDA_SUCCESS)
+                    ctx->kern_q80_run[i] = NULL;
             for (int i = 0; i < FC_Q80P_NKERN; i++) {
                 char name[40];
                 snprintf(name, sizeof(name), "fc_matvec_q80p_r%dc%d",
@@ -3599,11 +3618,35 @@ void fc_matvec_q6k_ctx(fc_cuda_ctx *ctx, fc_buffer *w, fc_buffer *x,
  * covers 32 rows. Must match FC_Q80_ROWS_PER_BLOCK in cuda_kernels/matvec_kquants.cu. */
 #define FC_Q80_ROWS_PER_BLOCK_HOST 32
 
+int fc_cuda_set_q80_run(fc_cuda_ctx *ctx, int on)
+{
+    if (!ctx)
+        return -1;
+    for (int i = 0; on && i < FC_Q80R_N; i++)
+        if (!ctx->kern_q80_run[i] || !ctx->kern_fused_multi)
+            return -1;   /* never a mixed set: every Q8_0 path in one order */
+    ctx->q80_run = on != 0;
+    return 0;
+}
+
+int fc_cuda_q80_run(const fc_cuda_ctx *ctx)
+{
+    return ctx ? ctx->q80_run : 0;
+}
+
+/* The kernel to launch for one Q8_0 path: exact, or its run-order twin on a q80_run ctx. */
+static CUfunction fc_q80k(const fc_cuda_ctx *ctx, CUfunction exact, int which)
+{
+    if (!ctx)
+        return NULL;
+    return ctx->q80_run ? ctx->kern_q80_run[which] : exact;
+}
+
 void fc_matvec_q80_ctx(fc_cuda_ctx *ctx, fc_buffer *w, fc_buffer *x,
                        fc_buffer *out, int rows, int cols, int row_stride)
 {
-    fc_matvec_kq_launch(ctx, ctx ? ctx->kern_matvec_q80 : NULL, "matvec_q80",
-                        w, x, out, rows, cols, row_stride,
+    fc_matvec_kq_launch(ctx, ctx ? fc_q80k(ctx, ctx->kern_matvec_q80, FC_Q80R_SINGLE) : NULL,
+                        "matvec_q80", w, x, out, rows, cols, row_stride,
                         FC_Q80_ROWS_PER_BLOCK_HOST, 0);
 }
 
@@ -3618,8 +3661,11 @@ int fc_matvec_q80_multi_ctx(fc_cuda_ctx *ctx, int n_parts, fc_buffer *const *w,
                             fc_buffer *const *out, const int *rows, const int *row_stride,
                             fc_buffer *x, int cols)
 {
-    if (!fc_cuda_ctx_available(ctx) || !ctx->kern_matvec_q80_multi || !x || cols <= 0 ||
-        n_parts < 1 || n_parts > FC_MATVEC_Q80_MULTI)
+    if (!fc_cuda_ctx_available(ctx) || !x || cols <= 0 || n_parts < 1 ||
+        n_parts > FC_MATVEC_Q80_MULTI)
+        return -1;
+    CUfunction kern = fc_q80k(ctx, ctx->kern_matvec_q80_multi, FC_Q80R_MULTI);
+    if (!kern)
         return -1;
     fc_q80_multi_args m;
     memset(&m, 0, sizeof(m));
@@ -3638,7 +3684,7 @@ int fc_matvec_q80_multi_ctx(fc_cuda_ctx *ctx, int n_parts, fc_buffer *const *w,
     if (fc_ctx_enter(ctx) != 0)
         return 0;
     void *args[] = { &m, &n_parts, &x->dptr, &cols };
-    CUresult err = fcw_cuLaunchKernel(ctx->kern_matvec_q80_multi, (unsigned int)blocks, 1, 1,
+    CUresult err = fcw_cuLaunchKernel(kern, (unsigned int)blocks, 1, 1,
                                       256, 1, 1, (unsigned int)(sh_floats * sizeof(float)),
                                       ctx->stream, args, NULL);
     fc_ctx_leave();
@@ -4041,8 +4087,10 @@ static int fc_matvec_q80_tile_launch(fc_cuda_ctx *ctx, fc_buffer *w, fc_buffer *
     if (!fc_cuda_ctx_available(ctx) || !min_n || n < min_n || n < 3 || (cols & 127) ||
         !w || !x || !out)
         return -1;
-    CUfunction kern = n == 3 ? ctx->kern_matvec_q80_r4c3 : n == 4 ? ctx->kern_matvec_q80_r4c4
-                    : n == 5 ? ctx->kern_matvec_q80_r4c5 : ctx->kern_matvec_q80_r4c8;
+    CUfunction kern = n == 3 ? fc_q80k(ctx, ctx->kern_matvec_q80_r4c3, FC_Q80R_R4C3)
+                    : n == 4 ? fc_q80k(ctx, ctx->kern_matvec_q80_r4c4, FC_Q80R_R4C4)
+                    : n == 5 ? fc_q80k(ctx, ctx->kern_matvec_q80_r4c5, FC_Q80R_R4C5)
+                    : fc_q80k(ctx, ctx->kern_matvec_q80_r4c8, FC_Q80R_R4C8);
     const int nc = n <= 5 ? n : 8;
     if (!kern)
         return -1;
@@ -4076,10 +4124,10 @@ void fc_matvec_q80_nx_ctx(fc_cuda_ctx *ctx, fc_buffer *w, fc_buffer *x,
 {
     if (fc_matvec_q80_tile_launch(ctx, w, x, out, rows, cols, row_stride, n) == 0)
         return;
-    fc_matvec_nx_launch(ctx, ctx ? ctx->kern_matvec_q80_nx : NULL,
-                        ctx ? ctx->kern_matvec_q80_nx8 : NULL,
-                        ctx ? ctx->kern_matvec_q80_nx2 : NULL,
-                        ctx ? ctx->kern_matvec_q80 : NULL,
+    fc_matvec_nx_launch(ctx, ctx ? fc_q80k(ctx, ctx->kern_matvec_q80_nx, FC_Q80R_NX) : NULL,
+                        ctx ? fc_q80k(ctx, ctx->kern_matvec_q80_nx8, FC_Q80R_NX8) : NULL,
+                        ctx ? fc_q80k(ctx, ctx->kern_matvec_q80_nx2, FC_Q80R_NX2) : NULL,
+                        ctx ? fc_q80k(ctx, ctx->kern_matvec_q80, FC_Q80R_SINGLE) : NULL,
                         "matvec_q80_nx", w, x, out, rows, cols, row_stride,
                         n, FC_Q80_ROWS_PER_BLOCK_HOST, 0, 0);
 }
@@ -4090,8 +4138,11 @@ int fc_matvec_q80_multi_nx_ctx(fc_cuda_ctx *ctx, int n_parts, fc_buffer *const *
 {
     /* fc_matvec_q80_nx_ctx at n = 2 runs fc_matvec_q80_nx2 (no row tile below 3 columns, the
      * 2-wide tile with FC_NX1_DIRECT on): only that kernel's shape is mirrored here */
-    if (!fc_cuda_ctx_available(ctx) || !ctx->kern_matvec_q80_multi_nx2 || !ctx->kern_matvec_q80_nx2 ||
-        !fc_nx1_direct() || n != 2 || !x || cols <= 0 || n_parts < 1 || n_parts > FC_MATVEC_Q80_MULTI)
+    if (!fc_cuda_ctx_available(ctx) || !fc_nx1_direct() || n != 2 || !x || cols <= 0 ||
+        n_parts < 1 || n_parts > FC_MATVEC_Q80_MULTI)
+        return -1;
+    CUfunction kern = fc_q80k(ctx, ctx->kern_matvec_q80_multi_nx2, FC_Q80R_MULTI_NX2);
+    if (!kern || !fc_q80k(ctx, ctx->kern_matvec_q80_nx2, FC_Q80R_NX2))
         return -1;
     fc_q80_multi_args m;
     memset(&m, 0, sizeof(m));
@@ -4110,7 +4161,7 @@ int fc_matvec_q80_multi_nx_ctx(fc_cuda_ctx *ctx, int n_parts, fc_buffer *const *
     if (fc_ctx_enter(ctx) != 0)
         return 0;
     void *args[] = { &m, &n_parts, &x->dptr, &cols, &n };
-    CUresult err = fcw_cuLaunchKernel(ctx->kern_matvec_q80_multi_nx2, (unsigned int)blocks, 1, 1,
+    CUresult err = fcw_cuLaunchKernel(kern, (unsigned int)blocks, 1, 1,
                                       256, 1, 1, (unsigned int)(sh_floats * sizeof(float)),
                                       ctx->stream, args, NULL);
     fc_ctx_leave();
@@ -5106,7 +5157,7 @@ typedef struct {
     int rows, cols, row_stride;
     int kind, qtype, ep;
     int block_base;
-    int pad;
+    int flags;   /* fused_layer.cu FC_FU_* bits */
 } fc_fused_seg_dev;
 
 fc_buffer *fc_fused_build_ctx(fc_cuda_ctx *ctx, const fc_fused_seg *segs,
@@ -5177,7 +5228,7 @@ fc_buffer *fc_fused_build_ctx(fc_cuda_ctx *ctx, const fc_fused_seg *segs,
         dev[i].kind = s->kind;
         dev[i].qtype = s->qtype;
         dev[i].ep = s->ep;
-        dev[i].pad = 0;
+        dev[i].flags = ctx->q80_run && s->qtype == 8 ? 1 : 0;   /* FC_FU_RUN */
     }
 
     *total_blocks = blocks;

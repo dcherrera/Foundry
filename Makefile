@@ -831,6 +831,13 @@ test-matvec-q80-multi: cuda/tests/test_matvec_q80_multi
 cuda/tests/test_matvec_q80_multi: cuda/tests/test_matvec_q80_multi.c cuda/fc_cuda.c cuda/fc_cuda.h cuda/fc_cuda_ptx.h
 	$(CC) $(CFLAGS) -o $@ cuda/tests/test_matvec_q80_multi.c cuda/fc_cuda.c -lm -ldl
 
+# The Q8_0 run order (fc_cuda_set_q80_run) vs its CPU replica, every path (ONE K80 die).
+test-matvec-q80-run: cuda/tests/test_matvec_q80_run
+	./cuda/tests/test_matvec_q80_run
+
+cuda/tests/test_matvec_q80_run: cuda/tests/test_matvec_q80_run.c cuda/fc_cuda.c cuda/fc_cuda.h cuda/fc_cuda_ptx.h
+	$(CC) $(CFLAGS) -o $@ cuda/tests/test_matvec_q80_run.c cuda/fc_cuda.c -lm -ldl
+
 # Q8_0 parity K-split (tensor-parallel FFN down) bit-exact vs the full kernel; 2-D peer copy.
 test-matvec-q80-ksplit: cuda/tests/test_matvec_q80_ksplit
 	./cuda/tests/test_matvec_q80_ksplit
