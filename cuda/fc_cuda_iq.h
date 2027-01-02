@@ -4,6 +4,9 @@
  * @file   fc_cuda_iq.h
  * @brief  IngotQuant weights on a die: the packed rows dequantized to f32, and the matvec y = W x reading them as
  *         stored (matvec_iq.ptx). Included by fc_cuda.h.
+ * @status complete
+ * @issues None
+ * @todo None
  *
  * A tensor at N bits (4..8): per row cols / sb superblocks (sb = 256; 128, 64 or 32 when cols is not a multiple),
  * each d fp16, nb = sb / 32 six-bit block scales ls (little-endian bit stream), then the codes: N < 8, sb / 2 bytes
@@ -16,10 +19,6 @@
  * and row_stride multiples of 4), else byte loads. Launches are async on ctx's stream: 0, or -1 with nothing queued
  * (kernels absent, or a shape outside the format: cols % sb, sb not 32..256 by 32, N outside 4..8, x not 16-byte
  * aligned, buffers too small).
- *
- * @status complete
- * @issues None
- * @todo   None
  */
 #ifndef FC_CUDA_IQ_H
 #define FC_CUDA_IQ_H
