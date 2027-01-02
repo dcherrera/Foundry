@@ -9191,6 +9191,20 @@ static int fc_hc_norm_streams(void)
     return on;
 }
 
+/* FC_HC_NX4_ONE (default on; 0 = the fused launch): a one-token Q8_0 / lanes mixer takes the
+ * batched path too, the norm by stream then the nx4 tile with one token in it. Same sums and
+ * bits per token as the fused launch (a batched token already equals a one-token call); the
+ * norm runs once instead of in each of the 33 row blocks. Process-constant. */
+static int fc_hc_nx4_one(void)
+{
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("FC_HC_NX4_ONE");
+        on = !(e && e[0] == '0');
+    }
+    return on;
+}
+
 /* Kernel arguments of one mixer call, in device form. */
 typedef struct {
     CUdeviceptr X, y, injp, Xo, gamma, wd, wj, wu, lo, inj, xn, m;
@@ -9199,15 +9213,19 @@ typedef struct {
 } fc_hc_args;
 
 /* Launch 1 for the whole batch: fused (one token, or rows without vector loads), else the norm
- * then the token-tiled [D;J] (2-token tiles for Q8_0 / lanes n = 2..4). */
+ * then the token-tiled [D;J] (2-token tiles for Q8_0 / lanes n = 1..4). */
 static int fc_hc_launch_down(fc_cuda_ctx *ctx, int wt, fc_hc_args *a, size_t norm_shared)
 {
     const int rows = a->lr + (a->wj ? a->hc : 0);
     const unsigned row_blocks = (unsigned)((rows + FC_HC_WARPS - 1) / FC_HC_WARPS);
     /* Q8_0 / lanes n = 2..4: the norm then 2-token tiles (lanes us at n = 2 / 3 / 4: 63.7 / 78.6 /
-     * 79.8 vs 87.1 fused / 128.1 / 144.7 below; same sums, same bits) */
-    const int nx4 = wt >= 2 && ctx->kern_hc_down_nx4[wt] && a->n >= 2 && a->n <= FC_HC_NX4_MAX &&
-                    a->dvec && (a->hc * a->e) % FC_HC_NX4_STAGE == 0;
+     * 79.8 vs 87.1 fused / 128.1 / 144.7 below; same sums, same bits). n = 1 too with
+     * FC_HC_NX4_ONE and the norm by stream, outside a megakernel recording (a recorded
+     * one-token chain keeps the fused launch). */
+    const int one = a->n == 1 && fc_hc_nx4_one() && fc_hc_norm_streams() && ctx->kern_hc_norm_s &&
+                    a->e <= FC_HC_NORM_PT_HOST * FC_HC_THREADS && !fc_mk_rec_cur;
+    const int nx4 = wt >= 2 && ctx->kern_hc_down_nx4[wt] && (a->n >= 2 || one) &&
+                    a->n <= FC_HC_NX4_MAX && a->dvec && (a->hc * a->e) % FC_HC_NX4_STAGE == 0;
     if (!nx4 && (a->n <= fc_hc_fused_max(wt) || !a->dvec || (a->hc * a->e) % FC_HC_STAGE != 0)) {
         void *args[] = { &a->X, &a->y, &a->injp, &a->Xo, &a->gamma, &a->wd, &a->wj, &a->ds,
                          &a->lo, &a->inj, &a->xn, &a->e, &a->hc, &a->lr, &a->eps, &a->dvec };
