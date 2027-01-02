@@ -426,6 +426,22 @@ int fc_xchg_2d_async(fc_buffer *dst, size_t own_off, size_t peer_off, size_t dst
                      size_t height, fc_buffer *sync, fc_buffer *peer_sync, int slot,
                      fc_cuda_ctx *stream_ctx);
 
+/* fc_xchg_2d with the handshake posted into the waiter's memory (slot word 3, written by the
+ * partner over the link), so the wait is a local read. The same slots and counters as
+ * fc_xchg_2d (FC_XCHG_SYNC_BYTES, zeroed together), so a slot may take either call, as long
+ * as both dies make the same call for an exchange. push 0: pull the partner's rows from peer
+ * (peer_dst unused, may be NULL) once the partner's launch has started. push 1: write the own
+ * rows into peer_dst (the partner's dst, the same layout: own rows at own_off in both) and
+ * end once the partner's rows have landed in dst (peer unused, may be NULL); the caller
+ * guarantees the partner does not read its dst between its previous exchange and this one.
+ * Decode shapes only: height <= FC_XCHG_POST_MAX_ROWS (the grid stays small). Returns -1
+ * (nothing queued) as fc_xchg_2d_async, or on a PTX without fc_xchg_post_2d. */
+#define FC_XCHG_POST_MAX_ROWS 64
+int fc_xchg_post_2d_async(fc_buffer *dst, fc_buffer *peer_dst, size_t own_off, size_t peer_off,
+                          size_t dst_pitch, fc_buffer *own, fc_buffer *peer, size_t src_pitch,
+                          size_t width, size_t height, fc_buffer *sync, fc_buffer *peer_sync,
+                          int slot, int push, fc_cuda_ctx *stream_ctx);
+
 /* ================================================================
  * Dispatch thresholds
  *
