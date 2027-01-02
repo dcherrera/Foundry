@@ -489,6 +489,7 @@ struct fc_cuda_ctx {
     CUmodule   mod_rows;    /* matvec_rows.ptx (fc_cuda_rows.c) */
     CUmodule   mod_gemm;    /* gemm_rows.ptx (fc_cuda_gemm.c) */
     CUmodule   mod_xboard;  /* xboard.ptx (fc_xboard.c) */
+    CUmodule   mod_iq;      /* matvec_iq.ptx (fc_cuda_iq.c) */
 
     /* Kernel function handles (resolved from this context's modules) */
     CUfunction kern_add;
@@ -766,6 +767,9 @@ struct fc_cuda_ctx {
     int wt_off;
     /* Cross-board row gathers (xboard.ptx, fc_xboard.c); NULL on an older PTX header. */
     CUfunction kern_xb_gather;
+    /* IngotQuant (matvec_iq.ptx, fc_cuda_iq.c): [N - 4][aligned, bytes] matvecs and the dequant; NULL on an older
+     * PTX header. */
+    CUfunction kern_iq_mv[5][2], kern_iq_dq[5];
 
     /* Lazily-allocated device scratch for fc_topk_logits_slots_ctx: the
      * fast path's chunk maxima and candidates, the fallback tree's two
@@ -1104,6 +1108,7 @@ static int fc_wt_launch(fc_cuda_ctx *ctx, int type, fc_buffer *w, fc_buffer *x, 
                         int cols, int row_stride, int n);   /* fc_cuda_rows.c */
 static void fc_gemm_load_kernels(fc_cuda_ctx *ctx);      /* fc_cuda_gemm.c */
 static void fc_xb_load_kernels(fc_cuda_ctx *ctx);        /* fc_xboard.c */
+static void fc_iq_load_kernels(fc_cuda_ctx *ctx);        /* fc_cuda_iq.c */
 
 static void fc_ctx_load_kernels(fc_cuda_ctx *ctx)
 {
@@ -1115,6 +1120,7 @@ static void fc_ctx_load_kernels(fc_cuda_ctx *ctx)
     fc_rows_load_kernels(ctx);
     fc_gemm_load_kernels(ctx);
     fc_xb_load_kernels(ctx);
+    fc_iq_load_kernels(ctx);
     {
         const char *elem_names[] = { "fc_add", "fc_mul", "fc_silu" };
         CUfunction *elem_funcs[] = {
@@ -1820,6 +1826,7 @@ void fc_cuda_ctx_free(fc_cuda_ctx *ctx)
     if (ctx->mod_rows && p_cuModuleUnload) p_cuModuleUnload(ctx->mod_rows);
     if (ctx->mod_gemm && p_cuModuleUnload) p_cuModuleUnload(ctx->mod_gemm);
     if (ctx->mod_xboard && p_cuModuleUnload) p_cuModuleUnload(ctx->mod_xboard);
+    if (ctx->mod_iq && p_cuModuleUnload) p_cuModuleUnload(ctx->mod_iq);
 
     if (ctx->topk_scratch && p_cuMemFree)
         p_cuMemFree(ctx->topk_scratch);
@@ -9714,3 +9721,4 @@ int fc_qsa_attn_decode_kvt_ctx(fc_cuda_ctx *ctx, fc_buffer *q, fc_buffer *z,
 #include "cuda/fc_cuda_rows.c"
 #include "cuda/fc_cuda_gemm.c"
 #include "cuda/fc_xboard.c"
+#include "cuda/fc_cuda_iq.c"
