@@ -6196,36 +6196,45 @@ int fc_ssm_gdn_fused_ctx(fc_cuda_ctx *ctx, const fc_ssm_gdn_fused_args *a)
 {
     if (!fc_ssm_gdn_fused_available_ctx(ctx) || !a || fc_mk_rec_cur)
         return -1;
-    const int S = a->state_size, nk = a->n_k_heads, nv = a->n_v_heads;
-    if (S != 128 || a->conv_kernel != 4 || nk <= 0 || nv <= 0 || nv % nk != 0)
+    const int S = a->state_size, nk = a->n_k_heads, nv = a->n_v_heads, n = a->n;
+    if (S != 128 || a->conv_kernel != 4 || nk <= 0 || nv <= 0 || nv % nk != 0 || n < 1 ||
+        n > FC_SSM_GDN_ROWS_MAX)
         return -1;
-    const size_t f = sizeof(float), key = (size_t)nk * S, val = (size_t)nv * S;
+    const size_t f = sizeof(float), key = (size_t)nk * S, val = (size_t)nv * S, rows = (size_t)n;
     const size_t conv_dim = 2 * key + val;
-    const fc_buffer *need[] = { a->state, a->conv_state, a->qkv, a->conv_w, a->alpha, a->ssm_dt,
-                                a->ssm_a, a->beta_raw, a->z, a->norm_w, a->y, a->gated, a->cnt };
+    const fc_buffer *need[] = { a->qkv, a->conv_w, a->alpha, a->ssm_dt, a->ssm_a, a->beta_raw,
+                                a->z, a->norm_w, a->y, a->gated, a->cnt };
     for (size_t i = 0; i < sizeof(need) / sizeof(need[0]); i++)
         if (!need[i])
             return -1;
-    if (a->state->size < val * S * f || a->conv_state->size < conv_dim * 3 * f ||
-        a->qkv->size < conv_dim * f || a->conv_w->size < conv_dim * 4 * f ||
-        a->alpha->size < (size_t)nv * f || a->ssm_dt->size < (size_t)nv * f ||
-        a->ssm_a->size < (size_t)nv * f || a->beta_raw->size < (size_t)nv * f ||
-        a->z->size < val * f || a->norm_w->size < (size_t)S * f || a->y->size < val * f ||
-        a->gated->size < val * f || a->cnt->size < (size_t)(nk + nv) * sizeof(unsigned) ||
-        (a->state->dptr & 15))
+    if (a->qkv->size < rows * conv_dim * f || a->conv_w->size < conv_dim * 4 * f ||
+        a->alpha->size < rows * nv * f || a->ssm_dt->size < (size_t)nv * f ||
+        a->ssm_a->size < (size_t)nv * f || a->beta_raw->size < rows * nv * f ||
+        a->z->size < rows * val * f || a->norm_w->size < (size_t)S * f ||
+        a->y->size < rows * val * f || a->gated->size < rows * val * f ||
+        a->cnt->size < rows * (size_t)(nk + nv) * sizeof(unsigned))
         return -1;
+    struct { CUdeviceptr s[FC_SSM_GDN_ROWS_MAX], conv[FC_SSM_GDN_ROWS_MAX]; } st;
+    memset(&st, 0, sizeof(st));
+    for (int r = 0; r < n; r++) {
+        if (!a->state[r] || !a->conv_state[r] || a->state[r]->size < val * S * f ||
+            a->conv_state[r]->size < conv_dim * 3 * f || (a->state[r]->dptr & 15))
+            return -1;
+        st.s[r] = a->state[r]->dptr;
+        st.conv[r] = a->conv_state[r]->dptr;
+    }
     if (fc_ctx_enter(ctx) != 0)
         return -1;
     float scale = a->scale, eps = a->eps;
     int nkh = nk, nvh = nv, gs = a->gate_sigmoid;
-    void *args[] = { (void *)&a->state->dptr, (void *)&a->conv_state->dptr, (void *)&a->qkv->dptr,
-                     (void *)&a->conv_w->dptr, (void *)&a->alpha->dptr, (void *)&a->ssm_dt->dptr,
-                     (void *)&a->ssm_a->dptr, (void *)&a->beta_raw->dptr, (void *)&a->z->dptr,
-                     (void *)&a->norm_w->dptr, (void *)&a->y->dptr, (void *)&a->gated->dptr,
-                     (void *)&a->cnt->dptr, &nkh, &nvh, &scale, &eps, &gs };
+    void *args[] = { &st, (void *)&a->qkv->dptr, (void *)&a->conv_w->dptr,
+                     (void *)&a->alpha->dptr, (void *)&a->ssm_dt->dptr, (void *)&a->ssm_a->dptr,
+                     (void *)&a->beta_raw->dptr, (void *)&a->z->dptr, (void *)&a->norm_w->dptr,
+                     (void *)&a->y->dptr, (void *)&a->gated->dptr, (void *)&a->cnt->dptr, &nkh,
+                     &nvh, &scale, &eps, &gs };
     CUresult err = fcw_cuLaunchKernel(ctx->kern_ssm_gdn_fused_w8,
-                                      (unsigned)(S / FC_SSM_W8_COLS_HOST), (unsigned)nv, 1,
-                                      (unsigned)S, 1, 1, 0, ctx->stream, args, NULL);
+                                      (unsigned)(S / FC_SSM_W8_COLS_HOST), (unsigned)nv,
+                                      (unsigned)n, (unsigned)S, 1, 1, 0, ctx->stream, args, NULL);
     fc_ctx_leave();
     if (err != CUDA_SUCCESS) {
         fprintf(stderr, "[fc_cuda] ssm_gdn_fused launch failed: %d\n", err);

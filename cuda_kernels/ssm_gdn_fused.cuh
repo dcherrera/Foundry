@@ -10,7 +10,7 @@
  * Every value is computed by the same expression as in the kernel it replaces, so every output
  * (the gated output, y, the recurrent state, the conv state) has the same bits.
  *
- * Grid (S / 16, n_v_heads), block 128 = S (S == FC_SSM_WARP_S). Block (bx, h) owns state columns
+ * Grid (S / 16, n_v_heads, rows), block 128 = S (S == FC_SSM_WARP_S). Block (bx, h) owns state columns
  * j = 16 bx .. 16 bx + 15 of V head h (the warp8 mapping), and K head kh = h % n_k_heads (GQA
  * interleaved: vh = r * n_k_heads + kh).
  *   1. Gates of head h (thread 0): beta = sigmoid(beta_raw), decay = expf(ssm_a * softplus(.)).
@@ -23,8 +23,8 @@
  *   4. The warp8 recurrence with q, k, v from shared memory; y to global.
  *   5. The last of the S / 16 blocks of head h (count cnt[n_k_heads + h]) runs the gated norm
  *      over the head's S values of y and resets its count.
- * cnt: n_k_heads + n_v_heads unsigned ints, zero before the first call; every call leaves them
- * zero, so graph replays see the same. FC_SSM_GDN_FUSE_RED (red build only): 1 = q divided by its
+ * cnt: n_k_heads + n_v_heads unsigned ints per row, zero before the first call; every call
+ * leaves them zero, so graph replays see the same. FC_SSM_GDN_FUSE_RED (red build only): 1 = q divided by its
  * norm instead of multiplied by the reciprocal (a rounding-only change).
  */
 
@@ -51,9 +51,17 @@ __device__ __forceinline__ void fc_ssm_gdn_roll4(const float *qkv, float *conv_s
     cs[2] = qkv[c];
 }
 
+/* Up to FC_SSM_GDN_ROWS_MAX tokens of different sequences (row r = blockIdx.z): each its own
+ * recurrent and conv state; qkv, alpha, beta_raw, z, y and gated hold the rows one after another,
+ * and cnt a set of counters per row. Passed by value (a graph records it). */
+#define FC_SSM_GDN_ROWS_MAX 4
+typedef struct {
+    float *s[FC_SSM_GDN_ROWS_MAX], *conv[FC_SSM_GDN_ROWS_MAX];
+} fc_ssm_gdn_states;
+
 /* FC_MK_REG is not used: a megakernel does not run this (the host keeps the separate kernels
  * there). */
-__global__ void fc_ssm_gdn_fused_w8(float *s, float *conv_state, const float *qkv,
+__global__ void fc_ssm_gdn_fused_w8(fc_ssm_gdn_states states, const float *qkv,
                                     const float *conv_w, const float *alpha,
                                     const float *ssm_dt, const float *ssm_a,
                                     const float *beta_raw, const float *z,
@@ -69,6 +77,16 @@ __global__ void fc_ssm_gdn_fused_w8(float *s, float *conv_state, const float *qk
     const int h = blockIdx.y, kh = h % n_k_heads;
     const int key_dim = n_k_heads * S;
     const int j0 = blockIdx.x * FC_SSM_GDN_FUSE_COLS;
+    const int row = blockIdx.z;
+    const size_t val = (size_t)n_v_heads * S, conv_dim = 2 * (size_t)key_dim + val;
+    float *s = states.s[row], *conv_state = states.conv[row];
+    qkv += row * conv_dim;
+    alpha += (size_t)row * n_v_heads;
+    beta_raw += (size_t)row * n_v_heads;
+    z += row * val;
+    y += row * val;
+    gated += row * val;
+    cnt += (size_t)row * (n_k_heads + n_v_heads);
 
     /* 1. gates (fc_sigmoid; fc_ssm_decay_gate, then the recurrence's expf) */
     if (i == 0) {
