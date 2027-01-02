@@ -124,6 +124,7 @@ cuda/tests/test_copy_2d_graph
 cuda/tests/test_widen_bf16
 cuda/tests/test_xchg_2d
 cuda/tests/test_xchg_post
+cuda/tests/test_qsa_attn_rows
 cuda/tests/test_call_census
 cuda/tests/test_host_pinned_wait
 cuda/tests/test_moe_q80_rowsplit

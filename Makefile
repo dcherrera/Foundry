@@ -960,6 +960,13 @@ cuda/tests/test_hyper_conn: cuda/tests/test_hyper_conn.c cuda/fc_cuda.c cuda/fc_
 	$(CC) $(CFLAGS) -o $@ cuda/tests/test_hyper_conn.c cuda/fc_cuda.c -lm -ldl
 
 # A mixer split by U columns over a board pair vs the whole mixer on one die, bits and timing (TWO dies of one board).
+.PHONY: test-qsa-attn-rows
+test-qsa-attn-rows: cuda/tests/test_qsa_attn_rows
+	./cuda/tests/test_qsa_attn_rows
+
+cuda/tests/test_qsa_attn_rows: cuda/tests/test_qsa_attn_rows.c cuda/fc_cuda.c cuda/fc_cuda.h cuda/fc_cuda_ptx.h
+	$(CC) $(CFLAGS) -o $@ cuda/tests/test_qsa_attn_rows.c cuda/fc_cuda.c -lm -ldl
+
 test-hc-pair: cuda/tests/test_hc_pair
 	./cuda/tests/test_hc_pair
 
@@ -1071,6 +1078,8 @@ test-moe-expert-quants:
 test-kvq4-scale:
 	@echo "CUDA disabled. Build with USE_CUDA=1 to enable."
 test-hyper-conn:
+	@echo "CUDA disabled. Build with USE_CUDA=1 to enable."
+test-qsa-attn-rows:
 	@echo "CUDA disabled. Build with USE_CUDA=1 to enable."
 test-hc-pair:
 	@echo "CUDA disabled. Build with USE_CUDA=1 to enable."
