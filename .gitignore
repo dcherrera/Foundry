@@ -111,6 +111,7 @@ cuda/tests/test_qsa_dpos
 cuda/tests/test_moe_router_rank
 cuda/tests/test_fused_q80
 cuda/tests/test_fused_gate_add
+cuda/tests/test_ssm_gdn_fused
 cuda/tests/test_matvec_q80_g4
 cuda/tests/test_megak
 cuda/tests/test_same_board

@@ -1351,4 +1351,9 @@ __global__ void fc_ssm_qknorm_gqa_nx(const float *conv_out, float *qg,
         vg_t[(size_t)kh * slice + e] = v_src[(size_t)kh * slice + e];
 }
 
+/* The one-token GDN chain in one launch (fc_ssm_gdn_fused_w8); not a megakernel op. */
+#ifndef FC_MEGAK_PRELUDE_CUH
+#include "ssm_gdn_fused.cuh"
+#endif
+
 } /* extern "C" */

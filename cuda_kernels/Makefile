@@ -100,6 +100,7 @@ moe_q80h.ptx: moe_expert_group.cu
 ple_engram.ptx: $(INGOT_CUDA)/ingot_q80r.h
 qsa_decode.ptx moe_routing.ptx attention.ptx: megak_shared.cuh
 elementwise.ptx: xchg_post.cuh
+ssm_gated_delta.ptx: ssm_gdn_fused.cuh
 matvec_kquants.ptx matvec_q3k.ptx: matvec_nx_staging.cuh
 audio_encoder.ptx: encoder_math.h encoder_layer_norm.cuh encoder_gelu_bias.cuh encoder_im2col.cuh fc_udiv.h encoder_attn_window.cuh
 dit_audio.ptx: dit_audio_conv1d.cuh dit_audio_fsq.cuh dit_audio_f16.cuh

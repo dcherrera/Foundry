@@ -1286,6 +1286,20 @@ void fc_ssm_recurrence_seq_ctx(fc_cuda_ctx *ctx, fc_buffer *s, fc_buffer *q,
                                int n_v_heads, int state_size, int npos,
                                float scale, fc_buffer *snaps);
 
+/* The one-token Gated DeltaNet chain in one launch: fc_sigmoid (beta_raw), fc_ssm_decay_gate,
+ * fc_ssm_conv1d_silu (qkv -> conv state rolled), fc_ssm_qknorm_gqa, the warp8 recurrence (y) and
+ * fc_ssm_gated_norm_gate (gated), with the same bits. S == 128, conv_kernel == 4. cnt: n_k_heads +
+ * n_v_heads unsigned ints, zeroed once before the first call (each call leaves them zero). eps is
+ * both the q / k L2-norm eps and the gated RMS norm eps. 0, or -1 with nothing launched. */
+typedef struct {
+    fc_buffer *state, *conv_state, *qkv, *conv_w, *alpha, *ssm_dt, *ssm_a, *beta_raw, *z,
+        *norm_w, *y, *gated, *cnt;
+    int n_k_heads, n_v_heads, state_size, conv_kernel, gate_sigmoid;
+    float scale, eps;
+} fc_ssm_gdn_fused_args;
+int fc_ssm_gdn_fused_available_ctx(fc_cuda_ctx *ctx);
+int fc_ssm_gdn_fused_ctx(fc_cuda_ctx *ctx, const fc_ssm_gdn_fused_args *a);
+
 /* Batched decay gate: alpha/g [npos][n_heads], dt/a broadcast [n_heads]. */
 void fc_ssm_decay_gate_nx_ctx(fc_cuda_ctx *ctx, fc_buffer *alpha,
                               fc_buffer *ssm_dt, fc_buffer *ssm_a,

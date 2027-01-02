@@ -795,6 +795,7 @@ struct fc_cuda_ctx {
     CUfunction kern_qsa_pf_attn;
     CUfunction kern_qsa_pf_attn_kvt[5];      /* [FC_KV_*]: [0] unused, f16, Q8_0, Q4, Q8W (or NULL) */
     CUfunction kern_ssm_gated_norm_gate;   /* optional: silu or sigmoid gate */
+    CUfunction kern_ssm_gdn_fused_w8;      /* optional: the one-token GDN chain in one launch */
 
     fc_mk_state *mk;   /* decode megakernel (fc_megak.c); NULL until first used */
 };
@@ -1409,6 +1410,9 @@ static void fc_ctx_load_kernels(fc_cuda_ctx *ctx)
         else if (p_cuModuleGetFunction(&ctx->kern_ssm_gated_norm_gate, ctx->mod_ssm,
                                        "fc_ssm_gated_norm_gate") != CUDA_SUCCESS)
             ctx->kern_ssm_gated_norm_gate = NULL;   /* older header: sigmoid gate unavailable */
+        if (ctx->mod_ssm && p_cuModuleGetFunction(&ctx->kern_ssm_gdn_fused_w8, ctx->mod_ssm,
+                                                  "fc_ssm_gdn_fused_w8") != CUDA_SUCCESS)
+            ctx->kern_ssm_gdn_fused_w8 = NULL;      /* older header: separate launches */
     }
     {
         const char *fu_names[] = { "fc_fused_multi", "fc_attn_qknorm_rope" };
@@ -6178,6 +6182,56 @@ void fc_ssm_recurrence_seq_ctx(fc_cuda_ctx *ctx, fc_buffer *s, fc_buffer *q,
     if (err != CUDA_SUCCESS)
         fprintf(stderr, "[fc_cuda] ssm_recurrence_seq launch failed: %d\n",
                 err);
+}
+
+int fc_ssm_gdn_fused_available_ctx(fc_cuda_ctx *ctx)
+{
+    return fc_cuda_ctx_available(ctx) && ctx->kern_ssm_gdn_fused_w8 != NULL;
+}
+
+/* The one-token GDN chain in one launch (ssm_gdn_fused.cuh). Refused (-1, nothing launched)
+ * unless S == 128, conv_kernel == 4, n_v_heads a multiple of n_k_heads, the state 16-B aligned,
+ * every buffer large enough, and no megakernel recording. */
+int fc_ssm_gdn_fused_ctx(fc_cuda_ctx *ctx, const fc_ssm_gdn_fused_args *a)
+{
+    if (!fc_ssm_gdn_fused_available_ctx(ctx) || !a || fc_mk_rec_cur)
+        return -1;
+    const int S = a->state_size, nk = a->n_k_heads, nv = a->n_v_heads;
+    if (S != 128 || a->conv_kernel != 4 || nk <= 0 || nv <= 0 || nv % nk != 0)
+        return -1;
+    const size_t f = sizeof(float), key = (size_t)nk * S, val = (size_t)nv * S;
+    const size_t conv_dim = 2 * key + val;
+    const fc_buffer *need[] = { a->state, a->conv_state, a->qkv, a->conv_w, a->alpha, a->ssm_dt,
+                                a->ssm_a, a->beta_raw, a->z, a->norm_w, a->y, a->gated, a->cnt };
+    for (size_t i = 0; i < sizeof(need) / sizeof(need[0]); i++)
+        if (!need[i])
+            return -1;
+    if (a->state->size < val * S * f || a->conv_state->size < conv_dim * 3 * f ||
+        a->qkv->size < conv_dim * f || a->conv_w->size < conv_dim * 4 * f ||
+        a->alpha->size < (size_t)nv * f || a->ssm_dt->size < (size_t)nv * f ||
+        a->ssm_a->size < (size_t)nv * f || a->beta_raw->size < (size_t)nv * f ||
+        a->z->size < val * f || a->norm_w->size < (size_t)S * f || a->y->size < val * f ||
+        a->gated->size < val * f || a->cnt->size < (size_t)(nk + nv) * sizeof(unsigned) ||
+        (a->state->dptr & 15))
+        return -1;
+    if (fc_ctx_enter(ctx) != 0)
+        return -1;
+    float scale = a->scale, eps = a->eps;
+    int nkh = nk, nvh = nv, gs = a->gate_sigmoid;
+    void *args[] = { (void *)&a->state->dptr, (void *)&a->conv_state->dptr, (void *)&a->qkv->dptr,
+                     (void *)&a->conv_w->dptr, (void *)&a->alpha->dptr, (void *)&a->ssm_dt->dptr,
+                     (void *)&a->ssm_a->dptr, (void *)&a->beta_raw->dptr, (void *)&a->z->dptr,
+                     (void *)&a->norm_w->dptr, (void *)&a->y->dptr, (void *)&a->gated->dptr,
+                     (void *)&a->cnt->dptr, &nkh, &nvh, &scale, &eps, &gs };
+    CUresult err = fcw_cuLaunchKernel(ctx->kern_ssm_gdn_fused_w8,
+                                      (unsigned)(S / FC_SSM_W8_COLS_HOST), (unsigned)nv, 1,
+                                      (unsigned)S, 1, 1, 0, ctx->stream, args, NULL);
+    fc_ctx_leave();
+    if (err != CUDA_SUCCESS) {
+        fprintf(stderr, "[fc_cuda] ssm_gdn_fused launch failed: %d\n", err);
+        return -1;
+    }
+    return 0;
 }
 
 void fc_ssm_decay_gate_nx_ctx(fc_cuda_ctx *ctx, fc_buffer *alpha,
