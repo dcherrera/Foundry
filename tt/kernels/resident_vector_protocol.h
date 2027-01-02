@@ -84,10 +84,12 @@ enum { kVecTileCount = 1 };
 enum { kVecTileCols = 2 };
 
 /** ELTWISE reuses word 2 (it has no row structure) as a flags word. kVecEltwiseRow0: the
- *  SFPU verbs (silu, sigmoid) compute ROW 0 of each tile only -- a decode strip's one live
+ *  SFPU verbs (silu, sigmoid, the tanh gates) compute ROW 0 of each tile only -- a decode strip's one live
  *  row (rows 0-3 are computed); rows 4-31 keep the copied input. FPU verbs and data movement are unchanged. */
 enum { kVecEltwiseFlags = 2 };
 enum { kVecEltwiseRow0 = 1u };
+/** RED (ft_tt_op_vector.h FT_TT_OP_ELTWISE_FLAG_RED_ROW0_FACE1): the tanh gates' row-0 form on face 0 only. */
+enum { kVecEltwiseRedRow0Face1 = 2u };
 
 /** K-tiles per NoC barrier in the reader. Must DIVIDE the run it blocks over
  *  (kVecTileCount for elementwise, kVecTileCols for softmax) or a block straddles the CB

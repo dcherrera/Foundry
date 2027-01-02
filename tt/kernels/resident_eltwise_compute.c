@@ -175,8 +175,8 @@ enum { kVecFnTanhMul = 8 };
 enum { kVecFnOneMinusTanhMul = 9 };
 
 /** y = tanh(a) * b (or b - tanh(a) * b) for one tile, on the SFPU in fp32: a and b copied into Dst tiles 0 and 1,
- *  as MUL_RNE. */
-static void apply_tanh_mul(int one_minus)
+ *  as MUL_RNE. row0: the SFPU on rows 0-3 only (kVecEltwiseRow0). */
+static void apply_tanh_mul(int one_minus, bool row0, bool red_face1)
 {
     eltwise_copy_init(cb_in0);
     FT_TENSIX_UNPACK(ft_tensix_unpack_a(cb_in0, 0));
@@ -184,7 +184,13 @@ static void apply_tanh_mul(int one_minus)
     FT_TENSIX_UNPACK(ft_tensix_unpack_a(cb_in1, 0));
     FT_TENSIX_MATH(ft_tensix_math_datacopy(1));
     FT_TENSIX_MATH(ft_tensix_math_sfpu_generic_init());
-    FT_TENSIX_MATH(ft_tensix_math_tanh_mul_tile(one_minus));
+    if (row0 && red_face1) {
+        FT_TENSIX_MATH(ft_tensix_math_tanh_mul_tile_row0_red_face1(one_minus));
+    } else if (row0) {
+        FT_TENSIX_MATH(ft_tensix_math_tanh_mul_tile_row0(one_minus));
+    } else {
+        FT_TENSIX_MATH(ft_tensix_math_tanh_mul_tile(one_minus));
+    }
 }
 
 /* ===== Per-descriptor steps ============================================================= */
@@ -216,8 +222,9 @@ static void configure_for_function(uint32_t function)
 }
 
 /** Compute one tile of `function` into DST (row0: only row 0 of the tile is live). */
-static void apply_to_dst(uint32_t function, bool row0)
+static void apply_to_dst(uint32_t function, bool row0, bool red_face1)
 {
+    (void)red_face1;
     (void)row0;
     switch (function) {
     case kVecFnSilu:
@@ -249,10 +256,10 @@ static void apply_to_dst(uint32_t function, bool row0)
         apply_mul_rne();
         break;
     case kVecFnTanhMul:
-        apply_tanh_mul(0);
+        apply_tanh_mul(0, row0, red_face1);
         break;
     case kVecFnOneMinusTanhMul:
-        apply_tanh_mul(1);
+        apply_tanh_mul(1, row0, red_face1);
         break;
     default:
         break;
@@ -302,6 +309,7 @@ static void compute_one_eltwise(ftq_context *ctx, volatile FTQ_L1_PTR uint32_t *
     const bool binary = ftv_function_is_binary(function);
     const bool gated = ftv_function_uses_scratch(function);
     const bool row0 = (parameters[kVecEltwiseFlags] & kVecEltwiseRow0) != 0u;
+    const bool red_face1 = (parameters[kVecEltwiseFlags] & kVecEltwiseRedRow0Face1) != 0u;
     const bool probe = (ftv_probe_bits(parameters[kVecDepth]) & kVecProbeNoCompute) != 0u;
     uint32_t tile;
 
@@ -331,7 +339,7 @@ static void compute_one_eltwise(ftq_context *ctx, volatile FTQ_L1_PTR uint32_t *
         } else {
             /* The acquire does not zero DST; PACK zeroes it in its section-done. */
             FT_TENSIX_MATH(ft_tensix_math_wait_for_dest_available());
-            apply_to_dst(function, row0);
+            apply_to_dst(function, row0, red_face1);
             commit_dst_to(ctx, cb_out);
         }
         FT_TENSIX_UNPACK(ft_tensix_compute_cb_pop_front(cb_in0, 1));
