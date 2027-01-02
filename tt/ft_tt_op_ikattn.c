@@ -146,7 +146,9 @@ int ft_tt_op_ikattn_parameters(const ft_tt_op_ikattn_request *request,
     if (request->q_rows == 0u || request->q_first + request->q_rows > FT_TT_OP_TILE_DIM ||
         request->dim_tiles == 0u || request->dim_tiles > 0xFFu || request->block_tiles == 0u ||
         request->block_tiles > 0xFFu || request->kv_positions == 0u ||
-        request->query_row >= FT_TT_OP_TILE_DIM || request->aux_address == 0u)
+        request->query_row >= FT_TT_OP_TILE_DIM || request->aux_address == 0u ||
+        (request->flags & ~FT_TT_OP_IKATTN_FLAGS) != 0u ||
+        (request->reds & ~(FT_TT_OP_IKATTN_RED_LIVE | FT_TT_OP_IKATTN_RED_ONCE)) != 0u)
         return FT_TT_EINVAL;
     if (request->keys.tile_bytes != tile_bytes || request->values.tile_bytes != tile_bytes ||
         request->constants.tile_bytes != tile_bytes || request->output.tile_bytes != tile_bytes)
@@ -157,8 +159,8 @@ int ft_tt_op_ikattn_parameters(const ft_tt_op_ikattn_request *request,
 
     memset(out_words, 0, FT_TT_OP_IKATTN_WORDS * sizeof(out_words[0]));
     out_words[FT_TT_OP_IKATTN_HEADS] = request->q_rows | (request->query_row << 8) | (request->q_first << 16) |
-                                       (request->gated ? FT_TT_OP_IKATTN_FLAG_GATE << 24 : 0u);
-    out_words[FT_TT_OP_IKATTN_TILES] = request->dim_tiles | (request->block_tiles << 8);
+                                       ((request->gated ? FT_TT_OP_IKATTN_FLAG_GATE : 0u) | request->flags) << 24;
+    out_words[FT_TT_OP_IKATTN_TILES] = request->dim_tiles | (request->block_tiles << 8) | (request->reds << 16);
     out_words[FT_TT_OP_IKATTN_KV_POSITIONS] = request->kv_positions;
     out_words[FT_TT_OP_IKATTN_CAPACITY_TILES] = request->capacity_tiles;
     out_words[FT_TT_OP_IKATTN_BIAS_ROW0] = request->bias_row0;
