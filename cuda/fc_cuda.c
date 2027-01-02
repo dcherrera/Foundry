@@ -494,6 +494,7 @@ struct fc_cuda_ctx {
     CUfunction kern_add;
     CUfunction kern_copy_2d;   /* optional: absent from older PTX headers */
     CUfunction kern_xchg_2d;   /* optional, as kern_copy_2d */
+    CUfunction kern_xchg_post_2d;   /* optional, as kern_copy_2d */
     CUfunction kern_widen_bf16;   /* optional, as kern_copy_2d */
     CUfunction kern_gemm_nt_f32;      /* gemm_rows (fc_cuda_gemm.c) */
     CUfunction kern_gemm_nt_bf16;
@@ -1128,6 +1129,9 @@ static void fc_ctx_load_kernels(fc_cuda_ctx *ctx)
         if (ctx->mod_elem && p_cuModuleGetFunction(&ctx->kern_xchg_2d, ctx->mod_elem,
                                                    "fc_xchg_2d") != CUDA_SUCCESS)
             ctx->kern_xchg_2d = NULL;   /* fc_xchg_2d_async refuses */
+        if (ctx->mod_elem && p_cuModuleGetFunction(&ctx->kern_xchg_post_2d, ctx->mod_elem,
+                                                   "fc_xchg_post_2d") != CUDA_SUCCESS)
+            ctx->kern_xchg_post_2d = NULL;   /* fc_xchg_post_2d_async refuses */
         if (ctx->mod_elem && p_cuModuleGetFunction(&ctx->kern_widen_bf16, ctx->mod_elem,
                                                    "fc_widen_bf16") != CUDA_SUCCESS)
             ctx->kern_widen_bf16 = NULL;   /* fc_widen_bf16_ctx refuses */
@@ -2669,6 +2673,50 @@ int fc_xchg_2d_async(fc_buffer *dst, size_t own_off, size_t peer_off, size_t dst
     fc_ctx_leave();
     if (err != CUDA_SUCCESS) {
         fprintf(stderr, "[fc_cuda] xchg_2d launch failed: %d\n", (int)err);
+        return -1;
+    }
+    return 0;
+}
+
+int fc_xchg_post_2d_async(fc_buffer *dst, fc_buffer *peer_dst, size_t own_off, size_t peer_off,
+                          size_t dst_pitch, fc_buffer *own, fc_buffer *peer, size_t src_pitch,
+                          size_t width, size_t height, fc_buffer *sync, fc_buffer *peer_sync,
+                          int slot, int push, fc_cuda_ctx *stream_ctx)
+{
+    fc_buffer *far = push ? peer_dst : peer;   /* the buffer read or written over the link */
+    if (!dst || !own || !far || !sync || !peer_sync || width == 0 || height == 0 ||
+        height > FC_XCHG_POST_MAX_ROWS || slot < 0 || (push != 0 && push != 1))
+        return -1;
+    if (!fc_cuda_ctx_available(stream_ctx) || !stream_ctx->kern_xchg_post_2d ||
+        dst->owner != stream_ctx || own->owner != stream_ctx || sync->owner != stream_ctx ||
+        !fc_cuda_ctx_available(far->owner) || far->owner == stream_ctx ||
+        peer_sync->owner != far->owner)
+        return -1;
+    const size_t sb = (size_t)(slot + 1) * FC_XCHG_SYNC_BYTES;
+    const size_t rows = (height - 1) * src_pitch + width, drows = (height - 1) * dst_pitch + width;
+    if (sb > sync->size || sb > peer_sync->size || width > dst_pitch || width > src_pitch ||
+        own_off + drows > dst->size || peer_off + drows > dst->size || rows > own->size ||
+        (push ? own_off + drows > far->size : rows > far->size))
+        return -1;
+    if ((dst->dptr | own->dptr | far->dptr | own_off | peer_off | dst_pitch | src_pitch | width) &
+        15)
+        return -1;   /* 16-byte units only */
+    CUdeviceptr o = own->dptr, d = dst->dptr, p = push ? 0 : far->dptr, pd = push ? far->dptr : 0;
+    CUdeviceptr sy = sync->dptr + (size_t)slot * FC_XCHG_SYNC_BYTES;
+    CUdeviceptr ps = peer_sync->dptr + (size_t)slot * FC_XCHG_SYNC_BYTES;
+    int w16 = (int)(width / 16), sp16 = (int)(src_pitch / 16), dp16 = (int)(dst_pitch / 16);
+    int oo16 = (int)(own_off / 16), po16 = (int)(peer_off / 16);
+    unsigned int threads = 256, gx = (unsigned int)((w16 + 255) / 256);
+    if (gx > 8)
+        gx = 8;
+    if (fc_ctx_enter(stream_ctx) != 0)
+        return -1;
+    void *args[] = { &o, &p, &d, &pd, &w16, &sp16, &dp16, &oo16, &po16, &sy, &ps, &push };
+    CUresult err = fcw_cuLaunchKernel(stream_ctx->kern_xchg_post_2d, gx, (unsigned int)height, 2,
+                                      threads, 1, 1, 0, stream_ctx->stream, args, NULL);
+    fc_ctx_leave();
+    if (err != CUDA_SUCCESS) {
+        fprintf(stderr, "[fc_cuda] xchg_post_2d launch failed: %d\n", (int)err);
         return -1;
     }
     return 0;
