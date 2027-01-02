@@ -614,6 +614,7 @@ struct fc_cuda_ctx {
     CUfunction kern_ssm_decay_gate;     /* SSM glue: softplus decay gate */
     CUfunction kern_ssm_qknorm_gqa;     /* SSM glue: L2-norm + GQA repeat */
     CUfunction kern_fused_multi;        /* from mod_fused (fused_layer.ptx) */
+    CUfunction kern_fused_gate_add;     /* optional, from mod_fused */
     CUfunction kern_attn_qknorm_rope;
     CUfunction kern_attn_qknorm_rope_dpos;   /* optional: absent from an older PTX */
     CUfunction kern_topk_blockmax;      /* from mod_topk (topk_logits.ptx) */
@@ -1421,6 +1422,9 @@ static void fc_ctx_load_kernels(fc_cuda_ctx *ctx)
         else if (p_cuModuleGetFunction(&ctx->kern_attn_qknorm_rope_dpos, ctx->mod_fused,
                                        "fc_attn_qknorm_rope_dpos") != CUDA_SUCCESS)
             ctx->kern_attn_qknorm_rope_dpos = NULL;   /* older header */
+        if (ctx->mod_fused && p_cuModuleGetFunction(&ctx->kern_fused_gate_add, ctx->mod_fused,
+                                                    "fc_fused_gate_add") != CUDA_SUCCESS)
+            ctx->kern_fused_gate_add = NULL;   /* older header: fc_fused_gate_add_ctx refuses */
     }
     {
         const char *tk_names[] = { "fc_topk_blockmax", "fc_topk_thresh", "fc_topk_filter",
@@ -5183,6 +5187,31 @@ void fc_fused_multi_ctx(fc_cuda_ctx *ctx, fc_buffer *desc, int nseg,
     fc_ctx_leave();
     if (err != CUDA_SUCCESS)
         fprintf(stderr, "[fc_cuda] fused_multi launch failed: %d\n", err);
+}
+
+int fc_fused_gate_add_available_ctx(fc_cuda_ctx *ctx)
+{
+    return fc_cuda_ctx_available(ctx) && ctx->kern_fused_gate_add ? 1 : 0;
+}
+
+int fc_fused_gate_add_ctx(fc_cuda_ctx *ctx, fc_buffer *a, fc_buffer *b, fc_buffer *s,
+                          fc_buffer *out, int n)
+{
+    if (!fc_cuda_ctx_available(ctx) || !ctx->kern_fused_gate_add || !a || !b || !s || !out ||
+        n <= 0 || a->size < (size_t)n * sizeof(float) || b->size < (size_t)n * sizeof(float) ||
+        out->size < (size_t)n * sizeof(float) || s->size < sizeof(float))
+        return -1;
+    if (fc_ctx_enter(ctx) != 0)
+        return -1;
+    void *args[] = { &a->dptr, &b->dptr, &s->dptr, &out->dptr, &n };
+    CUresult err = fcw_cuLaunchKernel(ctx->kern_fused_gate_add, (unsigned int)((n + 255) / 256),
+                                      1, 1, 256, 1, 1, 0, ctx->stream, args, NULL);
+    fc_ctx_leave();
+    if (err != CUDA_SUCCESS) {
+        fprintf(stderr, "[fc_cuda] fused_gate_add launch failed: %d\n", (int)err);
+        return -1;
+    }
+    return 0;
 }
 
 /* The fused QK-norm + RoPE launch at host position pos, or (dpos) at device int dpos[0]. */

@@ -780,6 +780,12 @@ test-fused-q80: cuda/tests/test_fused_q80
 cuda/tests/test_fused_q80: cuda/tests/test_fused_q80.c cuda/fc_cuda.c cuda/fc_cuda.h cuda/fc_cuda_ptx.h
 	$(CC) $(CFLAGS) -o $@ cuda/tests/test_fused_q80.c cuda/fc_cuda.c -lm -ldl
 
+test-fused-gate-add: cuda/tests/test_fused_gate_add
+	./cuda/tests/test_fused_gate_add
+
+cuda/tests/test_fused_gate_add: cuda/tests/test_fused_gate_add.c cuda/fc_cuda.c cuda/fc_cuda.h cuda/fc_cuda_ptx.h
+	$(CC) $(CFLAGS) -o $@ cuda/tests/test_fused_gate_add.c cuda/fc_cuda.c -lm -ldl
+
 # fc_cuda_same_board matrix over the visible dies (FC_SAME_BOARD_PAIRS gates it exactly).
 test-same-board: cuda/tests/test_same_board
 	./cuda/tests/test_same_board
@@ -1057,6 +1063,8 @@ test-hyper-conn:
 test-hc-pair:
 	@echo "CUDA disabled. Build with USE_CUDA=1 to enable."
 test-xchg-post:
+	@echo "CUDA disabled. Build with USE_CUDA=1 to enable."
+test-fused-gate-add:
 	@echo "CUDA disabled. Build with USE_CUDA=1 to enable."
 test-attn-flash-hd:
 	@echo "CUDA disabled. Build with USE_CUDA=1 to enable."
@@ -1494,4 +1502,4 @@ compare-test: bin/compare_helper
 compare-test-quick: bin/compare_helper
 	cd tensor/testing_suite && python3 run_all.py --quick
 
-.PHONY: bench-dispatch all clean test test-progress test-tensor test-tokenizer test-safetensors test-lora test-data test-byte-data test-quantization test-export test-attention test-turboquant validate-turboquant test-distributed test-eval test-optim test-hdc test-hybridmem test-threadpool test-rwkvx test-rfa-train test-rfa-parallel test-barswap test-pth test-swarm test-metal test-cuda test-cuda-multi test-tt test-ingot submodule-check ingot-shadow-check ingot-fc ingot-fc-gpu test-encoder-math test-udiv test-encoder-ref test-audio-encoder test-attn-flash-hd test-dit-audio-ref test-dit-audio vram-persist compute-persist xcard-persist roundrobin-persist gpu-switch-probe worker-switch gpu-owner examples train bench-hybridmem rwkvx-generate rfa-generate rfa-train rfa-lora-merge quantize-model pth-convert swarm swarm-bin compare-helper compare-test compare-test-quick $(MODULES) test-vocoder-math test-vocoder-ref test-vocoder-ops test-vocoder-aux-ref test-vocoder-codec-ref test-dit-ref test-dit-ops test-rife-ref test-rife-ops test-matvec-rows test-matvec-tree test-gemm-rows test-matvec-q80-multi test-hc-pair test-xchg-post
+.PHONY: bench-dispatch all clean test test-progress test-tensor test-tokenizer test-safetensors test-lora test-data test-byte-data test-quantization test-export test-attention test-turboquant validate-turboquant test-distributed test-eval test-optim test-hdc test-hybridmem test-threadpool test-rwkvx test-rfa-train test-rfa-parallel test-barswap test-pth test-swarm test-metal test-cuda test-cuda-multi test-tt test-ingot submodule-check ingot-shadow-check ingot-fc ingot-fc-gpu test-encoder-math test-udiv test-encoder-ref test-audio-encoder test-attn-flash-hd test-dit-audio-ref test-dit-audio vram-persist compute-persist xcard-persist roundrobin-persist gpu-switch-probe worker-switch gpu-owner examples train bench-hybridmem rwkvx-generate rfa-generate rfa-train rfa-lora-merge quantize-model pth-convert swarm swarm-bin compare-helper compare-test compare-test-quick $(MODULES) test-vocoder-math test-vocoder-ref test-vocoder-ops test-vocoder-aux-ref test-vocoder-codec-ref test-dit-ref test-dit-ops test-rife-ref test-rife-ops test-matvec-rows test-matvec-tree test-gemm-rows test-matvec-q80-multi test-hc-pair test-xchg-post test-fused-gate-add
