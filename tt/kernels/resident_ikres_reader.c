@@ -85,14 +85,31 @@ static bool read_pages(ftq_context *ctx, uint32_t cb, uint32_t coord, uint32_t a
 /** CB_CONST, the same kIrConstPushed pages every descriptor (resident_ikres_protocol.h §4): ONES, ZERO, IDENT, the
  *  mask of `nr` rows, the five scalars' pieces, the ROW / COL selectors. One block the size of the CB, so it never
  *  straddles its end. */
+/* kIrTilesConstResident: CB_CONST's pages in L1 (0: not pushed yet this residency) and the mask they hold. */
+static uint32_t g_const_l1, g_const_mask;
+
 static bool read_consts(ftq_context *ctx, volatile FTQ_L1_PTR uint32_t *w, uint32_t nr)
 {
     const uint32_t base = w[kIrConstBase], coord = w[kIrConstCoord];
+    const bool resident = (w[kIrTiles] & (uint32_t)kIrTilesConstResident) != 0u;
     uint32_t to;
 
+    if (resident && g_const_l1 != 0u) { /* pushed already: only a different row count's mask, in place */
+        if (nr != g_const_mask && !((w[kIrRed] & 0xFFu) & (uint32_t)kIrRedStaleMask)) {
+            ft_tensix_noc_read(at(coord, base + (kIrConstMask + nr - 1u) * TILE_BYTES),
+                               g_const_l1 + kIrCbMask * TILE_BYTES, TILE_BYTES);
+            ft_tensix_noc_read_barrier();
+            g_const_mask = nr;
+        }
+        return true;
+    }
     if (!ftq_cb_reserve_back_stoppable(ctx, (int32_t)CB_CONST, (int32_t)kIrConstPushed, WAIT_MODE))
         return false;
     to = ft_tensix_cb_write_pointer(CB_CONST);
+    if (resident) {
+        g_const_l1 = to;
+        g_const_mask = nr;
+    }
     ft_tensix_noc_read(at(coord, base + kIrConstOnes * TILE_BYTES), to, 3u * TILE_BYTES);
     ft_tensix_noc_read(at(coord, base + (kIrConstMask + nr - 1u) * TILE_BYTES), to + 3u * TILE_BYTES, TILE_BYTES);
     ft_tensix_noc_read(at(coord, base + kIrConstScalars * TILE_BYTES), to + kIrCbScalars * TILE_BYTES,
@@ -127,6 +144,17 @@ static void gather_dense(const fir_shape *s, uint32_t coord, uint32_t strip, uin
                                stage + (2u * t + half) * 2u * HALF_ROW, 2u * HALF_ROW);
     zero_words(to, s->dense_tiles * TILE_BYTES);
     ft_tensix_noc_read_barrier();
+    if (s->gather_noc) { /* kIrTilesGatherNoc: the copies as L1 NoC reads over this core's own coordinate */
+        const uint32_t swap = (s->red & (uint32_t)kIrRedGatherHalf) != 0u ? 1u : 0u; /* RED: the halves swapped */
+
+        for (uint32_t t = 0; t < s->strip_tiles; t++)
+            for (uint32_t half = 0; half < 2u; half++)
+                ft_tensix_noc_read(ft_tensix_noc_address(s->self_x, s->self_y,
+                                                         stage + (2u * t + (half ^ swap)) * 2u * HALF_ROW),
+                                   to + (t / 32u) * TILE_BYTES + fir_row_offset(t % 32u, half), HALF_ROW);
+        ft_tensix_noc_read_barrier();
+        return;
+    }
     for (uint32_t t = 0; t < s->strip_tiles; t++)
         for (uint32_t half = 0; half < 2u; half++)
             copy_half_row(stage + (2u * t + half) * 2u * HALF_ROW,
@@ -369,6 +397,8 @@ void kernel_main(void)
     ftq_context_init(&ctx);
     ftq_status_set(&ctx, kStateBoot);
     ctx.control[kFieldState] = kStateBoot;
+    g_const_l1 = 0u; /* a fresh residency (an arm or a re-arm): the constants are read again */
+    g_const_mask = 0u;
 
     if (!ftq_check_control(&ctx)) {
         ctx.control[kFieldError] = ctx.error;
