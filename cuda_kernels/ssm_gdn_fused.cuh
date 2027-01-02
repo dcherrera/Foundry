@@ -1,8 +1,13 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
 /* Copyright (C) 2026 David (Corey) Herrera */
-/*
- * ssm_gdn_fused.cuh — the one-token Gated DeltaNet chain in one launch (included by
- * ssm_gated_delta.cu, inside its extern "C").
+/**
+ * @file   ssm_gdn_fused.cuh
+ * @brief  The one-token Gated DeltaNet chain in one launch (included by ssm_gated_delta.cu,
+ *         inside its extern "C").
+ *
+ * @status None
+ * @issues None
+ * @todo   None
  *
  * fc_ssm_gdn_fused_w8 runs, for one token, what these launches run one after another:
  *   fc_sigmoid (beta), fc_ssm_decay_gate (alpha), fc_ssm_conv1d_silu (k = 4), fc_ssm_qknorm_gqa,
